@@ -41,7 +41,7 @@ from ..prompt import TaskCard, render_prompt
 from ..runner import PolicyLoadError, load_policy, policy_sha256, run_policy
 from ..sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 from ..sandbox import audit_source, make_builtins
-from .common import RESULT_SCHEMA, RpentBackend, resolve_rpent_root
+from .common import RESULT_SCHEMA, RpentBackend, resolve_rpent_root, stop_all
 
 CARD_IMAGES = ("agentview_high.png", "wrist_high.png")
 
@@ -102,6 +102,7 @@ def boot(
     *,
     rpent_root: str | None = None,
     env_only: bool = False,
+    vla_enabled: bool = True,
     vla_endpoint: str | None = None,
     sam3_endpoint: str | None = None,
 ) -> tuple[Any, list[Any]]:
@@ -109,6 +110,7 @@ def boot(
 
     ``env_only`` boots just the simulator (enough to dump a task card); the
     VLA and SAM3 clients are then ``None`` and their primitives unusable.
+    ``vla_enabled=False`` omits only the VLA and preserves SAM3 perception.
     ``vla_endpoint`` / ``sam3_endpoint`` (``host:port``) attach to shared,
     already running Pi0.5 / SAM3 servers instead of spawning private ones
     (RPent's own ``--vla-endpoint`` / ``--sam3-endpoint``); the simulator is
@@ -140,26 +142,28 @@ def boot(
         flywheel_root=None,
     )
     spec = get_robot_spec()
-    components = {"env"} if env_only else None
+    components = {"env"} if env_only else ({"env", "sam3"} if not vla_enabled else None)
     daemons, runtime_kwargs = spec.init_runtime(args, out_dir, events, components)
-    if env_only:
+    if env_only or not vla_enabled:
         runtime_kwargs.setdefault("model", None)
+    if env_only:
         runtime_kwargs.setdefault("sam3_client", None)
-    memory_dir = out_dir / "_memory"
-    memory_dir.mkdir(exist_ok=True)
-    config = RunConfig(
-        recipe_tag=cell.tag,
-        output_dir=out_dir,
-        prompt_vars={
-            "suite": cell.suite,
-            "task": cell.task,
-            "seed": cell.seed,
-            "recipe_tag": cell.tag,
-            "memory_dir": str(memory_dir),
-        },
-        task_desc={"suite": cell.suite, "task": cell.task, "seed": cell.seed},
-    )
+    toolkit = None
     try:
+        memory_dir = out_dir / "_memory"
+        memory_dir.mkdir(exist_ok=True)
+        config = RunConfig(
+            recipe_tag=cell.tag,
+            output_dir=out_dir,
+            prompt_vars={
+                "suite": cell.suite,
+                "task": cell.task,
+                "seed": cell.seed,
+                "recipe_tag": cell.tag,
+                "memory_dir": str(memory_dir),
+            },
+            task_desc={"suite": cell.suite, "task": cell.task, "seed": cell.seed},
+        )
         toolkit = get_toolkit(
             runtime_kwargs=runtime_kwargs,
             dashboard_events=events,
@@ -168,10 +172,8 @@ def boot(
             attempts_per_session=0,
             state_output_dir=out_dir,
         )
-    except BaseException:
-        for daemon in reversed(daemons):
-            with contextlib.suppress(Exception):
-                daemon.stop()
+    except BaseException as exc:
+        exc.cleanup_errors = stop_all(toolkit, daemons)
         raise
     return toolkit, daemons
 

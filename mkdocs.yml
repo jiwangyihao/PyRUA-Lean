@@ -1,9 +1,8 @@
-site_name: PyRUA-Lean Documentation
-site_description: Documentation for PyRUA-Lean - Python for Lean Robot-Use Agents
+site_name: PyRUA-Lean next Documentation
+site_description: Native PTC embodied Harness and Python Robot Runtime
 site_author: PKU DAGroup
-site_url: https://dagroup-pku.github.io/PyRUA-Lean/docs/
-repo_name: DAGroup-PKU/PyRUA-Lean
-repo_url: https://github.com/DAGroup-PKU/PyRUA-Lean
+repo_name: jiwangyihao/PyRUA-Lean
+repo_url: https://github.com/jiwangyihao/PyRUA-Lean
 theme:
   name: material
   palette:
@@ -88,6 +87,7 @@ nav:
       - Running Episodes: guide/running.md
       - Output Files: guide/outputs.md
       - Command-Line Reference: guide/cli.md
+      - Native Harness Package: guide/native-package.md
   - Robots:
       - robots/index.md
       - XPolicyLab:

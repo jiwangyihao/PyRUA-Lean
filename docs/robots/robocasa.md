@@ -15,7 +15,7 @@ arm, with navigation, scripted arm motions and the frozen RLDX-1 VLA.
 |---|---|
 | **Robot** | PandaOmron mobile manipulator in RoboCasa's kitchens (MuJoCo / robosuite) |
 | **Action models** | RLDX-1 (`rldx_skill`, `rldx_arm`) |
-| **Agent runtimes** | `codex` (default), `claude`, `openai` ([Agent Configuration](../guide/agents.md)) |
+| **Agent runtime on `next`** | Official DeepSeek Harness AgentLoop and native PTC/Node executor ([Agent Configuration](../guide/agents.md)) |
 | **Tasks** | The Target50 set: 18 atomic and 32 composite tasks |
 | **Hardware** | Linux, NVIDIA GPU, EGL; Python 3.10 (RLDX-1 requires it) |
 
@@ -24,7 +24,7 @@ arm, with navigation, scripted arm motions and the frozen RLDX-1 VLA.
 | Item | Description |
 |---|---|
 | Observation | The `agentview`, `navview` and `wrist` images (256 × 256), their depth and per-pixel world coordinates, and the state of the base, the arm and the episode. |
-| Action | The agent's cells call `robo`; each call is one RPent tool (navigation, a base or arm motion, a gripper command, an RLDX-1 skill) that steps the simulator. |
+| Action | Native PTC programs invoke the Python Robot Runtime through generated MCP bindings; Robot primitives execute RPent navigation, motions and skills. |
 | Success | RoboCasa's own task predicate. `robo.done` turns true once it fires, and every further motion is refused; `success_criteria()` returns the predicate's source, as RPent's agent can read it too. |
 | Task prompt | The task instruction, a task card (the step-0 images and the robot's initial pose) and the robot's knowledge text. |
 
@@ -41,17 +41,19 @@ uv pip install -e ".[rlinf]" \
     "rlinf-rldx @ git+https://github.com/RLinf/RLDX-1.git@ebcfd13df5177e4b3e574bdf5a3b427c7c4a1e8a" \
     "robosuite @ git+https://github.com/RLinf/robosuite.git@97cfbde4b68d8ec43dad20cf4747297866a6ca2e" \
     --constraint robots/robocasa/eval/target50-constraints.txt --prerelease=if-necessary-or-explicit
-uv pip install -e /path/to/PyRUA-Lean
+uv pip install -e '/path/to/PyRUA-Lean[runtime]'
 robocasa-download-assets --assets-path /path/to/robocasa-assets --no-macros      # 23 GB
 ```
 
-The environment (both servers pin their GPU from `--cuda-device`, so leave `CUDA_VISIBLE_DEVICES` unset):
+Set the backend environment below. The native service preserves an inherited
+`CUDA_VISIBLE_DEVICES` allocation; do not unset a scheduler-provided mask.
+Pass backend device options after the native CLI's `--` separator.
 
 ```bash
 export ROBOCASA_ASSETS_PATH=/path/to/robocasa-assets
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 MUJOCO_GL=egl PYOPENGL_PLATFORM=egl ROBOT_PLATFORM=ROBOCASA NO_ALBUMENTATIONS_UPDATE=1
 export RLDX_MAX_CHUNKS=40 RLDX_SETTLE_PATIENCE=999 RLDX_ACTION_STEPS_PER_CHUNK=8     # the Target50 execution values
-unset RLDX_RESET_SEED RLDX_ALLOW_RESET CUDA_VISIBLE_DEVICES
+unset RLDX_RESET_SEED RLDX_ALLOW_RESET
 ```
 
 !!! warning "Reproducible scenes"
@@ -92,22 +94,27 @@ hf download RLWRLD/RLDX-1-VLM --include '*.json' '*.txt' '*.jinja' '*.md' '*.png
 
 ```bash
 export RPENT_ROOT=/path/to/rpent
-pyrualean play --robot robocasa --arm cells --task OpenDrawer --suite target --seed 1 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/robocasa-demo --cuda-device 0
+pyrualean play --robot robocasa --task OpenDrawer --suite target --seed 1 --provider deepseek-official --model deepseek-flash --primitives full --max-turns 40 --budget-s 7200 --out runs/robocasa-demo -- --cuda-device 0
 pyrualean summarize runs/robocasa-demo
 ```
 
-An episode boots private env and VLA servers (~3 GB + ~15-17 GB of GPU memory); `--vla-endpoint` attaches it
-to a running RLDX-1 server instead.
+Install the native launcher and configure the provider before using this
+example. `--primitives full` enables RLDX-1; the native default is `no-vla`.
+Supported shared-server options belong after `--`. Historical memory
+figures are not measurements of this native integration.
 
 ## View Results
 
-The run directory keeps the episode video (`episode.mp4`), every cell the agent ran (`workspace/`) and what each
-printed (the runtime's event file, e.g. `codex_events.jsonl`), the ledger of primitive calls (`calls.jsonl`), the token
-usage and RoboCasa's verdict
-(`result.json`), and RPent's own records (`states.json`, per-step images and world maps).
+Backend artifacts live under `robot/`; native events and available usage
+provenance live in `harness/harness-result.json`. Keep RoboCasa's authoritative
+verdict separate from the model declaration and SDK ending. See
+[Output Files](../guide/outputs.md) for identity-bound aggregation, unknown
+verdicts and cleanup uncertainty.
 
 ## Results
+
+These are upstream Python-cell evaluation results, not measurements of the
+native PTC branch or its deterministic integration fixtures.
 
 GPT-6 Astra, five seeds per task; at most 40 LLM calls on atomic tasks and 100 on composite ones, and two hours per
 episode. Against RPent's
@@ -125,8 +132,8 @@ the instances both solved:
 
 - **Env server** (RPent) owns the RoboCasa kitchen environment and its EGL rendering.
 - **RLDX-1 server** (RPent) holds the VLA.
-- **PyRUA-Lean** boots them for the episode, builds RPent's toolkit and serves the agent's cells against `robo`.
-- **Agent runtime** (Codex CLI, Claude Code or the `openai` loop) talks to the model.
+- **Python Robot Runtime** owns the toolkit, serialized Robot calls, verdict and backend cleanup.
+- **Official DeepSeek Harness** owns model requests, native PTC execution and attachment projection.
 
 ## Primitives the Agent Can Call
 

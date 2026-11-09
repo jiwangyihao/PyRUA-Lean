@@ -17,3 +17,10 @@ results/
 logs/
 # the built documentation (mkdocs build)
 site/
+
+# Native PTC plugin builds and isolated development state.
+node_modules/
+*.tsbuildinfo
+packages/*/lib/
+packages/*/*.tgz
+.next-dev/

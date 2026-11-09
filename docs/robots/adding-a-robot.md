@@ -1,27 +1,33 @@
 # Adding a Robot
 
-Robots are added through [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab). The benchmark's own evaluation
-client keeps the simulator, the observation and the verdict; PyRUA-Lean answers it as a policy, through the
-adapter that every benchmark XPolicyLab integrates already talks to. [RoboDojo](robodojo.md) is the reference
-implementation. A benchmark that calls its policy over a protocol of its own is answered on that protocol instead:
-[RoboColiseum](robocoliseum.md) serves GenieSim's inference requests (`hosts/geniesim_bridge.py`), with the same
-robot class, primitives, toolkit, host and knowledge text as below.
+The native branch reuses each registered Robot class, host, backend and
+knowledge text. The benchmark keeps its simulator and authoritative verdict;
+the Python Robot Runtime exposes the supported capabilities over authenticated
+MCP, and the official DeepSeek Harness owns planning and native PTC execution.
 
-## How an episode runs
+XPolicyLab is one benchmark integration route, with [RoboDojo](robodojo.md)
+as an existing reference. [RoboColiseum](robocoliseum.md) uses GenieSim's
+inference protocol instead. Do not add a new planner loop to a robot host.
 
-1. The client sends an observation (`update_obs`). On the first one of a trial, the adapter starts a PyRUA-Lean
-   episode: the agent loop, the sandboxed cells and the robot `robo`.
-2. A cell calls a primitive; the primitive turns what it was asked into native actions, computed from the
-   observation.
-3. The client asks for an action (`get_action`) and gets the next one. While the model is still thinking, the
-   answer is "wait" and the adapter asks again, so the client's request never times out.
-4. The client steps the simulator and sends the observation that followed, which the primitive reads to report
-   what happened.
-5. When the episode is over (the task solved, the action budget spent, or the program finished), the client
-   reports the verdict (`trial_end`).
+## How a native episode runs
 
-`pyrualean.hosts.xpolicylab_bridge` turns XPolicyLab's two calls into an environment a primitive can step; it is
-the same for every robot.
+1. The supervisor selects the registered adapter and starts its Python host.
+   The host builds the backend, Robot instance and task card.
+2. The Robot Runtime publishes an identity-bound readiness document only
+   after backend and authenticated MCP readiness.
+3. The official Harness validates the capability manifest before submitting
+   model input. Only `run_code` is directly callable; Robot calls use its
+   generated program SDK.
+4. A primitive computes native actions from observations. The benchmark
+   client steps the simulator and supplies subsequent observations through
+   its own bridge protocol.
+5. Terminal state closes new admission. Cancellation must unblock and drain
+   Python work before verdict collection, snapshots and owned-resource
+   teardown. The model declaration is not the benchmark verdict.
+
+For XPolicyLab, `pyrualean.hosts.xpolicylab_bridge` adapts `update_obs` and
+`get_action` into the environment stepped by primitives. This bridge is
+separate from the authenticated Robot MCP transport.
 
 ## What a robot needs
 
@@ -34,8 +40,10 @@ the same for every robot.
 | Knowledge: one text for every task | `src/pyrualean/knowledge/<robot>.md`, `<robot>-novla.md` | `robodojo_xpl_rgb.md`, `robodojo_xpl_rgb-novla.md` |
 | Adapter: XPolicyLab's policy directory | `integrations/xpolicylab/PyRUA_Lean/` | the same directory |
 
-Shared, and not changed by a new robot: the bridge, the agent runtimes ([Agent Configuration](../guide/agents.md)),
-the cells and their sandbox, and the prompt with its API reference generated from the robot class.
+Shared native components are the Robot service, canonical value/image
+transport, official AgentLoop/PTC/Node services, attachment projection and
+episode lifecycle guards. New robots do not add runtime selectors,
+private executors or copied model loops.
 
 ## The robot class
 
@@ -59,12 +67,15 @@ the cells and their sandbox, and the prompt with its API reference generated fro
 
 ## The adapter
 
-`integrations/xpolicylab/PyRUA_Lean/` is one directory for every benchmark, as XPolicyLab keeps one per policy.
+`integrations/xpolicylab/PyRUA_Lean/` records the upstream XPolicyLab policy
+integration. Its historical planner settings are not native `play` options.
+For the native path, integrate through the registered host and Robot Runtime;
+validate the benchmark-specific client lifecycle separately.
 
 | File | Role |
 |---|---|
-| `deploy.yml` | The robot, the primitive set, the runtime, the model, the budgets, when the model sees images and what a tool call returns. |
-| `model.py` | XPolicyLab's model: starts one PyRUA-Lean episode per trial on the first observation and serves it through the bridge. It knows RoboDojo today; a new benchmark adds its robot and host here, chosen by `bench_name`. |
+| `deploy.yml` | Historical XPolicyLab policy configuration; not the native Harness profile or common CLI contract. |
+| `model.py` | Existing upstream per-trial policy integration. Do not treat its old planner loop as the native product entry point. |
 | `deploy.py` | XPolicyLab's evaluation loop with three changes for a policy that thinks between actions: ask again on "wait", end the episode on an empty answer, and pass the step count and limit with every observation. It reports the verdict back through `trial_end`. |
 | `eval.sh`, `setup_eval_policy_server.sh`, `setup_eval_env_client.sh` | XPolicyLab's entry scripts. |
 | `install.sh`, `download_assets.sh` | The policy environment and SAM3's checkpoint. |
@@ -82,7 +93,12 @@ recipes.
 1. Unit tests against a scripted environment, for every primitive and the API reference (`tests/test_robodojo*.py`).
 2. XPolicyLab's debug client, which exercises the loop, the action keys and their dimensions without a simulator
    or a model: `EVAL_ENV_TYPE=debug bash eval.sh <bench_name> <task> ...`.
-3. One episode with `pyrualean play --robot <robot>`, which starts the benchmark's client itself (for RoboDojo it needs
-   `ROBODOJO_SOURCE_ROOT` and one environment with both sides).
-4. A few episodes with a model through the benchmark's official entry (RoboDojo: `scripts/robodojo.sh eval`), then
-   the full task set.
+3. Exercise the registered host through native `pyrualean play`, supplying
+   explicit robot, task, provider, model and fresh output directory. Put
+   supported host startup options after `--`; RoboDojo needs its source
+   checkout and compatible simulator environment.
+4. Verify actual official executor/MCP behavior, including complete values,
+   images, capability rejection, failed-finish recovery, terminal admission,
+   cancellation/drain and credential isolation.
+5. Validate a real benchmark episode separately before reporting simulator
+   success. Scripted fixtures and debug clients do not establish that result.

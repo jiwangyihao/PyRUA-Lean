@@ -177,6 +177,7 @@ def boot(
     *,
     rpent_root: str | None = None,
     env_only: bool = False,
+    vla_enabled: bool = True,
     vla_endpoint: str | None = None,
     env_endpoint: str | None = None,
     vla_model_path: str | None = None,
@@ -187,6 +188,7 @@ def boot(
 
     ``env_only`` boots just the simulator (enough to dump a task card); the
     VLA client is then ``None`` and ``rldx_skill`` / ``rldx_arm`` unusable.
+    ``vla_enabled=False`` omits only the VLA without changing simulator startup.
     ``vla_endpoint`` attaches to a shared, already running RLDX-1 server
     instead of spawning a private one (RPent's own ``--vla-endpoint``; the
     server keeps one session per client); ``env_endpoint`` likewise for the
@@ -211,7 +213,7 @@ def boot(
     vla_model_path = vla_model_path or os.environ.get("RLDX_MODEL_PATH")
     if robocasa_assets_path:
         os.environ["ROBOCASA_ASSETS_PATH"] = str(Path(robocasa_assets_path).expanduser())
-    if not env_only and vla_endpoint is None:
+    if not env_only and vla_enabled and vla_endpoint is None:
         if not vla_model_path:
             raise ValueError(
                 "vla_model_path (or $RLDX_MODEL_PATH) is required to spawn the RLDX-1 server; "
@@ -243,28 +245,27 @@ def boot(
         output_dir=str(out_dir),
     )
     spec = get_robot_spec()
-    components = {"env"} if env_only else None
+    components = {"env"} if env_only or not vla_enabled else None
     daemons, runtime_kwargs = spec.init_runtime(args, out_dir, events, components)
-    if env_only:
+    if env_only or not vla_enabled:
         runtime_kwargs.setdefault("vla_client", None)
-    config = RunConfig(
-        recipe_tag=cell.tag,
-        output_dir=out_dir,
-        prompt_vars={
-            "task_name": cell.task,
-            "split": cell.suite,
-            "seed": cell.seed,
-            "recipe_tag": cell.tag,
-            "memory_dir": str(memory),
-        },
-        task_desc={"task_name": cell.task, "split": cell.suite, "seed": cell.seed},
-    )
+    toolkit = None
     try:
+        config = RunConfig(
+            recipe_tag=cell.tag,
+            output_dir=out_dir,
+            prompt_vars={
+                "task_name": cell.task,
+                "split": cell.suite,
+                "seed": cell.seed,
+                "recipe_tag": cell.tag,
+                "memory_dir": str(memory),
+            },
+            task_desc={"task_name": cell.task, "split": cell.suite, "seed": cell.seed},
+        )
         toolkit = get_toolkit(runtime_kwargs=runtime_kwargs, dashboard_events=events, config=config)
-    except BaseException:
-        for daemon in reversed(daemons):
-            with contextlib.suppress(Exception):
-                daemon.stop()
+    except BaseException as exc:
+        exc.cleanup_errors = stop_all(toolkit, daemons)
         raise
     return toolkit, daemons
 

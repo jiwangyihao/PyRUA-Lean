@@ -8,11 +8,10 @@
 
 """Episode records shared by the code arm and the RPent arm.
 
-``environment_success`` is the benchmark's own predicate.  On the code arm it
-is always a boolean (a crash, a timeout or a boot failure is a failed
-episode); on the RPent arm it is ``None`` only when the artifacts do not
-contain a ``states.json``, and such episodes are reported as *unknown*, never
-silently dropped or counted as failures.
+``environment_success`` is the benchmark's authoritative predicate. Missing or
+unknown verdicts remain ``None``, including native-runtime infrastructure failures.
+Such episodes are reported separately, never silently dropped or counted as
+benchmark failures.
 """
 
 from __future__ import annotations
@@ -194,12 +193,15 @@ def _float(value: Any) -> float | None:
 
 
 def load_episode_result(path: str | Path) -> EpisodeMetrics:
-    """Read a ``result.json`` written by :mod:`pyrualean.hosts.rpent_libero`."""
+    """Read an episode result without inventing missing benchmark outcomes."""
 
     location = Path(path)
     if location.is_dir():
         location = location / "result.json"
     data = json.loads(location.read_text(encoding="utf-8"))
+    verdict = data.get("environment_success")
+    if verdict is not None and type(verdict) is not bool:
+        raise ValueError("environment_success must be a boolean or null")
     notes = [str(n) for n in data.get("notes", [])]
     if data.get("error"):
         err = data["error"]
@@ -211,10 +213,10 @@ def load_episode_result(path: str | Path) -> EpisodeMetrics:
         system = f"{system}:{arm}"
     return EpisodeMetrics(
         system=system,
-        backend=str(data.get("backend", "libero")),
+        backend=str(data.get("backend") or data.get("robot") or "unknown"),
         task=f"{data.get('suite')}:{data.get('task')}",
         seed=_int(data.get("seed")),
-        environment_success=bool(data.get("environment_success", False)),
+        environment_success=verdict,
         status=data.get("status"),
         calls=_int(data.get("calls")),
         stateful_calls=_int(data.get("stateful_calls")),

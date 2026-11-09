@@ -1,62 +1,94 @@
 # Running Episodes
 
-`pyrualean play` runs one episode: it boots the robot, gives the agent the task and serves its code until the
-episode is over.
+On this fork's `next` branch, `pyrualean play` supervises one Python Robot
+Runtime and one official DeepSeek Harness client. The official AgentLoop
+owns model requests; its native PTC executor runs TypeScript programs in
+the official Node runtime. Python owns the robot, not a second planner loop.
+
+Install the robot stack and the
+[native Harness package](native-package.md), then configure
+an available provider/model route through the official Harness interface.
 
 ```bash
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
+pyrualean play --robot libero --suite libero_spatial_swap --task 7 --seed 2 --provider deepseek-official --model deepseek-v4-flash --out runs/demo -- --cuda-device 0
+pyrualean summarize runs/demo
 ```
 
-`--robot` picks the robot (`libero`, the default, `robotwin` or `robocasa`) and `--suite`, `--task`, `--seed` the
-task instance; each [robot page](../robots/index.md) says what they mean there. Always pass `--seed`: `play` sends
-`0` when it is left out, whatever the robot's own default. RoboDojo runs through XPolicyLab
-([RoboDojo](../robots/robodojo.md)).
+This route is an example, not the paper's planner configuration or a verified
+benchmark result. `--robot`, `--task`, `--provider`, `--model` and a fresh
+`--out` directory are required. Pass `--seed` explicitly; its default is `0`.
+Robot-specific startup arguments go after `--`. See the
+[CLI reference](cli.md) for the complete common interface.
 
-## Cells or programs
+## Programs and robot state
 
-| `--arm` | What one LLM call runs | What carries over |
-|---|---|---|
-| `cells` | a cell in a persistent namespace with `robo`, like a notebook | variables, functions, imports, files |
-| `program` | a complete program, `def run(robo): ...`, in a fresh namespace | files in the workspace, and the conversation |
+Only `run_code` is directly model-callable. The generated program SDK exposes
+three robot bindings: `robot_call`, `robot_get` and `finish`, namespaced by the
+official MCP bridge. Use the generated declarations rather than inventing
+bindings or calling robot tools directly from the model.
 
-`--max-programs N` caps the number of programs on the `program` arm; `1` is a single shot whose result the agent
-still sees.
+The initial integration uses the Node runtime's per-call async function
+bodies. JavaScript variables do not persist between programs. The Python
+Robot instance and simulator remain alive across calls for the episode.
+There is no Python-cell mode or alternate executor selector.
 
-## What the agent sees after a call
+Ordinary calls preserve complete structured values. Intermediate values stay
+inside the program unless it prints or returns them. Initial observations
+are registered as image attachments. A successful explicit `show` supplies
+image content through the official PTC projection; ordinary array results
+are not silently converted to images.
 
-| Option | Values |
+## Budgets and terminal state
+
+| Limit | Scope |
 |---|---|
-| `--images` | `on-motion` (default): the current camera images after every call that moved the robot. `on-demand`: an image only when the code asked for one with `robo.show(camera)`. `none`. |
-| `--feedback` | `rich` (default): what the code printed, plus the robot's state and the primitives it called. `pure`: only what the code printed. |
+| `--max-turns` | Model-generation allowance; default `40`. Program and nested robot-call counts are recorded separately. |
+| `--budget-s` | Policy time, including model and robot work; default `7200` seconds. A fixed deadline starts at robot readiness. |
+| `--startup-timeout-s` | Wait for robot readiness; default `900` seconds. |
+| `--shutdown-timeout-s` | Cleanup grace; default `600` seconds, not extra policy time. |
 
-## Budgets
+An invalid `finish` remains recoverable. A valid terminal response closes
+later robot-call and model-step admission, including when the enclosing
+program subsequently fails. Preserve the native SDK's blocked/error reason;
+do not reinterpret it as ordinary completion.
 
-| Option | Meaning |
-|---|---|
-| `--max-turns N` | A decision budget: at most N code cells (`python` or `run_program` calls; `finish` is not counted). The agent knows the cells are limited, not how many. |
-| `--budget-s S` | A wall-clock budget in seconds, thinking included (default `1200`). With `--max-turns` it is a safety ceiling: set it well above what the cells take, so that outcomes do not depend on how fast the provider is (the paper's runs used `7200`). |
+The model's declared outcome and the benchmark verdict are different fields.
+Only the robot backend determines `environment_success` in the final robot
+record. Missing verdicts stay unknown rather than becoming failures.
 
-## VLA policies, guides and shared servers
+## VLA and ownership
 
-- `--primitives no-vla` removes the robot's VLA primitives: they disappear from the API reference and the
-  knowledge text, and calling one is refused.
-- `--guides` gives the agent RPent's three LIBERO operating guides in its workspace (optional reading);
-  `--guides-dir <dir>` gives it the `*.md` files of another directory.
-- `--vla-endpoint host:port` (and `--sam3-endpoint` on LIBERO-PRO) attach the episode to running model servers
-  instead of booting its own; the simulator is always the episode's own.
+`--primitives no-vla` is the default. It excludes VLA methods and their
+operating guidance while preserving required perception. It is not the
+same as simulator-only startup. Select `--primitives full` deliberately
+when the corresponding model weights and services are available.
 
-## A single shot
+Supported backend options, including shared model-server endpoints, belong
+after `--`. Their availability depends on the selected host. Externally
+supplied services remain caller-owned; episode cleanup must not stop them.
 
-The strictest setting: one reply, one program, no feedback.
+## Outputs and cancellation
 
-```bash
-pyrualean card --suite libero_object_swap --task 2 --seed 0 --out runs/card --cuda-device 0
-pyrualean generate --card runs/card/card.json --out runs/gen --model gpt-6-astra
-pyrualean run --policy runs/gen/policy.py --suite libero_object_swap --task 2 --seed 0 \
-    --out runs/code --cuda-device 0
-```
+The run separates robot evidence, native Harness evidence and supervision:
+`robot/result.json`, `harness/harness-result.json` and `supervision.json`.
+The root aggregate is published only after both component records are read
+and bound to the same episode. Keep original SDK events, usage provenance
+and cleanup uncertainty alongside the benchmark verdict.
 
-`card` boots only the simulator and saves the task card; `generate` asks the model for `policy.py`
-(`--transfer` tells it the program will run on other seeds, so it must not rely on pixels); `run` runs the file
-once, with a hard timeout, and a crash or timeout counts as a failed episode.
+Signals and deadlines close admission and drain owned work before teardown.
+Forced process termination is recorded as unconfirmed cleanup. A settled
+SDK lifecycle does not prove an MCP transport closure that the published
+API cannot observe. See the package guide for the exact security and
+observability boundaries; tool filtering is not filesystem or network
+isolation.
+
+## Offline policy utilities
+
+`card`, `prompt` and `run` remain offline Robot-library utilities. They do
+not restore the removed `--arm`/`--runtime` choices, and `generate` is not
+part of the native online entry point. Use `run` with an existing Python
+policy file and inspect its own command help for backend options.
+
+Deterministic integration fixtures exercise the official executor and real
+MCP transport without proving real model quality or simulator success.
+Keep those results separate from any subsequent real robot-stack run.

@@ -319,6 +319,7 @@ def boot(
     *,
     rpent_root: str | None = None,
     env_only: bool = False,
+    vla_enabled: bool = True,
     vla_endpoint: str | None = None,
     sam3_endpoint: str | None = None,
     env_endpoint: str | None = None,
@@ -341,6 +342,7 @@ def boot(
     this one; ``source_root`` overrides the RoboDojo tree the runtime wheel
     ships.  The toolkit is RPent's development-mode toolkit (every robot tool,
     no scoring or safety diagnostics), not the eval-fair replay toolkit.
+    ``vla_enabled=False`` omits only the VLA and preserves SAM3 perception.
     ``connect_reset`` (default: off; on with ``ROBODOJO_CONNECT_RESET=1``, as
     RPent's development mode) is the client's second reset of an already
     reset episode, which tasks with an articulated object do not survive: see
@@ -387,7 +389,7 @@ def boot(
         output_dir=str(out_dir),
     )
     spec = get_robot_spec()
-    components = {"env"} if env_only else None
+    components = {"env"} if env_only else ({"env", "sam3"} if not vla_enabled else None)
     if connect_reset is None:
         connect_reset = _connect_reset_default()
     with (
@@ -395,9 +397,10 @@ def boot(
         _env_server_through_pyrualean() if _support_arm_default() else contextlib.nullcontext(),
     ):
         daemons, runtime_kwargs = spec.init_runtime(args, out_dir, events, components)
-    from robots.robodojo.toolkit import RoboDojoToolkit
 
+    toolkit = None
     try:
+        from robots.robodojo.toolkit import RoboDojoToolkit
         # What RPent's ``get_toolkit`` does, minus the RunConfig it only reads
         # ``memory_dir`` and the mode from.
         toolkit = RoboDojoToolkit(
@@ -407,10 +410,8 @@ def boot(
             eval_fair=False,
         )
         register_home(toolkit)
-    except BaseException:
-        for daemon in reversed(daemons):
-            with contextlib.suppress(Exception):
-                daemon.stop()
+    except BaseException as exc:
+        exc.cleanup_errors = stop_all(toolkit, daemons)
         raise
     return toolkit, daemons
 

@@ -1,3 +1,15 @@
+# PyRUA-Lean next: native PTC embodied Harness
+
+This is the `next` branch of [jiwangyihao/PyRUA-Lean](https://github.com/jiwangyihao/PyRUA-Lean),
+an independent fork of the upstream project. Its online entry point uses the
+official DeepSeek Harness AgentLoop, native PTC executor and Node runtime,
+with a persistent Python Robot Runtime. It does not offer alternate online
+Python-cell, Codex or native-tool modes.
+
+The upstream news, figures and performance tables retained below are historical
+project results, not measurements of this native PTC implementation. Local
+deterministic integration fixtures are not real-model or simulator benchmarks.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
@@ -110,28 +122,42 @@ projects on robot agents that act through Python code:
   - **Cost.** Adapting a task is fully automatic and costs **$21** of API usage on average, plus $5 for a render
     contract; every further episode costs **$0.80** on average, with no robot or operator.
 
-## 🚀 Quick start
+## Quick start on `next`
 
-LIBERO-PRO, RoboTwin 2.0 and RoboCasa365 run on the robot stacks of [RPent](https://github.com/RLinf/RPent): install
-RPent with the robot you want first (the [Quick Start](https://dagroup-pku.github.io/PyRUA-Lean/docs/getting-started/quickstart/) goes through it step by step).
-RoboDojo runs through XPolicyLab and needs no RPent ([RoboDojo](https://dagroup-pku.github.io/PyRUA-Lean/docs/robots/robodojo/)). Agents run through the
-[Codex CLI](https://github.com/openai/codex) 0.155.1, Claude Code, or any OpenAI-compatible endpoint.
+Install the selected robot stack first. LIBERO-PRO, RoboTwin and RoboCasa use
+RPent; other adapters have their own environment requirements. Follow the
+[native quickstart](docs/getting-started/quickstart.md) and
+[package installation guide](packages/dsh-pyrualean/README.md), including
+host peer provisioning and scoped native build approvals.
 
 ```bash
-git clone https://github.com/DAGroup-PKU/PyRUA-Lean.git && cd PyRUA-Lean
-uv pip install -e .       # into the Python environment of your RPent robot stack (or pip)
-pyrualean api             # the robot API the agent sees; no simulator needed
-npm install -g @openai/codex@0.155.1 && codex login      # the agent runtime
-
-# one LIBERO-PRO episode: GPT-6 Astra writes code against robo, at most 40 code cells
-export RPENT_ROOT=/path/to/rpent
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
+git clone --branch next https://github.com/jiwangyihao/PyRUA-Lean.git
+cd PyRUA-Lean
+uv pip install -e '.[runtime]'
+(cd packages/dsh-pyrualean && pnpm install && pnpm run build)
+pyrualean api
+pyrualean play --robot libero --suite libero_spatial_swap --task 7 --seed 2 --provider deepseek-official --model deepseek-flash --primitives no-vla --max-turns 40 --budget-s 7200 --out runs/demo --launcher node --launcher-arg "$PWD/packages/dsh-pyrualean/lib/launch.js" -- --cuda-device 0
 pyrualean summarize runs/demo
 ```
 
-The run directory keeps the episode video, every cell the agent ran with its output, the ledger of primitive
-calls, the token usage and the benchmark's own verdict.
+Use Node >=24.9 and the published DSH `0.2.2-rc.1` packages. Configure an
+available image-capable provider route and its credentials separately through
+the official Harness interface. The example route is not a paper reproduction.
+`--out` must be fresh; robot-specific startup options follow `--`.
+No-VLA is the default and preserves required perception. Select
+`--primitives full` deliberately when VLA resources are available.
+
+Only `run_code` is model-callable. The official generated SDK exposes the
+three robot bindings inside programs; Python owns robot state and the
+authoritative benchmark verdict. A successful `finish` declaration is not
+that verdict. The run separates `robot/result.json`,
+`harness/harness-result.json` and `supervision.json`; unknown verdicts remain
+unknown and unobservable MCP closure is not reported as confirmed cleanup.
+
+See [CLI reference](docs/guide/cli.md), [Agent Configuration](docs/guide/agents.md),
+[Running Episodes](docs/guide/running.md) and [Output Files](docs/guide/outputs.md).
+The official read-only sandbox is not a filesystem-read or network isolation
+guarantee; do not run hostile policies on a credential-rich workstation.
 
 ## 🦾 Robots
 

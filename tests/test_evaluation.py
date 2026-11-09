@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from pyrualean.evaluation import (
     EpisodeMetrics,
     compare_metric_files,
@@ -62,6 +64,37 @@ def test_crashed_and_timed_out_episodes_count_as_failures(tmp_path):
     assert summary["unknown_outcome_episodes"] == 0
     assert summary["statuses"] == {"finished": 1, "error": 1, "timeout": 1}
     assert "KeyError: x" in runs[1].notes
+
+
+def test_unknown_native_verdict_is_not_counted_as_failure(tmp_path):
+    identity = {
+        "schema": "pyrualean-robot-result-v1",
+        "backend": None,
+        "robot": "robocasa",
+        "suite": "target",
+        "task": "OpenDrawer",
+    }
+    unknown = load_episode_result(
+        _result(tmp_path, "unknown", **identity, environment_success=None, status="error")
+    )
+    failed = load_episode_result(
+        _result(tmp_path, "failed", **identity, seed=1, environment_success=False)
+    )
+    solved = load_episode_result(
+        _result(tmp_path, "solved", **identity, seed=2, environment_success=True)
+    )
+    assert unknown.environment_success is None
+    assert unknown.backend == "robocasa"
+    totals = summarize([unknown, failed, solved])
+    assert totals["episodes"] == 3
+    assert totals["native_sr_denominator"] == 2
+    assert totals["unknown_outcome_episodes"] == 1
+    assert totals["native_sr"] == 0.5
+
+
+def test_invalid_benchmark_verdict_is_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        load_episode_result(_result(tmp_path, "invalid", environment_success="false"))
 
 
 def test_env_steps_from_states_counts_chunks_and_servo_steps():

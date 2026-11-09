@@ -3,15 +3,16 @@
 [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) is a bimanual manipulation benchmark in Isaac Sim with a
 public [leaderboard](https://robodojo-benchmark.com/LeaderBoard). PyRUA-Lean runs on it as an
 [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) policy: RoboDojo's own evaluation client runs the simulator
-and judges every episode, and PyRUA-Lean answers it as a policy server. A language model writes Python against
-`robo`, one cell at a time, while the episode runs. No VLA policy, no privileged information.
+and judges every episode. The native branch uses a persistent Python Robot
+Runtime with the official DeepSeek Harness native PTC executor. No VLA policy
+or privileged benchmark progress is exposed to the planner.
 
 ## Overview
 
 | | |
 |---|---|
 | **Robot** | Two ARX-X5 arms with one gripper each; joint actions (`env_cfg_type` `arx_x5`, `action_type` `joint`) |
-| **Agent runtime** | `openai`: any OpenAI-compatible chat endpoint (GPT-6 Astra in our evaluation) |
+| **Agent runtime on `next`** | Official DeepSeek Harness AgentLoop and native PTC/Node executor; provider and model selected explicitly |
 | **Models on the policy side** | SAM3 (segmentation); no VLA |
 | **Tasks** | 42 simulation tasks in five dimensions: Generalization, Precision, Long-Horizon, Memory, Open |
 | **Hardware** | Linux, NVIDIA GPU; SAM3 takes about 8 GB on the policy side, Isaac Sim needs its own share |
@@ -21,7 +22,7 @@ and judges every episode, and PyRUA-Lean answers it as a policy server. A langua
 | Item | Description |
 |---|---|
 | Observation | RoboDojo's default observation: three colour images (`cam_head`, `cam_left_wrist`, `cam_right_wrist`), the joint and end-effector state of both arms, and the instruction. No depth image, no camera matrices, no object poses. |
-| Action | The agent's cells call `robo`'s primitives; each motion is solved to joint targets in the policy server and sent to the client as native actions. |
+| Action | Native PTC programs invoke Robot primitives through the generated MCP bindings; motions are solved to native joint targets in the Python runtime. |
 | Success | RoboDojo's own check of the scene. The agent never sees it; when a program finishes before the task is solved, RoboDojo judges the scene as it stands. |
 | Task prompt | The task's instruction, and one knowledge text for every task: how the tools behave and how RoboDojo judges an episode (for most tasks: both arms back at their start pose with the grippers open). No task recipes. |
 
@@ -46,81 +47,70 @@ the directory was copied; it keeps the environment's `torch` and `torchvision` a
 `download_assets.sh modelscope` fetches the checkpoint from the ModelScope mirror, and `SAM3_CHECKPOINT_PATH` names a
 checkpoint kept elsewhere. The simulator's environment needs nothing beyond RoboDojo's own installation.
 
+Those scripts provide the existing benchmark/adapter environment. For native
+execution, also install this fork's `runtime` extra in that environment and
+build the [native Harness package](../guide/native-package.md).
+Do not let a copied upstream installer replace the intended fork checkout.
+
 ## Model Configuration
 
-The cells are written by a model behind an OpenAI-compatible chat endpoint:
+Configure an image-capable provider through the official Harness interface,
+then pass `--provider` and `--model` explicitly to native `play`.
+`--reasoning` defaults to `high` and must suit that route. The common
+generation and policy-time limits are `--max-turns` and `--budget-s`.
 
-```bash
-export OPENAI_BASE_URL=https://YOUR_API_HOST/v1
-export OPENAI_API_KEY=...
-export PYRUALEAN_MODEL=gpt-6-astra          # the model's name at that endpoint
-```
-
-The adapter's `deploy.yml` sets the episode:
-
-| Key | Default | Meaning |
-|---|---|---|
-| `max_turns` | `100` | decision budget: code cells per episode |
-| `budget_s` | `5400` | wall-clock limit of an episode, in seconds |
-| `images` | `on-demand` | the model sees a camera only when its code asks for it (`robo.show`) |
-| `feedback` | `pure` | a tool call returns what the code printed, nothing else |
-| `openai_options` | `max_tokens: 8192`, `nudges: 20`, `extra_body: {reasoning_effort: high}` | the longest reply, the replies without a tool call tolerated, and JSON merged into every request |
+Historical XPolicyLab `deploy.yml` settings such as `openai_options`, Python
+cell feedback and old runtime selectors are not the native Harness profile.
+See [Agent Configuration](../guide/agents.md) and [CLI Reference](../guide/cli.md).
 
 ## Task Selection
 
-| Option | Meaning |
+| Native option | Meaning |
 |---|---|
-| `--task` / `task_name` | A RoboDojo task, e.g. `stack_blocks`. |
-| `--seed` / `seed` | The layout set: `0`, `1` or `2`, each with its own layouts of every task. |
-| `--eval-num` | Episodes of the task; `native` runs RoboDojo's own number (50, or 25 for each half of a Generalization task). Start with `1`: an episode took about 25 LLM calls and 13 minutes in the paper's runs, about $2.4 at GPT-6 Astra's gateway price. |
-| `--ckpt` / `ckpt_name` | Ignored: there are no weights. `no-checkpoint` is the placeholder. |
+| `--task` | Task name, for example `stack_blocks`. |
+| `--seed` | The layout selected within the host's evaluation set; pass it explicitly. |
+| `--eval-seed` after `--` | Host evaluation set: `0`, `1` or `2`. |
+| `--source-root` after `--` | RoboDojo checkout; defaults from `ROBODOJO_SOURCE_ROOT` or the installed runtime. |
+| `--xpolicylab-root` after `--` | Optional XPolicyLab checkout override. |
 
-## Run a Task
+Native `play` supervises one episode. Historical `--eval-num` and adapter
+checkpoint arguments belong to the benchmark's upstream batch workflow,
+not to the common native Harness parser.
 
-=== "RoboDojo CLI"
+## Run a Native Episode
 
-    From the RoboDojo checkout, the official entry point:
+Use an environment compatible with both this Robot host and RoboDojo's
+evaluation client. Install the native launcher, configure its provider,
+and set `ROBODOJO_SOURCE_ROOT` to the benchmark checkout:
 
-    ```bash
-    bash scripts/robodojo.sh eval --policy-dir XPolicyLab/policy/PyRUA_Lean --task stack_blocks \
-        --ckpt no-checkpoint --policy-env <policy env> --eval-env <simulator env> \
-        --env-cfg arx_x5 --action-type joint --seed 0 --eval-num native
-    ```
+```bash
+pyrualean play --robot robodojo_xpl_rgb --task stack_blocks --seed 0 --provider deepseek-official --model deepseek-flash --primitives no-vla --out runs/robodojo-native -- --source-root "${ROBODOJO_SOURCE_ROOT:?Set ROBODOJO_SOURCE_ROOT to the benchmark checkout}" --eval-seed 0
+```
 
-    `robodojo.sh server` (on the policy machine) and `robodojo.sh client` (on the simulator machine, with
-    `--policy-host` and `--policy-port`) run the two sides apart; give both `--action-type joint` and the same
-    `--ckpt`, since their default is `ee`.
+The host starts the benchmark-side client for its episode. The provider
+route is an example, not a reproduction of the paper's GPT-6 Astra setup.
+Real simulator validation is separate from deterministic MCP integration.
 
-=== "Adapter"
-
-    ```bash
-    cd XPolicyLab/policy/PyRUA_Lean
-    bash eval.sh <bench_name> <task_name> <ckpt_name> <env_cfg_type> <action_type> <seed> \
-      <policy_gpu_id> <env_gpu_id> <policy_conda_env> <eval_env_conda_env>
-
-    # example
-    bash eval.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 0 pyrualean RoboDojo
-    ```
-
-=== "Wiring check"
-
-    No simulator and no model call: XPolicyLab's debug client exercises the loop, the action keys and their
-    dimensions.
-
-    ```bash
-    cd XPolicyLab/policy/PyRUA_Lean
-    EVAL_ENV_TYPE=debug bash eval.sh RoboDojo stack_bowls no-checkpoint arx_x5 joint 0 0 0 pyrualean RoboDojo
-    ```
+The upstream `robodojo.sh eval` and adapter `eval.sh` workflows describe
+the historical policy integration. They do not select a Python-cell
+compatibility mode in native `play`. XPolicyLab's debug client remains a
+bridge/action-shape check, not proof that the native executor or a real
+simulator task succeeds.
 
 ## View Results
 
 - RoboDojo records every episode under `eval_result/` of its checkout; `bash scripts/robodojo.sh summarize` writes the
   leaderboard's table (SR and Score per dimension) to `eval_result/RoboDojo/_summary.md`. A task counts there only
   once all its episodes for that seed are in.
-- Each episode's programs, tool calls and full transcript are kept under the adapter's `result_dir`:
-  `./results/<task>_l<layout>_s<seed>-<time>/`.
+- Native Python backend artifacts belong under `robot/`; Harness events
+  and usage provenance belong to `harness/harness-result.json`.
+- Inspect supervision, SDK endings and cleanup evidence separately from
+  RoboDojo's authoritative verdict. See [Output Files](../guide/outputs.md).
 
 ## Results
+
+These are historical upstream Python-cell results, not native PTC
+measurements or outcomes from local deterministic fixtures.
 
 GPT-6 Astra, seed 0, all 42 tasks (2,100 episodes):
 
@@ -137,9 +127,10 @@ An episode takes 25.7 LLM calls on average.
 
 - **Evaluation client** (RoboDojo, in the simulator's environment) owns Isaac Sim: it builds the observation,
   counts the task's action budget and gives the verdict.
-- **Policy server** (XPolicyLab's server with the adapter, in the policy environment) runs the PyRUA-Lean episode:
-  the agent loop, the sandboxed cells, the primitives (inverse kinematics, gripper, perception) and SAM3.
-- **Model endpoint** writes the cells.
+- **Python Robot Runtime** owns the bridge, primitives, serialized Robot
+  calls, authoritative verdict collection and backend cleanup.
+- **Official DeepSeek Harness** owns model requests, native PTC execution
+  and image attachment projection.
 
 The two sides talk XPolicyLab's websocket protocol (`update_obs` / `get_action`). A model may think for minutes
 between two actions, so the policy server answers "wait" until the next action is ready and the client asks again;

@@ -22,12 +22,16 @@ another unit than frames.
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 RESULT_SCHEMA = "pyrualean-episode-v2"
+_CUDA_LAUNCH_LOCK = threading.RLock()
 
 
 def resolve_rpent_root(explicit: str | None = None) -> Path:
@@ -53,6 +57,48 @@ def resolve_rpent_root(explicit: str | None = None) -> Path:
         raise FileNotFoundError(
             "RPent not found: set RPENT_ROOT or run inside RPent's environment"
         ) from exc
+
+
+@contextlib.contextmanager
+def preserve_rpent_cuda_allocation(rpent_root: str | None = None):
+    """Keep an inherited scheduler allocation in this service's RPent children.
+
+    RPent's ``--cuda-device`` selects a physical device, whereas the service
+    uses logical device zero within its inherited mask. Adapt only owned
+    daemon construction during boot; do not change the installed RPent code,
+    selected interpreter, process lifetime, or the parent's environment.
+    """
+    allocation = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if allocation is None:
+        yield
+        return
+    resolve_rpent_root(rpent_root)
+    from rpent.utils.daemon import ProcessDaemon
+
+    arguments = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    arguments.add_argument("--cuda-device")
+    with _CUDA_LAUNCH_LOCK:
+        original = ProcessDaemon.__init__
+
+        def initialize(self, name, cmd, **options):
+            command = list(cmd)
+            # RPent builds Python daemon commands; removing its physical GPU
+            # selector preserves the child's default logical cuda:0. Keep the
+            # executable and entrypoint, including "-m" wrappers, unchanged.
+            if len(command) >= 2:
+                _, remaining = arguments.parse_known_args(command[2:])
+                command = command[:2] + remaining
+            options["env_overrides"] = {
+                **(options.get("env_overrides") or {}),
+                "CUDA_VISIBLE_DEVICES": allocation,
+            }
+            original(self, name, command, **options)
+
+        ProcessDaemon.__init__ = initialize
+        try:
+            yield
+        finally:
+            ProcessDaemon.__init__ = original
 
 
 class RpentBackend:
@@ -105,17 +151,24 @@ class RpentBackend:
         self._toolkit.cancel_active_and_wait()
 
 
-def stop_all(toolkit: Any, daemons: list[Any]) -> None:
-    """Close the toolkit and stop its servers, ignoring errors."""
+def stop_all(toolkit: Any, daemons: list[Any]) -> list[str]:
+    """Close owned resources in reverse order, retaining every cleanup failure.
 
-    import contextlib
-
+    Callers that only need best-effort shutdown may ignore the returned list.
+    No caller-owned daemon should appear in ``daemons``.
+    """
+    errors: list[str] = []
     if toolkit is not None:
-        with contextlib.suppress(Exception):
+        try:
             toolkit.close()
+        except Exception as exc:
+            errors.append(f"toolkit.close: {type(exc).__name__}: {exc}")
     for daemon in reversed(daemons):
-        with contextlib.suppress(Exception):
+        try:
             daemon.stop()
+        except Exception as exc:
+            errors.append(f"{type(daemon).__name__}.stop: {type(exc).__name__}: {exc}")
+    return errors
 
 
 __all__ = ["RESULT_SCHEMA", "RpentBackend", "resolve_rpent_root", "stop_all"]

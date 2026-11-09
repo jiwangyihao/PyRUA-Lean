@@ -1,0 +1,45 @@
+# Overlay for the official sdk-minimal profile, not the base profile.
+- id: tool-executor-native
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: mcp-resources
+  disabled: true
+# One admitted step is one provider generation attempt; never replay a request.
+- id: llm-retry
+  disabled: true
+- id: sandbox-policy
+  config:
+    mode: read-only
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: []
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+    personaPrefix: You operate the assigned robot through the generated program SDK. A finish declaration is not a benchmark verdict.
+- insert:
+    - id: pyrualean-credentials
+      name: '@deepseek-ai/dsh-credentials-local'
+      config:
+        watch: false
+    - id: ptc-runtime
+      name: '@deepseek-ai/dsh-ptc-runtime-node'
+      config:
+        executionMode: per-call
+    - id: tool-executor-ptc
+      name: '@deepseek-ai/dsh-tool-executor-ptc'
+      config:
+        maxParallelSubCalls: 1
+    - id: pyrualean-episode
+      name: './lib/index.js'
+      config:
+        readyFile: !!js process.env.PYRUALEAN_DSH_READY_FILE
+        sessionId: !!js process.env.PYRUALEAN_DSH_SESSION_ID
+        stateFile: !!js process.env.PYRUALEAN_DSH_STATE_FILE

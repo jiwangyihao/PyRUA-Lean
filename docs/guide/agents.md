@@ -1,75 +1,84 @@
 # Agent Configuration
 
-Pick who runs the agent loop with one flag:
+The `next` branch uses one online runtime: the official DeepSeek Harness
+AgentLoop with its native PTC executor and Node runtime. Python owns the
+persistent Robot Runtime and benchmark lifecycle, not a second model loop.
+There are no Codex, Claude, native-tool or Python-cell runtime selectors.
+
+## Version and installation boundary
+
+The native package targets DSH `0.2.2-rc.1`, Node `>=24.9.0`,
+Cordis `4.1.0` and scoped `@deepseek-ai/schemastery` `3.19.0`.
+Install the Python `runtime` extra in the robot-stack environment and follow
+the [package guide](native-package.md) for the compiled
+Harness bundle, launcher and installed-host checks.
+
+The package overlays the official `sdk-minimal` profile. It replaces the
+native executor with official PTC/Node components and disables unrelated
+model-facing filesystem, working-directory, shell and MCP resource tools.
+The required host filesystem, subprocess, sandbox, attachment, session and
+model services remain official implementations.
+
+## Provider and model selection
+
+`play` requires explicit `--provider` and `--model` values:
 
 ```bash
-pyrualean play --runtime {codex,claude,openai} ...
+pyrualean play --robot libero --suite libero_spatial_swap --task 7 --seed 2 --provider deepseek-official --model deepseek-v4-flash --reasoning high --out runs/demo -- --cuda-device 0
 ```
 
-Every runtime gets the same prompt, the same `python` (or `run_program`) and `finish` tools and the same budgets,
-and the episode is judged the same way. They differ in which product drives the conversation and what it adds:
-Codex keeps its own shell, sandboxed to the workspace; Claude Code its read-only `Read`, `Glob` and `Grep`; the
-`openai` loop adds nothing.
+This is an example route, not a reproduced paper configuration. Configure
+credentials and any custom endpoint through the official Harness provider
+interface. The stock DeepSeek provider uses `DEEPSEEK_API_KEY`.
+The selected route must support image input when observations are supplied.
+Reasoning effort must be appropriate for that route.
 
-| `--runtime` | What it is | When to pick it |
-|---|---|---|
-| `codex` (default) | The [Codex CLI](https://github.com/openai/codex) runs the loop; PyRUA-Lean serves it the tools. | GPT models, with a Codex login or an OpenAI Responses endpoint. |
-| `claude` | Claude Code, through the Claude Agent SDK. | Claude models. |
-| `openai` | A plain loop in PyRUA-Lean against any OpenAI-compatible chat-completions endpoint: a gateway, or a local SGLang or vLLM server. | Open models such as [PyRUA-Lean Coder](../models/coder.md); RoboDojo. |
+There is no PyRUA-specific `--base-url`, `--api-key-env` or `--openai-*`
+transport configuration on the native entry point. Use repeatable `--patch`
+options for supported official provider overlays, not a private model loop
+or a replacement executor. Patches are trusted host code.
 
-`--model` names the model as the endpoint knows it. `--reasoning` sets the reasoning effort of Codex and Claude Code
-(default `xhigh`); with `openai`, put it in `--openai-extra-body`.
+## Ownership and credentials
 
-## Codex
+Each episode owns a fresh Harness lifecycle and Python Robot Runtime.
+`--home` selects an explicit DeepSeek home; by default the supervisor uses
+private state under the fresh run directory. Do not reset an existing user
+profile or reuse a previous readiness document to replay uncertain actions.
 
-```bash
-npm install -g @openai/codex@0.155.1
-```
+The supervisor generates a Robot transport token in
+`PYRUALEAN_ROBOT_TOKEN`. Readiness carries only the environment-variable
+name. This credential is separate from provider credentials and must not
+enter model input, program environment, persisted patches or results.
 
-- Without further options the code arm uses whatever provider the Codex home is logged in to.
-- `--base-url https://host/v1 --api-key-env MY_KEY` sends it to an endpoint instead (the key is read from the
-  variable `MY_KEY`). Codex speaks the Responses API there; a server that serves only chat completions needs
-  `--runtime openai`.
-- For a run nothing else may leak into, give it a clean Codex home with `--codex-home`: a directory with only the
-  credentials and a `config.toml` that sets `approval_policy = "never"` and `memories = false` under `[features]`.
-  `--codex-bin` should point at the real Codex binary, not a wrapper.
-- Long episodes: with `gpt-6-astra` Codex assumes a 272k-token window and compacts the conversation at a threshold
-  derived from it. The paper's runs set `model_auto_compact_token_limit = 945000` in the Codex home's `config.toml`
-  (or `CODEX_AUTO_COMPACT_TOKEN_LIMIT=945000`), so no episode was compacted; `result.json` records the setting
-  (`host.codex_context`) and any compaction (`generation.compactions`).
+The published MCP client does not provide general response-body redaction.
+This integration is restricted to the owned authenticated loopback Robot
+service, whose authorization failures use a constant response. It does not
+claim protection against an arbitrary service deliberately echoing a
+credential in an error response.
 
-!!! tip "GPT-6 Astra on Codex 0.155.1"
+## Execution and security limits
 
-    Codex 0.155.1 runs `gpt-6-astra` in "code mode", which hides every tool behind one JavaScript tool. PyRUA-Lean
-    passes Codex a model catalog that turns this off (direct function calls, as in the paper's runs), so nothing needs
-    to be done for `play` and `generate`.
+Only `run_code` is directly callable by the model. Robot methods are reached
+through the official generated program SDK and MCP bridge. Both Python
+admission and Harness policy enforce terminal state; failed `finish`
+validation remains recoverable.
 
-## Claude Code
+The bundle selects the official read-only sandbox policy rather than
+silently inheriting `danger-full-access`. Tool visibility is not filesystem
+read isolation, network isolation or a credential-confidentiality boundary.
+Consult the package guide and the official sandbox backend's observed
+enforcement before running untrusted policies on a credential-rich host.
 
-```bash
-pip install claude-agent-sdk          # into the robot stack's environment
-pyrualean play --runtime claude --model <claude model> --claude-cli /path/to/claude ...
-```
+Cancellation closes the whole owned Harness and separately drains Python
+work. Public SDK disposal evidence must not be described as an unobservable
+MCP transport-closure acknowledgement. Preserve cleanup uncertainty and
+native blocked/error reasons.
 
-Claude Code reaches the model the way it is configured to (`ANTHROPIC_*` variables). Opus 5.5 needs Claude Code
-2.1.280 or newer. `--reasoning none` turns thinking off.
+## Verification scope
 
-## OpenAI-compatible endpoints
-
-```bash
-pyrualean play --runtime openai --base-url http://127.0.0.1:30000/v1 --api-key-env MY_KEY \
-    --model <model name> ...
-```
-
-Without `--base-url` and `--api-key-env`, the loop reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
-
-| Option | Meaning (default) |
-|---|---|
-| `--openai-max-tokens` | the longest reply (`4096`) |
-| `--openai-extra-body` | JSON merged into every request, e.g. `{"reasoning_effort": "high"}` |
-| `--openai-nudges` | replies without a tool call tolerated before the episode ends (`2`) |
-| `--openai-tool-choice` | `auto` or `required` (`auto`) |
-| `--openai-temperature`, `--openai-timeout-s` | sampling temperature, request timeout (`900` s) |
-| `--image-max-side` | downscale images to this longest side (`0`: keep) |
-
-A rate-limited endpoint (HTTP 429) is waited out, not counted as a failure.
+Component tests, package imports, base-profile initialization, installed
+plugin loading and executor/MCP integration establish different boundaries.
+Passing one does not establish the others. Deterministic provider/backend
+fixtures are not evidence of real model quality or simulator success.
+See [Running Episodes](running.md), [Output Files](outputs.md) and the
+package guide for the corresponding records and verification procedure.

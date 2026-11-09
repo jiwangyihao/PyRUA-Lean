@@ -15,6 +15,12 @@ ______________________________________________________________________
 
 ## Introduction
 
+This documentation belongs to the fork's `next` branch. Its online entry
+point uses the official DeepSeek Harness AgentLoop, native PTC executor and
+Node runtime with a persistent Python Robot Runtime. The upstream research
+overview and figures below are historical results, not measurements of this
+native implementation or of its deterministic integration fixtures.
+
 **PyRUA-Lean** (*Py*thon for lean *R*obot-*U*se *A*gents, the robot counterpart of computer-use agents)
 turns a robot into a Python object. A tool-calling agent spends a full LLM call on every small step of a task
 and re-sends everything before it each time. A PyRUA-Lean agent writes code against `robo` instead, so one call
@@ -37,23 +43,28 @@ PyRUA-Lean has three parts so far:
   instances, goes from **18.8% to 44.1%** on 655 task instances it never saw in training, above the Qwen3.5-27B base
   model (29.2%).
 
-## Quick Start
+## Quick Start on `next`
+
+Install the selected robot stack first, then use the fork's native runtime:
 
 ```bash
-git clone https://github.com/DAGroup-PKU/PyRUA-Lean.git && cd PyRUA-Lean
-uv pip install -e .       # into the Python environment of your RPent robot stack (or pip)
-pyrualean api             # the robot API the agent sees; no simulator needed
-
-# one LIBERO-PRO episode: GPT-6 Astra writes code against robo, at most 40 code cells
-export RPENT_ROOT=/path/to/rpent
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
-pyrualean summarize runs/demo
+git clone --branch next https://github.com/jiwangyihao/PyRUA-Lean.git
+cd PyRUA-Lean
+uv pip install -e '.[runtime]'
+(cd packages/dsh-pyrualean && pnpm install && pnpm run build)
+pyrualean play --help
 ```
 
-LIBERO-PRO, RoboTwin 2.0 and RoboCasa365 run on [RPent](https://github.com/RLinf/RPent)'s robot stacks (the
-[Quick Start](getting-started/quickstart.md) sets one up step by step); RoboDojo runs through XPolicyLab and needs no
-RPent ([RoboDojo](robots/robodojo.md)).
+Use Node >=24.9 and published DSH `0.2.2-rc.1` packages. The
+[Quick Start](getting-started/quickstart.md) gives the native episode command
+and robot prerequisites. The [package guide](guide/native-package.md)
+covers host peers, native build approvals and installed-plugin verification.
+
+`play` requires a robot, task, provider, model and fresh output directory.
+It has no `--arm` or `--runtime` selector. Robot-specific startup options
+follow `--`; no-VLA is the default and does not remove required perception.
+See [CLI Reference](guide/cli.md), [Agent Configuration](guide/agents.md)
+and [Output Files](guide/outputs.md).
 
 ## Where to go next
 

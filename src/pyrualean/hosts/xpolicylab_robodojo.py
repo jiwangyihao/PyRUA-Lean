@@ -59,6 +59,7 @@ from typing import Any
 from ..prompt import TaskCard
 from ..robodojo import _arm_state
 from . import robodojo_tools as tools
+from .common import stop_all
 from .robodojo_native import CAMERAS, NativeBackend, NativeToolkit
 from .rpent_robodojo import Cell, _fmt, _opening, add_cell_args, cell_from_args
 from .xpolicylab_bridge import Bridge, BridgeEnv, serve
@@ -426,10 +427,8 @@ def boot(
         )
         bridge.first_obs(boot_timeout_s, alive=lambda: client.alive() and server.error is None)
         toolkit = _toolkit(bridge, cell, out_dir, env_only, alive=client.alive, depth=depth)
-    except BaseException:
-        for daemon in reversed(daemons):
-            with contextlib.suppress(Exception):
-                daemon.stop()
+    except BaseException as exc:
+        exc.cleanup_errors = stop_all(None, daemons)
         raise
     return toolkit, daemons
 

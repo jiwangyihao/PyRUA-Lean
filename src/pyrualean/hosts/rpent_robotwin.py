@@ -174,6 +174,7 @@ def boot(
     *,
     rpent_root: str | None = None,
     env_only: bool = False,
+    vla_enabled: bool = True,
     vla_endpoint: str | None = None,
     env_endpoint: str | None = None,
     vla_model_path: str | None = None,
@@ -184,6 +185,7 @@ def boot(
 
     ``env_only`` boots just the simulator (enough to dump a task card); the
     VLA client is then ``None`` and ``lingbot_act`` unusable.
+    ``vla_enabled=False`` omits only the VLA without changing simulator startup.
     ``vla_endpoint`` (``[ws://]host:port``) attaches to a shared, already
     running LingBot server instead of spawning a private one (RPent's own
     ``--vla-endpoint``); ``env_endpoint`` likewise for the simulator, which is
@@ -222,13 +224,14 @@ def boot(
         output_dir=str(out_dir),
     )
     spec = get_robot_spec()
-    components = {"env"} if env_only else None
+    components = {"env"} if env_only or not vla_enabled else None
     daemons, runtime_kwargs = spec.init_runtime(args, out_dir, events, components)
-    if env_only:
+    if env_only or not vla_enabled:
         runtime_kwargs.setdefault("model", None)
-    from robots.robotwin.toolkit import RoboTwinToolkit
 
+    toolkit = None
     try:
+        from robots.robotwin.toolkit import RoboTwinToolkit
         # What RPent's ``get_toolkit`` does, minus the RunConfig it only reads
         # ``memory_dir`` from.
         toolkit = RoboTwinToolkit(
@@ -236,10 +239,8 @@ def boot(
             dashboard_events=events,
             memory=MemoryManager(root=memory_dir),
         )
-    except BaseException:
-        for daemon in reversed(daemons):
-            with contextlib.suppress(Exception):
-                daemon.stop()
+    except BaseException as exc:
+        exc.cleanup_errors = stop_all(toolkit, daemons)
         raise
     return toolkit, daemons
 

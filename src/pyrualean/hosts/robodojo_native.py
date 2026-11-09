@@ -270,6 +270,15 @@ class NativeToolkit:
 
     def cancel_active_and_wait(self) -> None:
         self._primitives.cancelled.set()
+        cancel = getattr(self._primitives.env, "cancel", None)
+        try:
+            if callable(cancel):
+                cancel()
+        finally:
+            # Setting the flag alone cannot wake Bridge.step. Wait until the
+            # real handler has unwound, not merely its asyncio request.
+            with self._lock:
+                pass
 
     def close(self) -> None:
         self._primitives.cancelled.set()
@@ -297,6 +306,14 @@ class NativeBackend:
 
     def solved(self) -> bool:
         return self._toolkit.solved()
+
+    def final_verdict(self) -> bool | None:
+        bridge = getattr(self._toolkit._primitives.env, "bridge", None)
+        if bridge is not None:
+            verdict = bridge.over
+            if verdict is None or verdict.get("abandoned") or "success" not in verdict:
+                return None
+        return self.solved()
 
     def episode_over(self) -> bool:
         return self._toolkit.episode_over()

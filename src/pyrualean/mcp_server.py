@@ -18,8 +18,10 @@ reviewer model in the loop.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import socket
 import threading
+import time
 from typing import Any
 
 SERVER_NAME = "pyrualean"
@@ -49,7 +51,45 @@ def _result_to_mcp(result: Any) -> tuple[list[Any], bool]:
     return out, is_error
 
 
-def _build_asgi_app(toolkit: Any, *, annotations: dict[str, Any] | None) -> Any:
+async def _execute_tool(toolkit: Any, name: str, arguments: dict[str, Any]) -> Any:
+    """A cancelled request does not mean its Python worker has stopped.
+
+    Keep the executor future alive, interrupt the backend through its owner,
+    and wait for both the interrupt and the actual worker before propagating
+    cancellation. In particular, never retry a possibly executed action.
+    """
+    loop = asyncio.get_running_loop()
+    worker = loop.run_in_executor(None, toolkit.execute_tool, name, arguments)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        import anyio
+
+        # MCP runs inside AnyIO cancellation scopes. Shield those as well as
+        # the executor future, otherwise repeated cancellation can starve the
+        # event loop that must deliver the worker's completion.
+        with anyio.CancelScope(shield=True):
+            cancel = getattr(toolkit, "cancel", None)
+            interrupt = loop.run_in_executor(None, cancel) if callable(cancel) else None
+            for future in (interrupt, worker):
+                if future is None:
+                    continue
+                while not future.done():
+                    try:
+                        await asyncio.shield(future)
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        break
+                # RobotSurface retains backend cancellation failures.
+                if not future.cancelled():
+                    future.exception()
+        raise
+
+
+def _build_asgi_app(
+    toolkit: Any, *, annotations: dict[str, Any] | None, token: str | None = None
+) -> Any:
     from mcp import types
     from mcp.server.lowlevel import Server
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -71,15 +111,19 @@ def _build_asgi_app(toolkit: Any, *, annotations: dict[str, Any] | None) -> Any:
             tools.append(types.Tool(**kwargs))
         return tools
 
-    @app.call_tool()
+    @app.call_tool(validate_input=not getattr(toolkit, "validates_arguments", False))
     async def _call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        lookup = name.split("__")[-1] if name.startswith("mcp__") else name
+        lookup = name
+        if not getattr(toolkit, "validates_arguments", False) and name.startswith("mcp__"):
+            lookup = name.split("__")[-1]
         async with lock:
-            result = await asyncio.get_running_loop().run_in_executor(
-                None, toolkit.execute_tool, lookup, arguments or {}
-            )
+            result = await _execute_tool(toolkit, lookup, arguments)
         content, is_error = _result_to_mcp(result)
-        return types.CallToolResult(content=content, isError=is_error)
+        kwargs: dict[str, Any] = {"content": content, "isError": is_error}
+        structured = getattr(result, "structured_content", None)
+        if structured is not None:
+            kwargs["structuredContent"] = structured
+        return types.CallToolResult(**kwargs)
 
     manager = StreamableHTTPSessionManager(app=app, stateless=True, json_response=True)
 
@@ -100,15 +144,28 @@ def _build_asgi_app(toolkit: Any, *, annotations: dict[str, Any] | None) -> Any:
                     break
             return
         if scope["type"] == "http":
+            if token is not None:
+                headers = scope.get("headers", [])
+                credentials = [v for k, v in headers if k.lower() == b"authorization"]
+                authorized = len(credentials) == 1 and hmac.compare_digest(
+                    credentials[0], ("Bearer " + token).encode("ascii")
+                )
+                # Browser origins are not clients of this process-owned API.
+                origin = any(k.lower() == b"origin" for k, _ in headers)
+                if not authorized or origin:
+                    await send({
+                        "type": "http.response.start",
+                        "status": 403 if origin else 401,
+                        "headers": [(b"content-type", b"text/plain"),
+                                    (b"www-authenticate", b"Bearer")],
+                    })
+                    await send({"type": "http.response.body", "body": b"Unauthorized"})
+                    return
             await manager.handle_request(scope, receive, send)
 
     return asgi
 
 
-def _free_port(host: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
 
 
 class ArmMcpServer:
@@ -121,52 +178,84 @@ class ArmMcpServer:
         host: str = "127.0.0.1",
         port: int = 0,
         annotations: dict[str, Any] | None = None,
+        token: str | None = None,
     ) -> None:
         self._toolkit = toolkit
         self._host = host
-        self._port = port or _free_port(host)
+        self._port = port
         self._annotations = annotations
+        self._token = token
+        self._socket: socket.socket | None = None
         self._server: Any = None
         self._thread: threading.Thread | None = None
 
     @property
     def url(self) -> str:
-        return f"http://{self._host}:{self._port}/mcp/"
+        host = f"[{self._host}]" if ":" in self._host else self._host
+        return f"http://{host}:{self._port}/mcp/"
 
     def start(self, *, ready_timeout_s: float = 30.0) -> str:
         import httpx
         import uvicorn
 
-        app = _build_asgi_app(self._toolkit, annotations=self._annotations)
-        config = uvicorn.Config(app, host=self._host, port=self._port, log_level="warning")
-        self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._server.run, daemon=True, name="arm-mcp")
-        self._thread.start()
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "hc", "version": "0"},
-            },
-        }
-        with httpx.Client(
-            transport=httpx.HTTPTransport(retries=10),
-            timeout=httpx.Timeout(ready_timeout_s, connect=2),
-            trust_env=False,
-        ) as client:
-            response = client.post(self.url, json=body, headers={"Accept": "application/json"})
-            if not (response.is_success and "result" in response.json()):
-                raise RuntimeError(f"MCP server not ready: {response.status_code}")
-        return self.url
+        if self._thread is not None:
+            raise RuntimeError("MCP server has already been started")
+        app = _build_asgi_app(
+            self._toolkit, annotations=self._annotations, token=self._token
+        )
+        family = socket.AF_INET6 if ":" in self._host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        self._socket = sock
+        try:
+            sock.bind((self._host, self._port))
+            sock.listen(128)
+            self._port = int(sock.getsockname()[1])
+            config = uvicorn.Config(
+                app, host=self._host, port=self._port, log_level="warning", access_log=False
+            )
+            self._server = uvicorn.Server(config)
+            self._thread = threading.Thread(
+                target=self._server.run, kwargs={"sockets": [sock]}, daemon=True, name="arm-mcp"
+            )
+            self._thread.start()
+            body = {
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "pyrualean-readiness", "version": "1"},
+                },
+            }
+            headers = {"Accept": "application/json, text/event-stream"}
+            if self._token is not None:
+                headers["Authorization"] = "Bearer " + self._token
+            deadline = time.monotonic() + ready_timeout_s
+            with httpx.Client(timeout=1.0, trust_env=False) as client:
+                while time.monotonic() < deadline:
+                    try:
+                        response = client.post(self.url, json=body, headers=headers)
+                    except httpx.TransportError:
+                        if not self._thread.is_alive():
+                            raise RuntimeError("MCP server exited before readiness") from None
+                        time.sleep(0.02)
+                        continue
+                    if response.is_success and "result" in response.json():
+                        return self.url
+                    raise RuntimeError(f"MCP server not ready: {response.status_code}")
+            raise TimeoutError("MCP server readiness timed out")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self, *, timeout_s: float = 5.0) -> None:
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=timeout_s)
+            if self._thread.is_alive():
+                raise TimeoutError("MCP server did not stop; resources are still live")
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
 
 
 __all__ = ["ArmMcpServer", "SERVER_NAME"]

@@ -4,16 +4,16 @@
 universities, companies and research institutes worldwide, including Hugging Face, NVIDIA and Tsinghua University. It runs on
 [GenieSim](https://github.com/AgibotTech/genie_sim): the G2 robot in Isaac Sim, on four boards (instruction following,
 spatial reasoning, general manipulation and robustness). GenieSim's own benchmark runs the simulator and judges every
-episode, and asks a policy for actions over its inference protocol; PyRUA-Lean answers it as that policy. A language
-model writes Python against `robo`, one cell at a time, while the episode runs. No VLA policy, no privileged
-information.
+episode. The native branch connects the persistent Python Robot Runtime to
+the official DeepSeek Harness native PTC executor. The Robot library uses
+no VLA policy and must not expose privileged benchmark progress.
 
 ## Overview
 
 | | |
 |---|---|
 | **Robot** | AgiBot G2 (`G2_omnipicker`): two 7-joint arms with one gripper each, a 5-joint waist and a wheeled base |
-| **Agent runtime** | `openai`: any OpenAI-compatible chat endpoint (GPT-6.1 Sol, reasoning effort `high`, in our runs) |
+| **Agent runtime on `next`** | Official DeepSeek Harness AgentLoop and native PTC/Node executor; provider and model are selected explicitly |
 | **Models on the policy side** | SAM3 (segmentation), as one HTTP service for every policy process; no VLA |
 | **Boards** | `instruction`, `spatial`, `manip`, `robust` |
 | **Hardware** | Linux x86_64, Python 3.11 or 3.12 (the arm IK's wheels); an NVIDIA GPU for SAM3 (about 10 GB). The simulator runs on the platform, or wherever you run GenieSim |
@@ -32,7 +32,7 @@ information.
 1. The policy environment, from a PyRUA-Lean checkout:
 
     ```bash
-    pip install -e ".[robocoliseum]"
+    pip install -e ".[runtime,robocoliseum]"
     ```
 
     The extra installs the bridge's and perception's packages and the benchmark's arm IK, `ik_solver`, which is not
@@ -57,77 +57,63 @@ information.
 
 ## Model Configuration
 
-The cells are written by a model behind an OpenAI-compatible chat endpoint, with `play`'s options:
+Configure an image-capable provider through the official Harness interface.
+Native `play` requires `--provider` and `--model`; `--reasoning` defaults to
+`high` and must suit that route. Endpoint and sampling settings belong to
+the official provider configuration, not legacy `--openai-*` flags.
 
-| Option | Our runs | Meaning |
-|---|---|---|
-| `--runtime openai` | | the in-process agent loop |
-| `--base-url`, `--api-key-env`, `--model` | the endpoint, the variable holding its key, `gpt-6.1-sol` | |
-| `--openai-extra-body` | `'{"reasoning_effort": "high"}'` | JSON merged into every request |
-| `--openai-max-tokens` | `32000` | the longest reply |
-| `--images` | `on-demand` | the model sees a camera only when its code asks for it (`robo.show`) |
-| `--budget-s` | `1800` | wall-clock limit of an episode, in seconds |
+The original GPT-6.1 Sol Python-cell runs used a different execution
+interface. Their settings and results are historical, not validation of
+this native PTC branch. See [Agent Configuration](../guide/agents.md).
 
 ## Run a Task
 
-=== "Online (RoboColiseum)"
+The native supervisor owns one episode. Install the native launcher and
+configure its provider before starting the policy. Set
+`GENIESIM_OUTPUT_ROOT` to the benchmark output directory if authoritative
+scores are to be read from that run.
 
-    Submit a job for one board on the platform first; it gives the job's `uuid`, its tunnel endpoint, a job token
-    and its `parallelism`. Each agent process dials the platform's gateway and serves one tunnel: start up to
-    `parallelism` of them, and they play the cases the platform sends until it drains the job.
+```bash
+pyrualean play --robot robocoliseum --task g2op_if_pick_block_color --seed 1 --provider deepseek-official --model deepseek-flash --primitives no-vla --budget-s 1800 --out runs/pick_block_color -- --bridge-host 127.0.0.1 --bridge-port 8999 --output-root "${GENIESIM_OUTPUT_ROOT:?Set GENIESIM_OUTPUT_ROOT to the benchmark output directory}"
+```
 
-    ```bash
-    export JOB_UUID=... TUNNEL_ENDPOINT=ws://.../api/challenge/tunnel JOB_TOKEN=...
-    export OPENAI_API_KEY=...
-    for i in $(seq 1 "$PARALLELISM"); do
-      python -m pyrualean.hosts.geniesim_robocoliseum agent --arm cells --out "runs/$JOB_UUID/agent_$i" \
-          --runtime openai --base-url https://YOUR_API_HOST/v1 --api-key-env OPENAI_API_KEY \
-          --model gpt-6.1-sol --openai-extra-body '{"reasoning_effort": "high"}' \
-          --openai-max-tokens 32000 --images on-demand --budget-s 1800 &
-    done
-    wait
-    ```
+While the Robot Runtime waits for the benchmark, start GenieSim in its
+own simulator environment and checkout:
 
-    An agent exits 0 once the job is drained, 1 when its tunnel is refused or stays lost past the gateway's
-    30-second reconnect window, 130 on Ctrl-C. The platform keeps the scores.
+```bash
+python source/geniesim_benchmark/src/geniesim_benchmark/app/app.py --config source/geniesim_benchmark/src/geniesim_benchmark/config/g2op_if_pick_block_color.yaml --benchmark.infer_host 127.0.0.1:8999 --benchmark.model_arc corobot
+```
 
-=== "Your own GenieSim run"
+The bridge address is the benchmark-facing endpoint, not the private
+authenticated MCP endpoint. Native service parsing renames the host's
+`--host`/`--port` options to `--bridge-host`/`--bridge-port`; backend options
+belong after `--`. The task, seed, provider and output directory are explicit.
 
-    Start the policy first, then the benchmark with its inference host pointing at it:
-
-    ```bash
-    python -m pyrualean.play --robot robocoliseum --arm cells --out runs/pick_block_color \
-        --task g2op_if_pick_block_color --port 8999 --output-root <genie_sim>/output \
-        --runtime openai --base-url https://YOUR_API_HOST/v1 --api-key-env OPENAI_API_KEY \
-        --model gpt-6.1-sol --openai-extra-body '{"reasoning_effort": "high"}' \
-        --openai-max-tokens 32000 --images on-demand
-
-    # in GenieSim's simulator environment, from its checkout
-    python source/geniesim_benchmark/src/geniesim_benchmark/app/app.py \
-        --config source/geniesim_benchmark/src/geniesim_benchmark/config/g2op_if_pick_block_color.yaml \
-        --benchmark.infer_host 127.0.0.1:8999 --benchmark.model_arc corobot
-    ```
-
-    `play` plays the run's first episode and ends the rest. `--output-root`, the benchmark's output directory, lets
-    it read the episode's scores.
+The upstream platform job driver served multiple gateway episodes using
+the historical runtime. Its old `--arm`/`--runtime` commands are not native
+`play` compatibility modes. Platform job/gateway integration and a real
+GenieSim run require their own validation; local deterministic MCP fixtures
+do not establish either result.
 
 ## View Results
 
-- Each episode's card, prompt, programs, tool calls, transcript and every recorded step (the three images and the
-  state) are kept under `--out`: `episode_NNN/` of each session for an agent, the directory itself for `play`.
-- An agent appends one line per episode to `online.jsonl` (session, task, instruction, status, actions).
-- With `--output-root`, `benchmark_verdict.json` holds the benchmark's scores of the episode: one per stage
-  (`STEPS`) and `E2E`.
+- Python backend artifacts belong under `robot/`; the official Harness
+  record belongs to `harness/harness-result.json`.
+- Keep `supervision.json`, native SDK endings and cleanup uncertainty
+  separate from the benchmark verdict.
+- When the host produces `benchmark_verdict.json`, retain its stage and
+  end-to-end scores as backend evidence. Missing scores remain unknown.
+- See [Output Files](../guide/outputs.md) for identity-bound aggregation.
 
 ## What Runs Where
 
 - **Benchmark** (GenieSim, in Isaac Sim: on the platform online, or in your simulator environment) owns the
   simulator: it builds every request, counts each stage's action budget and judges the episode.
-- **Policy process** (this library) answers the benchmark's requests: as a WebSocket server the benchmark connects
-  to, or online through the platform's tunnel, which it dials. It runs the agent loop, the sandboxed cells and the
-  primitives (inverse kinematics, gripper, perception).
+- **Python Robot Runtime** answers the benchmark's bridge requests and owns
+  primitives, serialized calls, final verdict collection and backend cleanup.
+  It does not own a second online model loop.
 - **SAM3 service** segments for every policy process on the machine.
-- **Model endpoint** writes the cells.
+- **Official DeepSeek Harness** owns model requests, native PTC programs and image attachment projection.
 
 One request is answered with one action, so a primitive sees the result of every native action. The benchmark does
 not step the simulator while the model thinks.

@@ -12,8 +12,9 @@
   <a href="https://huggingface.co/DAGroup-PKU/PyRUA-Lean-Coder-v0.1-4B"><img src="https://img.shields.io/badge/🤗%20HuggingFace-Model-yellow.svg" alt="Hugging Face model"></a>
 </p>
 
-This page covers installing PyRUA-Lean, running an episode with GPT-6 Astra or PyRUA-Lean Coder v0.1-4B, and the
-results of the paper.
+This page preserves the upstream paper's abstract, results and citation.
+They describe the historical Python-cell system, not measurements of this
+fork's native PTC implementation. Current branch setup is documented separately.
 
 ??? abstract "Abstract"
 
@@ -44,72 +45,39 @@ ______________________________________________________________________
 | [RoboCasa365](../robots/robocasa.md) | `robocasa` | the robot stack of RPent |
 
 !!! note
-    Python 3.10 or later. Agents run through the [Codex CLI](https://github.com/openai/codex) 0.155.1, Claude Code,
-    or any OpenAI-compatible endpoint.
+    The paper used Python 3.10 or later with Codex CLI, Claude Code or an
+    OpenAI-compatible runtime. These are historical evaluation details.
+    The `next` branch uses the official DeepSeek Harness native PTC path.
 
 ______________________________________________________________________
 
 ## Installation
 
-Install RPent with the robot you want first ([Quick Start](../getting-started/quickstart.md)); RoboDojo installs
-through XPolicyLab instead ([RoboDojo](../robots/robodojo.md#installation-and-resources)).
+For this branch, follow the [native Quick Start](../getting-started/quickstart.md)
+and [Agent Configuration](../guide/agents.md). Install the selected robot
+stack separately, the Python `runtime` extra, and the published-API Harness
+package described in the [package guide](../guide/native-package.md).
 
-```bash
-git clone https://github.com/DAGroup-PKU/PyRUA-Lean.git && cd PyRUA-Lean
-uv pip install -e .       # into the Python environment of your RPent robot stack (or pip)
-pyrualean api             # the robot API the agent sees; no simulator needed
-npm install -g @openai/codex@0.155.1 && codex login      # the agent runtime
-```
-
-______________________________________________________________________
+The original paper's installation recipe belongs to its upstream revision.
+Do not install an old online runtime and expect its command flags to select
+a compatibility mode in this native branch.
 
 ## Running an Episode
 
-### GPT-6 Astra on LIBERO-PRO
+The current entry point is `pyrualean play` with explicit robot, task,
+provider, model and fresh output directory. It uses the official native
+PTC executor; it does not accept the paper's `--arm` or `--runtime` selectors.
+See [Running Episodes](../guide/running.md) and [CLI Reference](../guide/cli.md)
+for the complete current interface.
 
-```bash
-# one LIBERO-PRO episode: GPT-6 Astra writes code against robo, at most 40 code cells
-export RPENT_ROOT=/path/to/rpent
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
-pyrualean summarize runs/demo
-```
+The paper's GPT-6 Astra, Coder and RoboDojo recipes used a different online
+execution interface. Consult the corresponding upstream revision for those
+historical recipes. The [Coder page](../models/coder.md) explains why its
+Python-cell evaluation scores cannot be assumed for native TypeScript PTC.
 
-### PyRUA-Lean Coder v0.1-4B
-
-```bash
-# serve the model
-python -m sglang.launch_server --model-path DAGroup-PKU/PyRUA-Lean-Coder-v0.1-4B --port 30000 \
-    --context-length 65536 --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
-    --constrained-json-disable-any-whitespace
-
-# one LIBERO-PRO episode on a task the model never saw in training, with the settings of the paper
-export RPENT_ROOT=/path/to/rpent OPENAI_API_KEY=none
-pyrualean play --robot libero --arm cells --suite libero_goal_swap --task 3 --seed 0 \
-    --runtime openai --base-url http://127.0.0.1:30000/v1 --api-key-env OPENAI_API_KEY \
-    --model DAGroup-PKU/PyRUA-Lean-Coder-v0.1-4B \
-    --openai-max-tokens 8192 --openai-tool-choice required --openai-temperature 1.0 \
-    --openai-extra-body '{"top_p": 0.95, "top_k": 20}' \
-    --images on-demand --feedback pure --guides --max-turns 40 --budget-s 5400 \
-    --out runs/coder-demo --cuda-device 0
-pyrualean summarize runs/coder-demo
-```
-
-### RoboDojo
-
-```bash
-# the model behind an OpenAI-compatible endpoint
-export OPENAI_BASE_URL=https://YOUR_API_HOST/v1
-export OPENAI_API_KEY=...
-export PYRUALEAN_MODEL=gpt-6-astra
-
-# from the RoboDojo checkout, RoboDojo's own entry point
-bash scripts/robodojo.sh eval --policy-dir XPolicyLab/policy/PyRUA_Lean --task stack_blocks \
-    --ckpt no-checkpoint --policy-env <policy env> --eval-env <simulator env> \
-    --env-cfg arx_x5 --action-type joint --seed 0 --eval-num native
-```
-
-______________________________________________________________________
+Keep model declarations, native SDK endings, cleanup evidence and the
+authoritative benchmark verdict separate. Local deterministic integration
+fixtures prove neither paper-score reproduction nor real-model quality.
 
 ## Results
 
@@ -154,10 +122,8 @@ ______________________________________________________________________
 
 ## Related
 
-- [How It Works](../getting-started/how-it-works.md): what the agent writes, what `robo` returns, and what the
-  model reads (Section 3 of the paper).
-- [Agent Configuration](../guide/agents.md) and [Running Episodes](../guide/running.md): runtimes, models and the
-  options of `pyrualean play`.
+- [How It Works](../getting-started/how-it-works.md): the current native execution, result and lifecycle boundaries.
+- [Agent Configuration](../guide/agents.md) and [Running Episodes](../guide/running.md): the current provider and native `play` interfaces, not the paper's historical runtime selectors.
 - [Robots](../robots/index.md): each robot with the API reference its agent reads.
 - [RoboDojo](../robots/robodojo.md): the XPolicyLab adapter and its settings (Section 4).
 - [PyRUA-Lean Coder v0.1-4B](../models/coder.md): the open 4B model and its evaluation (Section 5).

@@ -48,6 +48,7 @@ from ..prompt import TaskCard
 from . import geniesim_bridge as bridge_mod
 from . import robocoliseum_sight as sight
 from . import robocoliseum_tools as tools
+from .common import stop_all
 
 #: The three cameras the benchmark publishes.
 CAMERAS = bridge_mod.CAMERAS
@@ -662,7 +663,8 @@ class Toolkit:
         self.bridge.finish()
         session = self.session
         alive = session.benchmark.alive if session is not None else None
-        self.bridge.wait_closed(self.episode, self.VERDICT_TIMEOUT_S, alive=alive)
+        if not self.bridge.wait_closed(self.episode, self.VERDICT_TIMEOUT_S, alive=alive):
+            raise TimeoutError("the benchmark did not close this episode")
         if session is not None:
             self.verdict = session.benchmark.result(self.episode - 1, wait_s=120.0)
             (self.out_dir / "benchmark_verdict.json").write_text(
@@ -727,6 +729,12 @@ class Backend:
 
     def solved(self) -> bool:
         return self._toolkit.solved()
+
+    def final_verdict(self) -> bool | None:
+        verdict = self._toolkit.verdict
+        if not isinstance(verdict, dict) or verdict.get("E2E") is None:
+            return None
+        return self.solved()
 
     def episode_over(self) -> bool:
         return self._toolkit.episode_over()
@@ -841,20 +849,44 @@ class Session:
         return self.bridge.wait_episode(number, timeout, alive=self.benchmark.alive) is not None
 
     def stop(self) -> list[dict[str, Any]]:
-        """End the run: finish what is left, let the benchmark exit, return every score."""
+        """End the run, attempting every cleanup step and reporting all failures."""
 
-        self.bridge.drain()
-        exited = self.benchmark.wait(self.EXIT_TIMEOUT_S)
-        details = self.benchmark.details()
+        errors: list[str] = []
+        exited = False
+        details = None
+        try:
+            self.bridge.drain()
+        except Exception as exc:
+            errors.append(f"bridge.drain: {type(exc).__name__}: {exc}")
+        try:
+            exited = self.benchmark.wait(self.EXIT_TIMEOUT_S)
+        except Exception as exc:
+            errors.append(f"benchmark.wait: {type(exc).__name__}: {exc}")
+        try:
+            details = self.benchmark.details()
+        except Exception as exc:
+            errors.append(f"benchmark.details: {type(exc).__name__}: {exc}")
         if self.server is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self.server.stop()
+            except Exception as exc:
+                errors.append(f"server.stop: {type(exc).__name__}: {exc}")
         if not exited:
-            self.benchmark.stop()
-        scores = [Benchmark.scores_of(d) for d in details]
-        (self.out_dir / "run_scores.json").write_text(
-            json.dumps(scores, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+            try:
+                self.benchmark.stop()
+            except Exception as exc:
+                errors.append(f"benchmark.stop: {type(exc).__name__}: {exc}")
+        scores = []
+        if details is not None:
+            try:
+                scores = [Benchmark.scores_of(d) for d in details]
+                (self.out_dir / "run_scores.json").write_text(
+                    json.dumps(scores, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+            except Exception as exc:
+                errors.append(f"run_scores: {type(exc).__name__}: {exc}")
+        if errors:
+            raise RuntimeError("Session cleanup failed: " + "; ".join(errors))
         return scores
 
 
@@ -886,7 +918,14 @@ def boot(
     if session is not None:
         return session.next_toolkit(Path(out_dir)), []
     owned = Session(cell, Path(out_dir), **options)
-    return owned.next_toolkit(Path(out_dir)), [_OwnedSession(owned)]
+    try:
+        toolkit = owned.next_toolkit(Path(out_dir))
+    except BaseException as exc:
+        # Startup never handed ownership to its caller. Stop the listener
+        # instead of draining an episode that never became ready.
+        exc.cleanup_errors = stop_all(None, [owned.server])
+        raise
+    return toolkit, [_OwnedSession(owned)]
 
 
 def dump_card(toolkit: Toolkit, cell: Cell, out_dir: Path) -> TaskCard:

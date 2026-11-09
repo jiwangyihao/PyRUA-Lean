@@ -15,7 +15,7 @@ The robot is a simulated Franka arm with RPent's scripted servos, the frozen Pi0
 |---|---|
 | **Robot** | Franka arm in MuJoCo / robosuite |
 | **Action models** | Pi0.5 (`pi0_pick`, `pi0_doubled`); SAM3 for segmentation |
-| **Agent runtimes** | `codex` (default), `claude`, `openai` ([Agent Configuration](../guide/agents.md)) |
+| **Agent runtime on `next`** | Official DeepSeek Harness AgentLoop and native PTC/Node executor ([Agent Configuration](../guide/agents.md)) |
 | **Tasks** | The LIBERO-PRO suites RPent runs, e.g. `libero_object_swap`, `libero_spatial_swap` |
 | **Hardware** | Linux, NVIDIA GPU, EGL; Python 3.11 |
 
@@ -24,7 +24,7 @@ The robot is a simulated Franka arm with RPent's scripted servos, the frozen Pi0
 | Item | Description |
 |---|---|
 | Observation | The `agentview` and `wrist` images, their per-pixel world coordinates, the end-effector pose, the gripper opening and the scene's object names. |
-| Action | The agent's cells call `robo`; each call is one RPent tool (a scripted servo or a Pi0.5 skill) that steps the simulator. |
+| Action | Native PTC programs invoke the Python Robot Runtime through the generated MCP bindings; Robot primitives step the simulator through RPent. |
 | Success | LIBERO's own task predicate. `robo.done` turns true once it fires, and every further motion is refused. |
 | Task prompt | The suite's task instruction, a task card (the step-0 images and the initial gripper pose) and the robot's knowledge text. |
 
@@ -37,7 +37,7 @@ git clone https://github.com/RLinf/RPent.git && cd RPent && git checkout 886b3b2
 uv venv --python 3.11 && source .venv/bin/activate
 uv pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 uv pip install -e ".[libero-pro]"
-uv pip install -e /path/to/PyRUA-Lean
+uv pip install -e '/path/to/PyRUA-Lean[runtime]'
 liberopro-download-assets --assets-dir /path/to/liberopro-assets
 ```
 
@@ -81,23 +81,29 @@ export SAM3_CHECKPOINT_PATH=/path/to/sam3/sam3.pt
 
 ```bash
 export RPENT_ROOT=/path/to/rpent
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
+pyrualean play --robot libero --suite libero_spatial_swap --task 7 --seed 2 --provider deepseek-official --model deepseek-flash --primitives full --max-turns 40 --budget-s 7200 --out runs/demo -- --cuda-device 0
 pyrualean summarize runs/demo
 ```
 
-An episode with private servers boots Pi0.5 and SAM3 (~10 GB of GPU memory, ~100 s); attached to running servers
-(`--vla-endpoint` / `--sam3-endpoint`) it needs ~1.5 GB and ~15 s. `--guides` gives the agent RPent's three LIBERO
-operating guides ([Running Episodes](../guide/running.md#vla-policies-guides-and-shared-servers)).
+Install the native launcher and configure an available image-capable provider
+before using this example. It is not a reproduced paper configuration.
+`--primitives full` enables the VLA; the native default is `no-vla`, which
+retains SAM3 perception. Supported shared-server options belong after `--`.
+See [Running Episodes](../guide/running.md#vla-and-ownership). Historical
+startup and memory figures are not measurements of this native integration.
 
 ## View Results
 
-The run directory keeps the episode video (`episode.mp4`), every cell the agent ran (`workspace/`) and what each
-printed (the runtime's event file, e.g. `codex_events.jsonl`), the ledger of primitive calls (`calls.jsonl`), the token
-usage and LIBERO's verdict
-(`result.json`), and RPent's own records (`states.json`, per-step images).
+The Python backend keeps its artifacts under `robot/`; native Harness events
+and usage provenance belong to `harness/harness-result.json`. Inspect
+`robot/result.json`, `supervision.json` and the identity-checked root aggregate
+separately. A model declaration is not LIBERO's verdict. See
+[Output Files](../guide/outputs.md) for unknown outcomes and cleanup uncertainty.
 
 ## Results
+
+The following table records upstream Python-cell evaluation, not results
+from the native PTC branch or its deterministic integration fixtures.
 
 GPT-6 Astra, 40 tasks at five seeds (200 task instances), at most 40 LLM calls and two hours per episode. Against RPent's tool-calling agent
 with the same planner and primitives; LLM calls, input tokens and cost per solved episode on the instances both
@@ -112,8 +118,8 @@ solved:
 
 - **Env server** (RPent) owns the LIBERO MuJoCo environment and its EGL rendering.
 - **Pi0.5 server** and **SAM3 server** (RPent) hold the VLA and the segmentation model.
-- **PyRUA-Lean** boots them for the episode, builds RPent's toolkit and serves the agent's cells against `robo`.
-- **Agent runtime** (Codex CLI, Claude Code or the `openai` loop) talks to the model.
+- **Python Robot Runtime** owns the episode toolkit, serialized Robot calls, final verdict and backend cleanup.
+- **Official DeepSeek Harness** owns the AgentLoop, model requests, native PTC execution and attachment projection.
 
 ## Primitives the Agent Can Call
 
@@ -133,7 +139,7 @@ Perception and state:
   pixel window.
 - `state()`, `image(camera)`, `world_map(camera)`, `show(camera)`, `camera_meta(camera)`, `artifact(name)`, `done`.
 
-[How It Works](../getting-started/how-it-works.md#what-robo-returns) gives the rules every call follows.
+[How It Works](../getting-started/how-it-works.md) describes the native call, result and lifecycle boundaries.
 
 ??? note "API reference: what the agent reads, generated from `pyrualean.libero` when these docs are built"
 

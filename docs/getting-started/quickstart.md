@@ -1,7 +1,9 @@
 # Quick Start
 
-Install PyRUA-Lean, run one LIBERO-PRO episode and look at what the agent did. In this example GPT-6 Astra writes
-the code through the Codex CLI, Pi0.5 does the grasping and SAM3 finds the objects.
+This fork's `next` branch runs one online path: the official DeepSeek Harness
+AgentLoop and native PTC executor connected to the persistent Python Robot Runtime.
+The example below selects full LIBERO capabilities, including Pi0.5 and SAM3.
+It is a setup example, not a reproduced benchmark result.
 
 For RoboDojo, follow [RoboDojo](../robots/robodojo.md) instead: it runs through XPolicyLab and needs none of the
 RPent steps below.
@@ -9,9 +11,9 @@ RPent steps below.
 ## Requirements
 
 - Linux, an NVIDIA GPU and a CUDA 12 driver; EGL for headless rendering.
-- `uv`, `git`, and Node.js for the Codex CLI.
-- Access to the model: an account the Codex CLI can log in with, or an OpenAI Responses-compatible endpoint and its
-  key. Model calls are billed by the provider.
+- `uv`, `git`, Node >=24.9 and `pnpm` on `PATH`.
+- Access to an image-capable model through an official Harness provider route.
+  Configure its credentials separately; real model calls are billed by that provider.
 
 Each RPent robot runs in its own RPent checkout and environment: their extras conflict, and RoboCasa365 needs
 Python 3.10.
@@ -34,13 +36,14 @@ cd ..
 Into the same environment:
 
 ```bash
-git clone https://github.com/DAGroup-PKU/PyRUA-Lean.git
-uv pip install -e ./PyRUA-Lean
-pyrualean api             # the robot API the agent will see; no simulator needed
+git clone --branch next https://github.com/jiwangyihao/PyRUA-Lean.git
+uv pip install -e './PyRUA-Lean[runtime]'
+pyrualean api             # Python Robot library reference; no simulator needed
 ```
 
-PyRUA-Lean declares no dependencies of its own: what it imports (numpy, Pillow and, for `play`, `mcp` 1.x, uvicorn
-and httpx) comes with RPent's environment.
+The `runtime` extra declares the authenticated MCP service dependencies.
+It does not install the simulator, robot assets or model weights. Keep the
+robot-specific RPent environment and its dependencies.
 
 ## 3. Download Assets and Models
 
@@ -60,27 +63,42 @@ export LIBERO_CONFIG_PATH=/path/to/a/writable/dir
 liberopro looks for its assets inside its own package: replace `site-packages/liberopro/liberopro/assets` by a
 symlink to the assets directory. [LIBERO-PRO](../robots/libero.md) has the details.
 
-## 4. Configure the Agent
+## 4. Build and Configure the Native Harness Client
 
 ```bash
-npm install -g @openai/codex@0.155.1
-codex login                # or an endpoint: --base-url https://host/v1 --api-key-env MY_KEY
+cd PyRUA-Lean/packages/dsh-pyrualean
+pnpm install
+pnpm run build
+cd ../../..
 ```
 
-The Codex CLI speaks the OpenAI Responses API; a server that only serves chat completions (SGLang, vLLM) is used with
-`--runtime openai` instead. [Agent Configuration](../guide/agents.md) covers the runtimes.
+Follow the [package guide](../guide/native-package.md) for native
+dependency approvals, host peer provisioning, installed-bundle loading and
+security limitations. The client uses published DSH `0.2.2-rc.1` packages,
+not an official source checkout or a copied model loop.
+
+Configure an available provider/model route through the official Harness
+interface. The stock DeepSeek provider uses `DEEPSEEK_API_KEY`; do not place
+that credential in a task prompt or checked-in configuration. See
+[Agent Configuration](../guide/agents.md). There is no `--runtime` selector.
 
 ## 5. Run Your First Episode
 
-Task 7 of `libero_spatial_swap` at seed 2, with at most 40 code cells and two hours:
+Task 7 of `libero_spatial_swap`, seed 2, with at most 40 model generations
+and a two-hour policy budget:
 
 ```bash
-pyrualean play --arm cells --suite libero_spatial_swap --task 7 --seed 2 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/demo --cuda-device 0
+pyrualean play --robot libero --suite libero_spatial_swap --task 7 --seed 2 --provider deepseek-official --model deepseek-flash --primitives full --max-turns 40 --budget-s 7200 --out runs/demo --launcher node --launcher-arg "$PWD/PyRUA-Lean/packages/dsh-pyrualean/lib/launch.js" -- --cuda-device 0
 ```
 
-Each episode boots its own simulator, Pi0.5 and SAM3 servers (about 100 s and 10 GB of GPU memory) unless it is
-attached to running ones ([Running Episodes](../guide/running.md#vla-policies-guides-and-shared-servers)).
+The named provider/model is an example route; verify availability for your
+account. `--out` must be fresh. Backend-specific arguments follow `--`.
+Without `--primitives full`, the native CLI defaults to `no-vla`, which
+retains required perception but omits VLA capabilities and their startup.
+
+Robot startup, model policy time and cleanup grace have separate limits.
+Do not reuse historical Python-cell memory or timing figures as measured
+requirements of this native PTC integration. See [Running Episodes](../guide/running.md).
 
 ## 6. Look at the Result
 
@@ -88,5 +106,8 @@ attached to running ones ([Running Episodes](../guide/running.md#vla-policies-gu
 pyrualean summarize runs/demo
 ```
 
-`runs/demo` keeps the episode video, every cell the agent ran and what it printed, the primitives it called, the
-token usage and LIBERO's verdict ([Output Files](../guide/outputs.md)).
+Inspect `robot/result.json`, `harness/harness-result.json` and
+`supervision.json` separately. The aggregate `result.json` is published only
+after component identity validation. A declared successful `finish` is not
+the benchmark verdict, and missing verdicts remain unknown.
+See [Output Files](../guide/outputs.md).

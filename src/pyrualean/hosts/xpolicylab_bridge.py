@@ -174,7 +174,7 @@ class Bridge:
             before = self._serial
             self._action = action
             self._cv.notify_all()
-            while self._serial == before and self._over is None:
+            while self._serial == before and self._over is None and not self._finished:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     self._action = None
@@ -189,6 +189,17 @@ class Bridge:
         """The program has no more actions: the client judges the scene and ends the episode."""
 
         with self._cv:
+            self._finished = True
+            self._cv.notify_all()
+
+    def cancel(self) -> None:
+        """Withdraw an unconsumed action and unblock its waiter without inventing a verdict.
+
+        An action already taken by the client may have changed the world. The
+        client still judges that scene; only ``episode_end`` supplies its verdict.
+        """
+        with self._cv:
+            self._action = None
             self._finished = True
             self._cv.notify_all()
 
@@ -246,9 +257,13 @@ class BridgeEnv:
 
         return self.bridge.over is not None
 
+    def cancel(self) -> None:
+        self.bridge.cancel()
+
     def conclude(self) -> None:
         self.bridge.finish()
-        self.bridge.verdict(alive=self.alive)
+        if self.bridge.verdict(alive=self.alive) is None:
+            raise TimeoutError("the evaluation client supplied no final verdict")
 
 
 class PolicyModel:

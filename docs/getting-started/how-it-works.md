@@ -1,67 +1,88 @@
 # How It Works
 
-A tool-calling agent spends a full LLM call on every small step of a task and re-sends everything before it each
-time. A PyRUA-Lean agent writes code against a robot object, `robo`, instead: one call can find an object, move
-above it, grasp, check the gripper and try again.
+The `next` branch keeps the Python Robot library and delegates online
+planning and program execution to the official DeepSeek Harness. It does
+not implement another AgentLoop or a Python PTC executor.
 
-## What the agent gets
+## Ownership
 
-One tool, `python(code)`, over a persistent namespace that holds `robo` (and `np`, `math`, `time`). Variables,
-functions and files the agent made stay there from one cell to the next. A second tool, `finish`, ends the episode.
-The code runs in a sandbox: a fixed set of imports, file access confined to its workspace, and no handle to the
-simulator behind `robo`.
+The Python supervisor starts an authenticated loopback Robot service and
+waits for its identity-bound readiness document. The official SDK client
+starts one owned Harness lifecycle. The official AgentLoop requests model
+output; the official PTC executor runs its programs in the Node runtime.
 
-This is one cell exactly as GPT-6 Astra wrote it in a LIBERO-PRO episode, placing a held bowl on a plate; the three
-comment lines are ours, and `plate` was located by an earlier cell:
+Python keeps one Robot and backend alive throughout the episode. The
+configured Node runtime uses per-call async function bodies: JavaScript
+variables do not persist between programs, but robot state does.
 
-```python
-# compose: compute a placement target from the scene geometry
-held_at_plate = robo.segment(point=(314, 795))
-print('bowl above plate', held_at_plate)
-assert held_at_plate.found
-correction = np.array(plate.world_xyz[:2]) - np.array(held_at_plate.world_xyz[:2])
-place_xy = np.array(robo.state().eef_pos[:2]) + correction
-surface_map = robo.world_map()
-bowl_patch = surface_map[290:365, 740:850]
-bowl_heights = bowl_patch[:,:,2]
-bowl_heights = bowl_heights[(bowl_heights>1.04) & (bowl_heights<1.17)]
-bottom_z = float(np.quantile(bowl_heights, 0.02))
-placement_z = plate.world_xyz[2] + robo.state().eef_pos[2] - bottom_z + 0.007
-print('correction', correction, 'bottom', bottom_z, 'placement z', placement_z)
-assert np.linalg.norm(correction)<0.07 and 0.95<placement_z<1.05
-# compose: lower, check, and release within the cell
-lower = robo.move_to([*place_xy, placement_z], gripper=+1, step_clip=0.012, tol=0.005, max_steps=100)
-print('lower', lower)
-if lower.reached and not robo.done:
-    print('release', robo.release())
-print('done', robo.done)
-# select: ask for an image only if the task is unfinished
-if not robo.done:
-    robo.show('agentview')
+## What the model can call
+
+Only `run_code` is directly model-callable. The official generated program
+SDK exposes three MCP bindings: `robot_call`, `robot_get` and `finish`.
+Their capability manifest is checked before model input is submitted.
+There is no arbitrary Python-code tool or unrestricted attribute access.
+
+For example, inside a LIBERO program, using the generated binding:
+
+```typescript
+const reply = await tools.mcp__pyrualean__robot_call({
+  method: 'state',
+  args: [],
+  kwargs: {},
+});
+return reply.structuredContent.value;
 ```
 
-The cell printed five lines and asked for no image: the bowl was on the plate and the task was done. With tool
-calling, the same step took four LLM calls, and every move returned three camera images.
+The official MCP bridge returns a content envelope, not the bare robot
+value. Its `structuredContent` holds the Robot result. Text content encodes
+the same JSON value, but sorted text keys need not have the same insertion
+order as the structured object. Compare values structurally, not by an
+unsorted `JSON.stringify` comparison.
 
-## What `robo` returns
+Robot results preserve complete arrays, dataclass fields and computed
+properties. Nonfinite numbers have explicit string representations; bytes
+have an explicit base64 encoding. Intermediate values remain program-local
+unless the program prints or returns them.
 
-- **Results, not exceptions.** A motion blocks until it is done and returns what actually happened
-  (`Move.reached`, `Pick.success`, ...); a mask that was not found is a result too. Only misuse raises.
-- **A finished episode stops everything.** Once the benchmark's success check fires, `robo.done` is true and every
-  further motion is refused. RoboDojo judges only the final scene: its robot has no `done`, and RoboDojo's client
-  ends the episode itself when the task is solved.
-- **Every call is recorded**, with its arguments, its outcome and the simulator steps it took.
+## Observations and model context
 
-Each [robot page](../robots/index.md) lists that robot's primitives and the full API reference.
+The model receives the task card, Robot API reference and applicable
+operating knowledge. Initial camera observations are registered through
+the official attachment service, not embedded as base64 prompt text.
+Successful explicit `show` calls project image attachments through the
+official PTC path for a later model step. Ordinary arrays are not implicitly
+turned into images.
 
-## What the model reads
+`no-vla` excludes VLA capabilities and their guidance while retaining
+required perception. The capability list and actual Python signatures
+remain authoritative at invocation time.
 
-1. The contract: what to do, how the code is run, how the episode is judged.
-2. The API reference of `robo`, generated from the robot class itself, so it cannot drift from the code
-   (`pyrualean api` prints LIBERO-PRO's; each robot page shows its own).
-3. The robot's knowledge text: frames, units, how the primitives behave, what to watch out for. The same for every
-   task; no task recipes.
-4. A task card: the instruction, the first camera images and the robot's starting state. Nothing privileged.
+## Terminal state and cleanup
 
-A `play` episode saves the whole prompt its model read as `prompt.txt` in the run directory; `pyrualean prompt`
-prints the prompt of a single shot (`generate`).
+An invalid `finish` is recoverable. An accepted terminal response refuses
+later robot actions and model steps, including when the program subsequently
+throws. The native SDK ending is retained; blocked/error is not relabelled
+as completed.
+
+The model declaration is separate from `environment_success`. Python asks
+the backend for the authoritative final verdict after owned work drains.
+Missing verdicts stay unknown. Control metadata must not expose hidden
+benchmark success channels to the policy.
+
+Signals and deadlines close admission and cancel/drain owned work before
+snapshots and teardown. A cancelled async waiter is not proof that its
+Python worker stopped. Preserve cleanup errors and uncertainty; never
+automatically replay an action. Published MCP transport closure remains
+unobservable even when public SDK disposal settles.
+
+## Limits of the boundary
+
+The selected official read-only sandbox is a write-confinement policy,
+not a filesystem-read, network or process confidentiality guarantee.
+Tool filtering and an empty workspace do not make hostile code safe on
+a credential-rich workstation. See [Agent Configuration](../guide/agents.md)
+and the [package guide](../guide/native-package.md).
+
+[Output Files](../guide/outputs.md) describes the separate robot, Harness
+and supervision records. Historical Python-cell examples and paper scores
+are not measurements of this native implementation.

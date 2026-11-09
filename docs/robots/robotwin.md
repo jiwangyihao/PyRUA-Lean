@@ -15,7 +15,7 @@ motion planning and the frozen LingBot-VLA.
 |---|---|
 | **Robot** | Two arms in SAPIEN (headless, Vulkan) |
 | **Action models** | LingBot-VLA (`lingbot_act`) |
-| **Agent runtimes** | `codex` (default), `claude`, `openai` ([Agent Configuration](../guide/agents.md)) |
+| **Agent runtime on `next`** | Official DeepSeek Harness AgentLoop and native PTC/Node executor ([Agent Configuration](../guide/agents.md)) |
 | **Tasks** | RoboTwin 2.0's 50 dual-arm tasks, in the `demo_randomized` evaluation setting |
 | **Hardware** | Linux, NVIDIA GPU with Vulkan; Python 3.11 |
 
@@ -24,7 +24,7 @@ motion planning and the frozen LingBot-VLA.
 | Item | Description |
 |---|---|
 | Observation | The `head`, `left_wrist` and `right_wrist` images (240 × 320), their depth and per-pixel world coordinates, and the state of both arms. |
-| Action | The agent's cells call `robo`; each call is one RPent tool (a planned arm motion, a gripper command or a LingBot-VLA run) that steps the simulator. |
+| Action | Native PTC programs invoke the Python Robot Runtime through generated MCP bindings; Robot primitives execute RPent motions and skills. |
 | Success | RoboTwin's own `eval_success` predicate. `robo.done` turns true once it fires, and every further motion is refused. |
 | Task prompt | The task instruction, a task card (the step-0 images and the arms' initial poses) and the robot's knowledge text. |
 
@@ -37,7 +37,7 @@ PyRUA-Lean in the same environment:
 uv pip install -e ".[rlinf]" rlinf-robotwin-runtime==0.1.1 rlinf-lingbotvla==0.1.1 imageio-ffmpeg
 git clone --branch v0.7.8 https://github.com/NVlabs/curobo.git
 uv pip install --no-build-isolation ./curobo         # against that torch: CUDA_HOME (12.8) and TORCH_CUDA_ARCH_LIST set
-uv pip install -e /path/to/PyRUA-Lean
+uv pip install -e '/path/to/PyRUA-Lean[runtime]'
 robotwin-download-assets --output /path/to/robotwin-assets      # the Hugging Face dataset TianxingChen/RoboTwin2.0, 16 GB
 export ROBOTWIN_ASSETS_PATH=/path/to/robotwin-assets
 ```
@@ -68,22 +68,28 @@ export LINGBOT_MODEL_PATH=/path/to/lingbot
 
 ```bash
 export RPENT_ROOT=/path/to/rpent
-pyrualean play --robot robotwin --arm cells --task beat_block_hammer --suite demo_randomized --seed 100000 \
-    --model gpt-6-astra --max-turns 40 --budget-s 7200 --out runs/robotwin-demo --cuda-device 0
+pyrualean play --robot robotwin --task beat_block_hammer --suite demo_randomized --seed 100000 --provider deepseek-official --model deepseek-flash --primitives full --max-turns 40 --budget-s 7200 --out runs/robotwin-demo -- --cuda-device 0
 pyrualean summarize runs/robotwin-demo
 ```
 
-An episode boots private env and VLA servers (~7 GB + ~9 GB of GPU memory); `--vla-endpoint` attaches it to a
-running LingBot-VLA server instead.
+Install the native launcher and configure the provider before running this
+example. `--primitives full` enables LingBot-VLA; the native default is
+`no-vla`. Supported shared-server options, including `--vla-endpoint`,
+belong after `--`. Historical memory figures are not measurements of the
+native integration or a guarantee for a different machine.
 
 ## View Results
 
-The run directory keeps the episode video (`episode.mp4`), every cell the agent ran (`workspace/`) and what each
-printed (the runtime's event file, e.g. `codex_events.jsonl`), the ledger of primitive calls (`calls.jsonl`), the token
-usage and RoboTwin's verdict
-(`result.json`), and RPent's own records (`states.json`, per-step images and world maps).
+Backend artifacts live under `robot/`; Harness events and available usage
+provenance live in `harness/harness-result.json`. Inspect the robot verdict,
+supervision and native SDK ending separately. See
+[Output Files](../guide/outputs.md) for the aggregate, unknown verdicts and
+cleanup uncertainty.
 
 ## Results
+
+This table records upstream Python-cell evaluation, not native-PTC results
+or outcomes from deterministic integration fixtures.
 
 GPT-6 Astra, 50 tasks at five seeds (250 task instances), at most 40 LLM calls and two hours per episode. Against RPent's tool-calling agent
 with the same planner and primitives; LLM calls, input tokens and cost per solved episode on the instances both
@@ -98,8 +104,8 @@ solved:
 
 - **Env server** (RPent) owns the RoboTwin task environment and its SAPIEN rendering.
 - **LingBot-VLA server** (RPent) holds the VLA.
-- **PyRUA-Lean** boots them for the episode, builds RPent's toolkit and serves the agent's cells against `robo`.
-- **Agent runtime** (Codex CLI, Claude Code or the `openai` loop) talks to the model.
+- **Python Robot Runtime** owns the toolkit, serialized Robot calls, verdict and backend cleanup.
+- **Official DeepSeek Harness** owns model requests, native PTC execution and attachment projection.
 
 ## Primitives the Agent Can Call
 
