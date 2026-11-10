@@ -69,6 +69,9 @@ def json_value(value: Any) -> Any:
         return json_value(value.tolist())
     if isinstance(value, float) and not math.isfinite(value):
         return 'NaN' if math.isnan(value) else 'Infinity' if value > 0 else '-Infinity'
+    if isinstance(value, float) and value == 0.0:
+        # The native program wire accepts lossless JSON only, which has no negative zero.
+        return 0.0
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     raise TypeError(f'Unsupported robot return value: {type(value).__name__}')

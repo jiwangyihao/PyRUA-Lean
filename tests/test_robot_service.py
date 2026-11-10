@@ -47,6 +47,9 @@ class DataRobot(RobotBase):
     def special(self):
         return np.array([np.nan, np.inf, -np.inf])
 
+    def signed_zero(self):
+        return {'scalar': -0.0, 'array': np.array([-0.0, 0.0, -1.5])}
+
 
 def test_complete_values_computed_properties_and_matching_mcp_json(backend):
     surface = RobotSurface(DataRobot(backend))
@@ -60,6 +63,15 @@ def test_complete_values_computed_properties_and_matching_mcp_json(backend):
     assert len(text) > 20000
     assert json.loads(text) == result.structured_content
     assert call(surface, 'special').result['value'] == ['NaN', 'Infinity', '-Infinity']
+
+
+def test_negative_zero_never_reaches_the_lossless_program_wire(backend):
+    surface = RobotSurface(DataRobot(backend))
+    result = call(surface, 'signed_zero')
+    value = result.result['value']
+    assert value == {'scalar': 0.0, 'array': [0.0, 0.0, -1.5]}
+    assert [np.signbit(item) for item in (value['scalar'], *value['array'])] == [False, False, False, True]
+    assert '-0.0' not in result.content_blocks[0]['text']
 
 
 @pytest.mark.parametrize('tool,arguments', [
