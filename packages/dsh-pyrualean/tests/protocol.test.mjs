@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { assertSurface, canonicalJson, digestManifest, EpisodeGate, initialContent, PROTOCOL, READY_SCHEMA, robotResponse, validateReady } from '../lib/protocol.js'
+import { assertSurface, canonicalJson, digestManifest, EpisodeGate, initialContent, isModelOutput, PROTOCOL, READY_SCHEMA, robotResponse, validateReady } from '../lib/protocol.js'
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOc8AAAAASUVORK5CYII='
 function ready() {
@@ -120,4 +120,124 @@ test('backend terminal metadata closes admission independently of model finish',
   assert.equal(gate.embodied.reason, 'backend_terminal')
   assert.equal(gate.embodied.declaration, null)
   assert.equal(gate.admitStep(), false)
+})
+
+test('rate limits follow the capped upstream schedule without spending extra generations', () => {
+  const now = 1_000
+  const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000 })
+  assert.equal(gate.admitStep(now), true)
+  for (const expected of [5_000, 10_000, 20_000, 40_000, 80_000, 120_000, 120_000]) {
+    gate.providerAttempts++
+    assert.equal(gate.rateLimitPause(() => 0.5, now), expected)
+  }
+  assert.equal(gate.denial(now), undefined)
+  assert.deepEqual(gate.snapshot().counts, {
+    admitted_generations: 1, provider_attempts: 7,
+    rate_limited_attempts: 7, rate_limit_wait_ms: 395_000,
+    transient_failed_attempts: 0, transient_wait_ms: 0,
+    program_results: 0, robot_results: 0,
+  })
+})
+
+test('rate-limit jitter spans half to one-and-a-half times the base and rounds milliseconds', () => {
+  const now = 1_000
+  for (const sample of [0, 0.5, 1]) {
+    const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000 })
+    assert.equal(gate.admitStep(now), true)
+    for (const base of [5_000, 10_000, 20_000, 40_000, 80_000, 120_000, 120_000]) {
+      assert.equal(gate.rateLimitPause(() => sample, now), Math.round(base * (0.5 + sample)))
+    }
+  }
+  const rounded = new EpisodeGate({ ...ready(), deadline_ms: now + 60_000 })
+  assert.equal(rounded.admitStep(now), true)
+  assert.equal(rounded.rateLimitPause(() => 0.500125, now), 5_001)
+  assert.equal(rounded.rateLimitWaitMs, 5_001)
+})
+
+test('transient failures schedule ten re-issues and count the unretried eleventh failure', () => {
+  const now = 1_000
+  const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000 })
+  assert.equal(gate.admitStep(now), true)
+  for (const expected of [2_000, 4_000, 6_000, 8_000, 10_000, 12_000, 14_000, 16_000, 18_000, 20_000]) {
+    gate.providerAttempts++
+    assert.equal(gate.transientPause(now), expected)
+  }
+  gate.providerAttempts++
+  assert.equal(gate.transientPause(now), undefined)
+  assert.deepEqual(gate.snapshot().counts, {
+    admitted_generations: 1, provider_attempts: 11,
+    rate_limited_attempts: 0, rate_limit_wait_ms: 0,
+    transient_failed_attempts: 11, transient_wait_ms: 110_000,
+    program_results: 0, robot_results: 0,
+  })
+})
+
+test('mixed failure schedules stay independent and reset on each admitted step', () => {
+  const now = 1_000
+  const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000 })
+  assert.equal(gate.admitStep(now), true)
+  assert.deepEqual([
+    gate.rateLimitPause(() => 0.5, now), gate.transientPause(now),
+    gate.rateLimitPause(() => 0.5, now), gate.transientPause(now),
+    gate.rateLimitPause(() => 0.5, now), gate.transientPause(now),
+  ], [5_000, 2_000, 10_000, 4_000, 20_000, 6_000])
+  assert.equal(gate.admitStep(now), true)
+  assert.equal(gate.transientPause(now), 2_000)
+  assert.equal(gate.rateLimitPause(() => 0.5, now), 5_000)
+  assert.equal(gate.admittedGenerations, 2)
+  assert.equal(gate.rateLimitedAttempts, 4)
+  assert.equal(gate.rateLimitWaitMs, 40_000)
+  assert.equal(gate.transientFailedAttempts, 4)
+  assert.equal(gate.transientWaitMs, 14_000)
+})
+
+test('both waits are bounded by the deadline and expired failures are still counted', () => {
+  const now = 1_000
+  const rate = new EpisodeGate({ ...ready(), deadline_ms: now + 1_234 })
+  const transient = new EpisodeGate({ ...ready(), deadline_ms: now + 1_234 })
+  assert.equal(rate.admitStep(now), true)
+  assert.equal(transient.admitStep(now), true)
+  assert.equal(rate.rateLimitPause(() => 1, now), 1_234)
+  assert.equal(transient.transientPause(now), 1_234)
+  assert.equal(rate.rateLimitPause(() => 0.5, now + 1_234), undefined)
+  assert.equal(transient.transientPause(now + 1_234), undefined)
+  assert.equal(rate.stopReason, 'deadline')
+  assert.equal(transient.stopReason, 'deadline')
+  assert.equal(rate.rateLimitedAttempts, 2)
+  assert.equal(rate.rateLimitWaitMs, 1_234)
+  assert.equal(transient.transientFailedAttempts, 2)
+  assert.equal(transient.transientWaitMs, 1_234)
+})
+
+test('a closed gate records eligible failures without sampling jitter or adding waits', () => {
+  const now = 1_000
+  const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 60_000 })
+  gate.close('host_disposed')
+  assert.equal(gate.rateLimitPause(() => { throw new Error('Unexpected jitter sample') }, now), undefined)
+  assert.equal(gate.transientPause(now), undefined)
+  assert.equal(gate.rateLimitedAttempts, 1)
+  assert.equal(gate.transientFailedAttempts, 1)
+  assert.equal(gate.rateLimitWaitMs, 0)
+  assert.equal(gate.transientWaitMs, 0)
+})
+
+test('only finish chunks and entirely zero token usage are not model output', () => {
+  const zero = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+  for (const chunk of [
+    { type: 'usage', usage: zero },
+    { type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } },
+    { type: 'usage', usage: { ...zero, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 } },
+    { type: 'finish', reason: { kind: 'error', failure: { message: 'Fixture rate limit', code: 'RATE_LIMIT' } } },
+  ]) assert.equal(isModelOutput(chunk), false)
+  for (const chunk of [
+    { type: 'text-delta', index: 0, text: 'text' },
+    { type: 'text-delta', index: 0, text: '' },
+    { type: 'reasoning-delta', index: 0, text: '' },
+    { type: 'tool-call-delta', index: 0, id: 'fixture-call', argumentsDelta: '' },
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '' } },
+  ]) assert.equal(isModelOutput(chunk), true)
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
+    assert.equal(isModelOutput({ type: 'usage', usage: { ...zero, [key]: 1 } }), true)
+  }
 })

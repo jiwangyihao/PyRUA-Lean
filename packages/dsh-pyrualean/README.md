@@ -13,7 +13,7 @@ own licenses.
 
 `cordis.patch.yml` overlays the official **sdk-minimal** profile. It disables
 the native executor, filesystem tools, working-directory tool, persistent shell
-tools, optional MCP resource tools, and model-request retries. It retains the
+tools, optional MCP resource tools, and general model-request retries. It retains the
 standard AgentLoop, model/session/attachment services, filesystem, subprocess,
 working-directory and sandbox services, and installs the official Node PTC
 runtime and PTC executor. The Agent-scoped executor also pins serial programs
@@ -21,6 +21,29 @@ and serial subcalls. There is no fallback executor and no private model loop.
 Published PTC configuration exposes `maxParallelSubCalls`, not the unpublished
 checkout's `maxSubCallsPerMinute`. Episode model generations are bounded by
 the Agent admission policy; program/subcall counts remain separate evidence.
+
+The episode hook re-issues failed requests only for `RATE_LIMIT`, `TRANSPORT`,
+`TIMEOUT` or `SERVER`, and only when that attempt produced no model output.
+A `finish` chunk and usage whose token counts are all zero are not output;
+every other chunk is. Other failure codes and failures after output are never
+replayed. The general `llm-retry` plugin remains disabled.
+
+`RATE_LIMIT` is waited out without an attempt cap while the episode remains
+open. Its base delay is `min(120 s, 5 s * 2**min(n - 1, 5))`, multiplied by
+`0.5 + random()` for jitter: 5, 10, 20, 40, 80, 120, 120 seconds before jitter.
+`TRANSPORT`, `TIMEOUT` and `SERVER` share a separate allowance of at most ten
+re-issues per model request, waiting `min(60 s, 2 s * n)` for the nth such
+failure: 2, 4, ..., 20 seconds. The eleventh transient failure is not re-issued.
+The two per-request backoff counts stay independent and reset at each admitted
+step; cumulative policy counters do not reset.
+
+All waits are bounded by the remaining episode time and stop on cancellation
+or a closed admission gate. These no-output failures do not consume the
+40-generation allowance, while `provider_attempts` still counts every started
+attempt. `policy-state.json` records `counts.rate_limited_attempts`,
+`counts.rate_limit_wait_ms`, `counts.transient_failed_attempts` and
+`counts.transient_wait_ms`. Failure counters include eligible attempts that
+were not re-issued; wait counters sum the scheduled integer-millisecond delays.
 
 Only `run_code` is model-callable. MCP contributes exactly
 `mcp__pyrualean__robot_call`, `mcp__pyrualean__robot_get`, and
@@ -133,7 +156,7 @@ From this package directory after building and packing:
 export PACKAGE_ROOT="$PWD"
 export DSH_HOME="$(mktemp -d)"
 "$PACKAGE_ROOT/node_modules/.bin/dsh" --profile pyrualean-loading --from-default-profile sdk-minimal --dump-config
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.1.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.2.tgz"
 ```
 
 If pnpm reports blocked dependency build scripts, inspect the named scripts
@@ -145,7 +168,7 @@ it did not need the Google provider or protobuf installation scripts:
 cd "$DSH_HOME/profiles/pyrualean-loading"
 pnpm approve-builds @deepseek-ai/dsh-subprocess-local koffi node-pty '!@google/genai' '!protobufjs'
 cd "$PACKAGE_ROOT"
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.1.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.2.tgz"
 ```
 
 This is a scoped decision for the inspected versions, not blanket approval
@@ -234,9 +257,10 @@ not a directory or the Python benchmark result. The client writes:
   evidence, and the client exit code. No aggregate usage estimate replaces
   provider provenance.
 - Adjacent `policy-state.json`: admission/terminal evidence, manifest digest, startup
-  proof, separate admitted-generation/provider-attempt/program-result/subcall-
-  result counts, declared embodied outcome and public MCP Fiber-disposal
-  observations. Actual MCP transport closure is explicitly unobservable.
+  proof, admitted-generation/provider-attempt/program-result/subcall-result counts,
+  rate-limit/transient-failure attempt and scheduled-wait counts, declared embodied
+  outcome and public MCP Fiber-disposal observations. Actual MCP transport closure
+  is explicitly unobservable.
 - Adjacent `dsh-home/`: default official SDK home, unless `--home` is explicit.
 - An adjacent private `workspace-*` directory, separate from all control,
   backend and credential files. It is removed only after owned-host closure;

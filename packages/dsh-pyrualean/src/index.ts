@@ -12,7 +12,7 @@ import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import type {} from '@deepseek-ai/dsh-tools'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import { assertSurface, canonicalJson, EpisodeGate, readReady } from './protocol.js'
+import { assertSurface, canonicalJson, EpisodeGate, isModelOutput, readReady } from './protocol.js'
 import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import { bearerAuthorization } from './credentials.js'
@@ -97,16 +97,46 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       persist()
       return decision
     })
-    // Disable request retries through the public hook as well as the bundle row.
-    scope.on('agent/request-error', async () => undefined)
-    scope.on('agent/assistant-stream', ({ frame }) => {
-      if (frame.type !== 'start') return
-      gate.providerAttempts++
-      if (gate.providerAttempts > ready.max_turns) {
-        gate.close('generation_limit')
-        agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean generation limit' })
-      }
+    let attemptHasOutput = false
+    // Only known pre-output failures may be re-issued; generic retries stay disabled.
+    scope.on('agent/request-error', async ({ failure, signal }) => {
+      if (attemptHasOutput) return undefined
+      let pause: number | undefined
+      if (failure.code === 'RATE_LIMIT') pause = gate.rateLimitPause()
+      else if (failure.code === 'TRANSPORT' || failure.code === 'TIMEOUT' || failure.code === 'SERVER') pause = gate.transientPause()
+      else return undefined
       persist()
+      if (pause === undefined || signal.aborted) return undefined
+      const completed = await new Promise<boolean>(resolve => {
+        const settle = (completed: boolean): void => {
+          clearTimeout(timer)
+          clearInterval(check)
+          signal.removeEventListener('abort', abort)
+          resolve(completed)
+        }
+        const abort = (): void => settle(false)
+        const timer = setTimeout(() => settle(true), Math.max(0, Math.min(pause, ready.deadline_ms - Date.now())))
+        const check = setInterval(() => { if (gate.denial()) settle(false) }, 100)
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted || gate.denial()) settle(false)
+      })
+      const denied = gate.denial()
+      persist()
+      if (!completed || signal.aborted || denied) return undefined
+      return { kind: 'retry' }
+    })
+    scope.on('agent/assistant-stream', ({ frame }) => {
+      if (frame.type === 'start') {
+        attemptHasOutput = false
+        gate.providerAttempts++
+        if (gate.providerAttempts - gate.rateLimitedAttempts - gate.transientFailedAttempts > ready.max_turns) {
+          gate.close('generation_limit')
+          agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean generation limit' })
+        }
+        persist()
+      } else if (frame.type === 'chunk' && isModelOutput(frame.chunk)) {
+        attemptHasOutput = true
+      }
     })
     scope.on('tools/result', (exec, result) => {
       // Emit observers run synchronously before a serialized successor can enter.

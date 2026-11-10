@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SdkPromptContentBlock } from '@deepseek-ai/dsh-sdk-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isRecord } from './type-guard.js'
@@ -177,13 +178,29 @@ export function robotResponse(result: unknown): Record<string, unknown> | undefi
   } catch { return undefined }
 }
 
+/** Only finish markers and all-zero token usage leave an attempt without output. */
+export function isModelOutput(chunk: StreamChunk): boolean {
+  if (chunk.type === 'finish') return false
+  if (chunk.type !== 'usage') return true
+  const usage = chunk.usage
+  return usage.inputTokens !== 0 || usage.outputTokens !== 0
+    || (usage.totalTokens ?? 0) !== 0 || (usage.cacheReadTokens ?? 0) !== 0
+    || (usage.cacheWriteTokens ?? 0) !== 0 || (usage.reasoningTokens ?? 0) !== 0
+}
+
 export class EpisodeGate {
   readonly embodied: { terminal: boolean; reason: string | null; declaration: { status: string; summary: string } | null } = { terminal: false, reason: null, declaration: null }
   stopReason: string | null = null
   admittedGenerations = 0
   providerAttempts = 0
+  rateLimitedAttempts = 0
+  rateLimitWaitMs = 0
+  transientFailedAttempts = 0
+  transientWaitMs = 0
   programResults = 0
   robotResults = 0
+  private rateLimitedInStep = 0
+  private transientFailuresInStep = 0
   constructor(readonly ready: RobotReady) {}
 
   close(reason: string): void { this.stopReason ??= reason }
@@ -198,7 +215,30 @@ export class EpisodeGate {
     if (this.denial(now)) return false
     if (this.admittedGenerations >= this.ready.max_turns) { this.close('generation_limit'); return false }
     this.admittedGenerations++
+    this.rateLimitedInStep = 0
+    this.transientFailuresInStep = 0
     return true
+  }
+
+  /** Rate limits consume episode time, not the generation allowance. */
+  rateLimitPause(random = Math.random, now = Date.now()): number | undefined {
+    this.rateLimitedAttempts++
+    this.rateLimitedInStep++
+    if (this.denial(now)) return undefined
+    const base = Math.min(120_000, 5_000 * 2 ** Math.min(this.rateLimitedInStep - 1, 5))
+    const pause = Math.max(0, Math.min(Math.round(base * (0.5 + random())), Math.floor(this.ready.deadline_ms - now)))
+    this.rateLimitWaitMs += pause
+    return pause
+  }
+
+  /** Only the first ten no-output transient failures may re-issue a request. */
+  transientPause(now = Date.now()): number | undefined {
+    this.transientFailedAttempts++
+    this.transientFailuresInStep++
+    if (this.denial(now) || this.transientFailuresInStep > 10) return undefined
+    const pause = Math.max(0, Math.min(60_000, 2_000 * this.transientFailuresInStep, Math.floor(this.ready.deadline_ms - now)))
+    this.transientWaitMs += pause
+    return pause
   }
 
   admitTool(name: string, nested: boolean, now = Date.now()): string | undefined {
@@ -242,7 +282,12 @@ export class EpisodeGate {
     return {
       schema: 'pyrualean-dsh-policy-v1', protocol: PROTOCOL, episode_id: this.ready.episode_id,
       surface_digest: this.ready.surface_digest, stop_reason: this.stopReason, embodied: { ...this.embodied },
-      counts: { admitted_generations: this.admittedGenerations, provider_attempts: this.providerAttempts, program_results: this.programResults, robot_results: this.robotResults },
+      counts: {
+        admitted_generations: this.admittedGenerations, provider_attempts: this.providerAttempts,
+        rate_limited_attempts: this.rateLimitedAttempts, rate_limit_wait_ms: this.rateLimitWaitMs,
+        transient_failed_attempts: this.transientFailedAttempts, transient_wait_ms: this.transientWaitMs,
+        program_results: this.programResults, robot_results: this.robotResults,
+      },
     }
   }
 }

@@ -11,7 +11,8 @@
   disabled: true
 - id: mcp-resources
   disabled: true
-# One admitted step is one provider generation attempt; never replay a request.
+# General retries stay disabled; the episode plugin alone handles pre-output
+# RATE_LIMIT and bounded TRANSPORT/TIMEOUT/SERVER recovery.
 - id: llm-retry
   disabled: true
 - id: sandbox-policy
