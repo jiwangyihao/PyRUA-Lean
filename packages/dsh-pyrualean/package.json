@@ -1,6 +1,6 @@
 {
   "name": "dsh-pyrualean",
-  "version": "0.1.0-next.0",
+  "version": "0.1.0-next.1",
   "description": "Native-PTC-only PyRUA-Lean episode policy and official DeepSeek Harness launch client",
   "type": "module",
   "license": "Apache-2.0",
@@ -10,6 +10,7 @@
     ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
     "./launch": { "types": "./lib/launch.d.ts", "default": "./lib/launch.js" },
     "./protocol": { "types": "./lib/protocol.d.ts", "default": "./lib/protocol.js" },
+    "./sandbox": { "types": "./lib/sandbox.d.ts", "default": "./lib/sandbox.js" },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },

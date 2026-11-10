@@ -16,6 +16,8 @@ import { assertSurface, canonicalJson, EpisodeGate, readReady } from './protocol
 import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import { bearerAuthorization } from './credentials.js'
+import { verifySandbox } from './sandbox.js'
+import type { SandboxProbeRecord } from './sandbox.js'
 
 export const name = 'pyrualean-episode'
 export const inject = ['agents', 'tools', 'ptcRuntime', 'sandbox', 'sandboxPolicy', 'credentials', 'attachments', 'llm']
@@ -44,12 +46,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   const gate = new EpisodeGate(ready)
   let startupVerified = false
+  let sandbox: SandboxProbeRecord | null = null
   let claimed = false
   let mcpFiber: Fiber | undefined
   const mcpDisposal: { state: 'not_started' | 'settled' | 'failed'; error: ErrorRecord | null } = { state: 'not_started', error: null }
   const persist = (): void => writeControl(config.stateFile, {
     ...gate.snapshot(), session_id: config.sessionId, startup_verified: startupVerified,
-    sandbox_policy: 'read-only', initial_image_count: ready.images.length,
+    sandbox_policy: 'read-only', sandbox, initial_image_count: ready.images.length,
     mcp_fiber_disposal: { ...mcpDisposal }, mcp_transport_closure: 'unobservable',
     mcp_observability: 'The published MCP API exposes no transport-close result; the parent must independently verify Python drain.',
   })
@@ -117,8 +120,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
     const policy = scope.sandboxPolicy.resolve({ session: agent.session })
     if (policy.mode !== 'read-only') throw new Error('PyRUA-Lean requires read-only confinement')
-    const confinement = await scope.sandbox.confine([process.execPath, '--version'], { ...policy, mode: 'read-only' }, signal)
-    if (confinement.enforcement !== 'full') throw new Error('PyRUA-Lean refuses partial sandbox enforcement')
+    sandbox = await verifySandbox((argv, p, s) => scope.sandbox.confine(argv, p, s), { ...policy, mode: 'read-only' as const }, workspace, signal)
+    persist()
     // Resolve only here, immediately before constructing the owned MCP client.
     // No resolved header is persisted in a patch, policy record, prompt or result.
     const credential = await ctx.credentials.resolve(credentialRef(ready.token_env))

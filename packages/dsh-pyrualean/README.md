@@ -62,12 +62,25 @@ tools, and this package **does not relabel that result as `completed`**.
 ## Security boundary
 
 The explicit official sandbox policy is **read-only**, not sdk-minimal's
-`danger-full-access` default. Startup requires full reported enforcement of
-that file-effect policy; unavailable or partial confinement is an error. The
-Node runtime additionally clears the program's inherited environment. Control
-files, SDK home, credentials and backend output are kept outside a fresh,
-otherwise empty policy workspace. There are no model-facing filesystem or
-shell capabilities.
+`danger-full-access` default. Startup accepts reported `full` enforcement from
+`bwrap` or `landlock-run`, or `partial` only from `landlock-run`, **only after a
+functional probe under that confinement passes**. The workspace sentinel must
+remain readable with exact content, and file creation (including in the OS temp
+directory), append, truncate, rename, unlink, mkdir, symlink and hard-link
+mutations must be denied. Other runners/labels or any failed probe fail closed
+before credential resolution, MCP startup or model inference.
+
+The ABI-4 Landlock fallback does not mediate device ioctl or metadata changes
+such as chmod/utime; content and namespace mutations are kernel-denied. The
+probe observes chmod without requiring its denial, and never relabels
+`partial` as `full`. The `sandbox` record in `policy-state.json` is `null` until
+verification, then records the actual enforcement, runner, workspace visibility,
+content-mutation denials and observed metadata-mutation denial.
+
+The Node runtime additionally clears the program's inherited environment.
+Control files, SDK home, credentials and backend output are kept outside a
+fresh, otherwise empty policy workspace. There are no model-facing filesystem
+or shell capabilities.
 
 **These are not claims of filesystem-read or network isolation.** The stock
 read-only sandbox restricts writes, not host reads or networking. Backend
@@ -120,7 +133,7 @@ From this package directory after building and packing:
 export PACKAGE_ROOT="$PWD"
 export DSH_HOME="$(mktemp -d)"
 "$PACKAGE_ROOT/node_modules/.bin/dsh" --profile pyrualean-loading --from-default-profile sdk-minimal --dump-config
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.0.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.1.tgz"
 ```
 
 If pnpm reports blocked dependency build scripts, inspect the named scripts
@@ -132,7 +145,7 @@ it did not need the Google provider or protobuf installation scripts:
 cd "$DSH_HOME/profiles/pyrualean-loading"
 pnpm approve-builds @deepseek-ai/dsh-subprocess-local koffi node-pty '!@google/genai' '!protobufjs'
 cd "$PACKAGE_ROOT"
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.0.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.1.tgz"
 ```
 
 This is a scoped decision for the inspected versions, not blanket approval
