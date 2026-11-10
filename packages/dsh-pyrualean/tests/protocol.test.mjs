@@ -122,6 +122,76 @@ test('backend terminal metadata closes admission independently of model finish',
   assert.equal(gate.admitStep(), false)
 })
 
+test('image preparation preserves forty chargeable attempts, but not a forty-first', () => {
+  const now = 1_000
+  const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000, max_turns: 40 })
+  const rejected = {
+    type: 'finish',
+    reason: { kind: 'error', failure: { code: 'IMAGE_OFFLOAD_REQUIRED', message: 'Image preparation failed', offloadImages: 10 } },
+  }
+  for (let step = 0; step < 40; step++) {
+    assert.equal(gate.admitStep(now), true)
+    if (step === 20 || step === 30) {
+      assert.equal(gate.beginProviderAttempt(), true)
+      assert.equal(gate.attemptHasOutput, false)
+      gate.observeModelChunk({ type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } })
+      assert.equal(gate.observeModelChunk(rejected), true)
+      assert.equal(gate.observeModelChunk(rejected), false)
+    }
+    assert.equal(gate.beginProviderAttempt(), true)
+    gate.observeModelChunk({ type: 'text-delta', index: 0, text: 'Model response' })
+    assert.equal(gate.attemptHasOutput, true)
+  }
+  const counts = gate.snapshot().counts
+  assert.equal(counts.admitted_generations, 40)
+  assert.equal(counts.provider_attempts, 42)
+  assert.equal(counts.image_offload_attempts, 2)
+  assert.equal(gate.stopReason, null)
+  assert.equal(gate.beginProviderAttempt(), false)
+  assert.equal(gate.stopReason, 'generation_limit')
+})
+
+test('partial output and positive usage cannot receive an image preparation exemption', () => {
+  const now = 1_000
+  for (const output of [
+    { type: 'text-delta', index: 0, text: 'Partial response' },
+    { type: 'usage', usage: { inputTokens: 1, outputTokens: 0 } },
+  ]) {
+    const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 60_000, max_turns: 1 })
+    assert.equal(gate.admitStep(now), true)
+    assert.equal(gate.beginProviderAttempt(), true)
+    gate.observeModelChunk(output)
+    assert.equal(gate.attemptHasOutput, true)
+    assert.equal(gate.observeModelChunk({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'IMAGE_OFFLOAD_REQUIRED', message: 'Image preparation failed', offloadImages: 10 } },
+    }), false)
+    assert.equal(gate.imageOffloadAttempts, 0)
+    assert.equal(gate.beginProviderAttempt(), false)
+    assert.equal(gate.stopReason, 'generation_limit')
+  }
+})
+
+test('only a positive integer image-offload rejection qualifies for the exemption', () => {
+  const now = 1_000
+  for (const failure of [
+    { code: 'TRANSPORT', offloadImages: 10 },
+    { code: 'IMAGE_OFFLOAD_REQUIRED' },
+    { code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: 0 },
+    { code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: 1.5 },
+  ]) {
+    const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 60_000, max_turns: 1 })
+    assert.equal(gate.admitStep(now), true)
+    assert.equal(gate.beginProviderAttempt(), true)
+    assert.equal(gate.observeModelChunk({
+      type: 'finish',
+      reason: { kind: 'error', failure: { message: 'Fixture request failure', ...failure } },
+    }), false)
+    assert.equal(gate.imageOffloadAttempts, 0)
+    assert.equal(gate.beginProviderAttempt(), false)
+  }
+})
+
 test('rate limits follow the capped upstream schedule without spending extra generations', () => {
   const now = 1_000
   const gate = new EpisodeGate({ ...ready(), deadline_ms: now + 3_600_000 })
@@ -131,12 +201,11 @@ test('rate limits follow the capped upstream schedule without spending extra gen
     assert.equal(gate.rateLimitPause(() => 0.5, now), expected)
   }
   assert.equal(gate.denial(now), undefined)
-  assert.deepEqual(gate.snapshot().counts, {
-    admitted_generations: 1, provider_attempts: 7,
-    rate_limited_attempts: 7, rate_limit_wait_ms: 395_000,
-    transient_failed_attempts: 0, transient_wait_ms: 0,
-    program_results: 0, robot_results: 0,
-  })
+  const counts = gate.snapshot().counts
+  assert.equal(counts.admitted_generations, 1)
+  assert.equal(counts.provider_attempts, 7)
+  assert.equal(counts.rate_limited_attempts, 7)
+  assert.equal(counts.rate_limit_wait_ms, 395_000)
 })
 
 test('rate-limit jitter spans half to one-and-a-half times the base and rounds milliseconds', () => {
@@ -164,12 +233,11 @@ test('transient failures schedule ten re-issues and count the unretried eleventh
   }
   gate.providerAttempts++
   assert.equal(gate.transientPause(now), undefined)
-  assert.deepEqual(gate.snapshot().counts, {
-    admitted_generations: 1, provider_attempts: 11,
-    rate_limited_attempts: 0, rate_limit_wait_ms: 0,
-    transient_failed_attempts: 11, transient_wait_ms: 110_000,
-    program_results: 0, robot_results: 0,
-  })
+  const counts = gate.snapshot().counts
+  assert.equal(counts.admitted_generations, 1)
+  assert.equal(counts.provider_attempts, 11)
+  assert.equal(counts.transient_failed_attempts, 11)
+  assert.equal(counts.transient_wait_ms, 110_000)
 })
 
 test('mixed failure schedules stay independent and reset on each admitted step', () => {

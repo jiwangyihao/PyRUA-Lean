@@ -12,7 +12,7 @@ import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import type {} from '@deepseek-ai/dsh-tools'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import { assertSurface, canonicalJson, EpisodeGate, isModelOutput, readReady } from './protocol.js'
+import { assertSurface, canonicalJson, EpisodeGate, readReady } from './protocol.js'
 import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import { bearerAuthorization } from './credentials.js'
@@ -97,10 +97,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       persist()
       return decision
     })
-    let attemptHasOutput = false
     // Only known pre-output failures may be re-issued; generic retries stay disabled.
     scope.on('agent/request-error', async ({ failure, signal }) => {
-      if (attemptHasOutput) return undefined
+      if (gate.attemptHasOutput) return undefined
       let pause: number | undefined
       if (failure.code === 'RATE_LIMIT') pause = gate.rateLimitPause()
       else if (failure.code === 'TRANSPORT' || failure.code === 'TIMEOUT' || failure.code === 'SERVER') pause = gate.transientPause()
@@ -127,15 +126,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     })
     scope.on('agent/assistant-stream', ({ frame }) => {
       if (frame.type === 'start') {
-        attemptHasOutput = false
-        gate.providerAttempts++
-        if (gate.providerAttempts - gate.rateLimitedAttempts - gate.transientFailedAttempts > ready.max_turns) {
-          gate.close('generation_limit')
+        if (!gate.beginProviderAttempt()) {
           agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean generation limit' })
         }
         persist()
-      } else if (frame.type === 'chunk' && isModelOutput(frame.chunk)) {
-        attemptHasOutput = true
+      } else if (frame.type === 'chunk' && gate.observeModelChunk(frame.chunk)) {
+        persist()
       }
     })
     scope.on('tools/result', (exec, result) => {

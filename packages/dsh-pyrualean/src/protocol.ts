@@ -193,6 +193,7 @@ export class EpisodeGate {
   stopReason: string | null = null
   admittedGenerations = 0
   providerAttempts = 0
+  imageOffloadAttempts = 0
   rateLimitedAttempts = 0
   rateLimitWaitMs = 0
   transientFailedAttempts = 0
@@ -201,6 +202,8 @@ export class EpisodeGate {
   robotResults = 0
   private rateLimitedInStep = 0
   private transientFailuresInStep = 0
+  private modelOutputObserved = false
+  private attemptFinished = false
   constructor(readonly ready: RobotReady) {}
 
   close(reason: string): void { this.stopReason ??= reason }
@@ -217,6 +220,35 @@ export class EpisodeGate {
     this.admittedGenerations++
     this.rateLimitedInStep = 0
     this.transientFailuresInStep = 0
+    return true
+  }
+
+  get attemptHasOutput(): boolean { return this.modelOutputObserved }
+
+  /** Retain raw SDK attempts, without charging known output-free recovery to the generation budget. */
+  beginProviderAttempt(): boolean {
+    this.modelOutputObserved = false
+    this.attemptFinished = false
+    this.providerAttempts++
+    if (this.providerAttempts - this.rateLimitedAttempts - this.transientFailedAttempts
+      - this.imageOffloadAttempts > this.ready.max_turns) {
+      this.close('generation_limit')
+      return false
+    }
+    return true
+  }
+
+  /** The SDK owns image offload and retry; only record its local preparation rejection here. */
+  observeModelChunk(chunk: StreamChunk): boolean {
+    if (this.attemptFinished) return false
+    if (isModelOutput(chunk)) this.modelOutputObserved = true
+    if (chunk.type !== 'finish') return false
+    this.attemptFinished = true
+    if (this.modelOutputObserved || chunk.reason.kind !== 'error') return false
+    const failure = chunk.reason.failure
+    if (failure.code !== 'IMAGE_OFFLOAD_REQUIRED' || typeof failure.offloadImages !== 'number'
+      || !Number.isSafeInteger(failure.offloadImages) || failure.offloadImages <= 0) return false
+    this.imageOffloadAttempts++
     return true
   }
 
@@ -284,6 +316,7 @@ export class EpisodeGate {
       surface_digest: this.ready.surface_digest, stop_reason: this.stopReason, embodied: { ...this.embodied },
       counts: {
         admitted_generations: this.admittedGenerations, provider_attempts: this.providerAttempts,
+        image_offload_attempts: this.imageOffloadAttempts,
         rate_limited_attempts: this.rateLimitedAttempts, rate_limit_wait_ms: this.rateLimitWaitMs,
         transient_failed_attempts: this.transientFailedAttempts, transient_wait_ms: this.transientWaitMs,
         program_results: this.programResults, robot_results: this.robotResults,

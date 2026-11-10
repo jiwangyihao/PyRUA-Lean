@@ -1,6 +1,6 @@
 {
   "name": "dsh-pyrualean",
-  "version": "0.1.0-next.2",
+  "version": "0.1.0-next.3",
   "description": "Native-PTC-only PyRUA-Lean episode policy and official DeepSeek Harness launch client",
   "type": "module",
   "license": "Apache-2.0",

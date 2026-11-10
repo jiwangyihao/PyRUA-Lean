@@ -25,8 +25,8 @@ the Agent admission policy; program/subcall counts remain separate evidence.
 The episode hook re-issues failed requests only for `RATE_LIMIT`, `TRANSPORT`,
 `TIMEOUT` or `SERVER`, and only when that attempt produced no model output.
 A `finish` chunk and usage whose token counts are all zero are not output;
-every other chunk is. Other failure codes and failures after output are never
-replayed. The general `llm-retry` plugin remains disabled.
+every other chunk is. The episode hook never re-issues other failure codes or
+failures after output. The general `llm-retry` plugin remains disabled.
 
 `RATE_LIMIT` is waited out without an attempt cap while the episode remains
 open. Its base delay is `min(120 s, 5 s * 2**min(n - 1, 5))`, multiplied by
@@ -44,6 +44,14 @@ attempt. `policy-state.json` records `counts.rate_limited_attempts`,
 `counts.rate_limit_wait_ms`, `counts.transient_failed_attempts` and
 `counts.transient_wait_ms`. Failure counters include eligible attempts that
 were not re-issued; wait counters sum the scheduled integer-millisecond delays.
+
+The SDK's existing image-offload handler remains enabled. An output-free
+`IMAGE_OFFLOAD_REQUIRED` rejection with a positive safe-integer `offloadImages`
+is local request preparation, not a provider generation. Each such attempt
+increments `counts.image_offload_attempts` once and does not consume the
+40-generation allowance; `provider_attempts` still includes it. Any output or
+nonzero token usage prevents this exemption. This does not add provider retries,
+raise the generation limit, extend the deadline, or replay robot programs.
 
 Only `run_code` is model-callable. MCP contributes exactly
 `mcp__pyrualean__robot_call`, `mcp__pyrualean__robot_get`, and
@@ -156,7 +164,7 @@ From this package directory after building and packing:
 export PACKAGE_ROOT="$PWD"
 export DSH_HOME="$(mktemp -d)"
 "$PACKAGE_ROOT/node_modules/.bin/dsh" --profile pyrualean-loading --from-default-profile sdk-minimal --dump-config
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.2.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.3.tgz"
 ```
 
 If pnpm reports blocked dependency build scripts, inspect the named scripts
@@ -168,7 +176,7 @@ it did not need the Google provider or protobuf installation scripts:
 cd "$DSH_HOME/profiles/pyrualean-loading"
 pnpm approve-builds @deepseek-ai/dsh-subprocess-local koffi node-pty '!@google/genai' '!protobufjs'
 cd "$PACKAGE_ROOT"
-"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.2.tgz"
+"$PACKAGE_ROOT/node_modules/.bin/dsh" plugin --profile pyrualean-loading add "$PACKAGE_ROOT/dsh-pyrualean-0.1.0-next.3.tgz"
 ```
 
 This is a scoped decision for the inspected versions, not blanket approval
