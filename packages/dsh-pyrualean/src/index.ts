@@ -5,22 +5,29 @@ import type {} from '@deepseek-ai/dsh-attachment'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-llm'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
-import { NodePtcRuntime } from '@deepseek-ai/dsh-ptc-runtime-node'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import type {} from '@deepseek-ai/dsh-tools'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import { assertSurface, canonicalJson, EpisodeGate, readReady } from './protocol.js'
-import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace, writeControl } from './lifecycle.js'
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
+import { assertSurface, dispatchLogContent, EpisodeGate, feedbackText, interfaceTools, pngBytes, readReady, successfulFinish, surfaceInterface } from './protocol.js'
+import type { RobotReady } from './protocol.js'
+import { disposeMcpFiber, errorRecord, hostControl, outsideWorkspace, PolicyClock, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
+import type { HostOperation, HostResponses, ProgramEnd } from './lifecycle.js'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { bearerAuthorization } from './credentials.js'
 import { verifySandbox } from './sandbox.js'
 import type { SandboxProbeRecord } from './sandbox.js'
-
+import { DeployedPythonPtcRuntime, DIRECT_INTERFACE_REPORT, feedbackStyle, INTERFACE_VARIANTS, InterfaceNodePtcRuntime, isInterfaceVariant, sdkVariant, verifyPtcRuntime } from './variants.js'
+import type { PtcRuntimeReport, PtcVariant, SdkVariant } from './variants.js'
+import { pythonPrelude, typescriptPrelude } from './prelude.js'
+import { directTools, InjectedRoboExecutor, injectedSdkText, robotTool } from './interface.js'
+import { RobotWire } from './wire.js'
 export const name = 'pyrualean-episode'
-export const inject = ['agents', 'tools', 'ptcRuntime', 'sandbox', 'sandboxPolicy', 'credentials', 'attachments', 'llm']
+export const inject = ['agents', 'tools', 'sandbox', 'sandboxPolicy', 'credentials', 'attachments', 'llm']
 
 export interface Config { readyFile: string; sessionId: string; stateFile: string }
 export const Config: z<Config> = z.object({
@@ -29,164 +36,271 @@ export const Config: z<Config> = z.object({
   stateFile: z.string().required(),
 })
 
-/** Policy only: the host owns the AgentLoop, execution, MCP, attachment and model paths. */
+export interface TransportState {
+  dispatcher: 'undici-agent'
+  headers_timeout_ms: number
+  body_timeout_ms: number
+  previous: {
+    dispatcher: string
+    headers_timeout_ms: number | null
+    body_timeout_ms: number | null
+  }
+}
+
+let configuredTransport: TransportState | undefined
+
+/** Remove fetch's fixed 300-second limits; PolicyClock still owns cancellation. */
+export function configureTransport(
+  ready: Pick<RobotReady, 'absolute_deadline_ms'>, now = Date.now(),
+): TransportState {
+  if (configuredTransport) return configuredTransport
+  const previous = getGlobalDispatcher()
+  // Pinned undici 8 stores Agent constructor options under this private symbol.
+  // Unknown dispatchers have no public timeout introspection: record null, not guesses.
+  const key = Object.getOwnPropertySymbols(previous).find(key => key.description === 'options')
+  const options: Agent.Options | undefined = previous instanceof Agent && key ? Reflect.get(previous, key) : undefined
+  const timeout = Math.max(1, Math.min(2_147_483_647, ready.absolute_deadline_ms - now))
+  setGlobalDispatcher(new Agent({ headersTimeout: timeout, bodyTimeout: timeout }))
+  configuredTransport = {
+    dispatcher: 'undici-agent', headers_timeout_ms: timeout, body_timeout_ms: timeout,
+    previous: {
+      dispatcher: previous.constructor.name,
+      headers_timeout_ms: options ? options.headersTimeout ?? 300_000 : null,
+      body_timeout_ms: options ? options.bodyTimeout ?? 300_000 : null,
+    },
+  }
+  return configuredTransport
+}
+
+/** Register the official waterfalls; helpers are exported for local hook fixtures. */
+export function installExecutionHooks(
+  scope: Context, gate: EpisodeGate,
+  control: <O extends HostOperation>(operation: O) => Promise<HostResponses[O]>,
+  persist: () => void,
+  fail: (reason: string) => void,
+  variant: SdkVariant | null = 'per-call',
+): void {
+  const programs = new WeakMap<symbol, { cell: number; started: number; elapsed: number; end?: ProgramEnd }>()
+  scope.on('tools/execute', async (exec, next) => {
+    if (gate.ready.mode === 'ptc' && exec.name === 'run_code' && exec.parent === undefined) {
+      let begin
+      try { begin = await control('program_begin') }
+      catch (error) { fail('host_control_failed'); throw error }
+      const record = { cell: ++gate.runCodeCalls, started: performance.now(), elapsed: 0, end: undefined as ProgramEnd | undefined }
+      programs.set(exec.token, record)
+      try {
+        if (begin.program !== record.cell) { fail('host_control_failed'); throw new Error('Host program index disagrees with run_code index') }
+        gate.executions = begin.executions_used
+        persist()
+        return await next()
+      } finally {
+        try {
+          record.end = await control('program_end')
+          record.elapsed = (performance.now() - record.started) / 1000
+          if (record.end.program !== begin.program) throw new Error('Host program end identity mismatch')
+          gate.executions = record.end.executions_used
+          persist()
+        } catch (error) { fail('host_control_failed'); throw error }
+      }
+    }
+    const result = await next()
+    if (!gate.selfRecording && exec.name === gate.finishName && successfulFinish(gate.ready, result, exec.arguments)) {
+      // 0.2.2-rc.1 passes its registry-owned ToolRunContext to this waterfall.
+      // Re-author the success so normalization samples concludeTurn's marker.
+      const run = exec as ToolRunContext
+      if (typeof run.concludeTurn !== 'function') throw new Error('SDK lacks tool turn conclusion')
+      run.concludeTurn()
+      return { ...result }
+    }
+    return result
+  })
+  scope.on('tools/post-execute', async (exec, result, next) => {
+    if (gate.ready.mode !== 'ptc') return next()
+    if (exec.parent !== undefined) {
+      if (result.content.some(block => block.type === 'image')) {
+        fail('invalid_robot_response')
+        return { kind: 'block', feedback: [{ type: 'text', text: 'Nested robot images violate the program-end image contract' }] }
+      }
+      return next()
+    }
+    if (exec.name !== 'run_code') return next()
+    const decision = await next()
+    if (decision.kind !== 'accept') return decision
+    const record = programs.get(exec.token)
+    if (!record?.end) return decision
+    programs.delete(exec.token)
+    const images = record.end.images
+    const refs = images.length ? await scope.attachments.saveImages(images.map(image => ({
+      data: pngBytes(image.data), mediaType: image.mimeType, name: image.name,
+    }))) : []
+    return { kind: 'accept', content: [
+      { type: 'text', text: feedbackText(record.cell, result, record.elapsed, images, record.end.image_errors, feedbackStyle(variant)) },
+      ...refs.map(attachment => ({ type: 'image' as const, attachment })),
+    ], ...decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {} }
+  })
+  if (gate.ready.mode === 'ptc') {
+    scope.on('tools/ptc-dispatch-log', async (_dispatch, next) => dispatchLogContent(await next()))
+  }
+}
+
+/** Policy only: the official host owns inference, execution and attachment admission. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const ready = await readReady(config.readyFile)
-  const workspace = await realpath(process.cwd())
-  outsideWorkspace(workspace, await realpath(config.readyFile))
-  outsideWorkspace(workspace, resolve(await realpath(dirname(config.stateFile)), basename(config.stateFile)))
-  if (!config.sessionId || resolve(config.readyFile) === resolve(config.stateFile)) throw new Error('PyRUA-Lean: invalid launch identity or control paths')
-  const secret = process.env[ready.token_env]
-  if (!secret || secret.trim().length === 0) throw new Error('PyRUA-Lean: robot token environment is empty')
-  if (canonicalJson(ready).includes(secret)) throw new Error('PyRUA-Lean: readiness document contains the robot credential')
-  if (!(ctx.ptcRuntime instanceof NodePtcRuntime) || ctx.ptcRuntime.retainsState || ctx.ptcRuntime.language !== 'typescript') {
-    throw new Error('PyRUA-Lean requires the official nonpersistent Node PTC runtime')
+  const variant = sdkVariant(ready.mode)
+  const iface = surfaceInterface(ready)
+  const spec = isInterfaceVariant(variant) ? INTERFACE_VARIANTS[variant] : undefined
+  const manifestDataMode = (ready.surface_manifest.interface as { data_mode?: string } | undefined)?.data_mode
+  if (iface !== (variant === 'native' ? 'native' : spec ? spec.interface : 'mcp') || spec && manifestDataMode !== spec.data_mode) {
+    throw new Error('Ready surface interface disagrees with the SDK variant')
   }
-  if (ctx.sandboxPolicy.defaultMode !== 'read-only') throw new Error('PyRUA-Lean requires explicit read-only sandbox policy')
+  const transport = configureTransport(ready)
+  const workspace = await realpath(ready.workspace)
+  if (await realpath(process.cwd()) !== workspace) throw new Error('PyRUA-Lean host cwd must equal ready.workspace')
+  outsideWorkspace(workspace, resolve(await realpath(dirname(config.stateFile)), basename(config.stateFile)))
+  if (!config.sessionId || resolve(config.readyFile) === resolve(config.stateFile)) throw new Error('Invalid launch identity or control paths')
+  const capability = process.env[ready.capability_env]
+  const controlToken = ready.host_control_token_env ? process.env[ready.host_control_token_env] : undefined
+  if (!capability?.trim() || ready.mode === 'ptc' && !controlToken?.trim()) throw new Error('Missing episode capabilities')
+  bearerAuthorization(capability)
+  const readyWire = JSON.stringify(ready)
+  if (readyWire.includes(capability) || controlToken && readyWire.includes(controlToken)) throw new Error('Readiness contains a capability')
+  if (ctx.sandboxPolicy.defaultMode !== 'workspace-write') throw new Error('PyRUA-Lean requires workspace-write sandbox policy')
 
   const gate = new EpisodeGate(ready)
+  const clock = new PolicyClock(ready, capability)
   let startupVerified = false
   let sandbox: SandboxProbeRecord | null = null
+  let runtimeReport: PtcRuntimeReport | null = null
   let claimed = false
   let mcpFiber: Fiber | undefined
+  let robotWire: RobotWire | undefined
+  let robotWireClosed = false
+  const activity = { schema: 'pyrualean-admission-interval-v1', clock: 'process.hrtime.bigint', pid: process.pid,
+    first_admission_ns: null as string | null, last_admission_ns: null as string | null }
   const mcpDisposal: { state: 'not_started' | 'settled' | 'failed'; error: ErrorRecord | null } = { state: 'not_started', error: null }
   const persist = (): void => writeControl(config.stateFile, {
     ...gate.snapshot(), session_id: config.sessionId, startup_verified: startupVerified,
-    sandbox_policy: 'read-only', sandbox, initial_image_count: ready.images.length,
+    sandbox_policy: 'workspace-write', sandbox, initial_image_count: ready.images.length, activity: { ...activity },
+    transport,
+    ...runtimeReport ? { ptc_runtime: runtimeReport } : {},
     mcp_fiber_disposal: { ...mcpDisposal }, mcp_transport_closure: 'unobservable',
-    mcp_observability: 'The published MCP API exposes no transport-close result; the parent must independently verify Python drain.',
   })
   persist()
 
   ctx.on('agent/created', async ({ agent, source, signal }) => {
     if (claimed || source !== 'startup' || agent.session.id !== config.sessionId) {
-      throw new Error('PyRUA-Lean owns exactly one fresh Agent; resume, replacement and extra Agents are refused')
+      throw new Error('PyRUA-Lean owns exactly one fresh Agent')
     }
     claimed = true
-    // Root plugin injection does not grant service access to the raw Agent context.
     let scopeInitialized = false
-    await agent.ctx.inject([...inject, 'systemPrompt', 'workingDirectory'], async (scope) => {
-      if (scopeInitialized) {
-        gate.close('surface_changed')
-        agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean scoped services changed' })
-        throw new Error('PyRUA-Lean refuses to replay episode setup after scoped services change')
+    await agent.ctx.inject([...inject, 'systemPrompt', 'workingDirectory', ...ready.mode === 'ptc' ? ['ptcRuntime'] : []], async scope => {
+      const fail = (reason: string): void => {
+        gate.close(reason)
+        agent.cancel({ kind: 'hook', reason: `PyRUA-Lean ${reason}` })
+        persist()
       }
+      if (scopeInitialized) { fail('surface_changed'); throw new Error('Refusing to replay scoped setup') }
       scopeInitialized = true
-    scope.tools.restrict({ allow: [] })
-    // A scoped official executor pins native PTC even if a trusted patch changed the root selection.
-    scope.tools.setExecutor(new PtcExecutor(scope, { maxParallelSubCalls: 1 }, () => 1))
-    const verifySurface = (): void => {
-      assertSurface(ready, scope.tools.definitions(agent))
-      if (scope.sandboxPolicy.resolve({ session: agent.session }).mode !== 'read-only') {
-        throw new Error('PyRUA-Lean sandbox policy changed during the episode')
-      }
-    }
-    scope.tools.guard(exec => {
-      const denial = gate.admitTool(exec.name, exec.parent !== undefined)
-      if (denial) return denial
-      try { verifySurface() } catch { gate.close('surface_changed'); return 'PyRUA-Lean robot surface or sandbox policy changed' }
-      if (mcpFiber === undefined || mcpFiber.uid === null) { gate.close('mcp_scope_unavailable'); return 'PyRUA-Lean MCP scope is unavailable' }
-      return undefined
-    })
-    scope.on('agent/pre-step', async (_payload, next) => {
-      if (gate.denial()) { persist(); return { kind: 'reject' } }
-      const decision = await next()
-      if (decision.kind === 'reject') return decision
-      verifySurface()
-      if (!gate.admitStep()) { persist(); return { kind: 'reject' } }
-      persist()
-      return decision
-    })
-    // Only known pre-output failures may be re-issued; generic retries stay disabled.
-    scope.on('agent/request-error', async ({ failure, signal }) => {
-      if (gate.attemptHasOutput) return undefined
-      let pause: number | undefined
-      if (failure.code === 'RATE_LIMIT') pause = gate.rateLimitPause()
-      else if (failure.code === 'TRANSPORT' || failure.code === 'TIMEOUT' || failure.code === 'SERVER') pause = gate.transientPause()
-      else return undefined
-      persist()
-      if (pause === undefined || signal.aborted) return undefined
-      const completed = await new Promise<boolean>(resolve => {
-        const settle = (completed: boolean): void => {
-          clearTimeout(timer)
-          clearInterval(check)
-          signal.removeEventListener('abort', abort)
-          resolve(completed)
+      scope.tools.restrict({ allow: [] })
+      if (ready.mode === 'ptc') {
+        const runtime = scope.ptcRuntime
+        runtimeReport = verifyPtcRuntime(runtime, variant as PtcVariant)
+        const executor = new PtcExecutor(scope, { maxParallelSubCalls: 1 }, () => 1)
+        if (spec) {
+          const slot = runtime instanceof InterfaceNodePtcRuntime || runtime instanceof DeployedPythonPtcRuntime ? runtime.prelude : null
+          if (!slot) throw new Error('Interface variant runtime cannot install its prelude')
+          slot.install(spec.language === 'python' ? pythonPrelude(spec.data_mode)
+            : typescriptPrelude(interfaceTools(ready), spec.interface === 'injected'))
         }
-        const abort = (): void => settle(false)
-        const timer = setTimeout(() => settle(true), Math.max(0, Math.min(pause, ready.deadline_ms - Date.now())))
-        const check = setInterval(() => { if (gate.denial()) settle(false) }, 100)
-        signal.addEventListener('abort', abort, { once: true })
-        if (signal.aborted || gate.denial()) settle(false)
+        scope.tools.setExecutor(spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor)
+      } else if (variant === 'native') {
+        runtimeReport = { ...DIRECT_INTERFACE_REPORT, tools: ['finish', 'python'] }
+      }
+      const verifySurface = (): void => {
+        assertSurface(ready, scope.tools.definitions(agent))
+        const policy = scope.sandboxPolicy.resolve({ session: agent.session })
+        if (policy.mode !== 'workspace-write' || resolve(policy.workspaceRoot) !== workspace || policy.additionalWritableRoots?.length) {
+          throw new Error('PyRUA-Lean sandbox policy changed')
+        }
+      }
+      scope.tools.guard(exec => {
+        const denial = gate.admitTool(exec.name, exec.parent !== undefined)
+        if (denial) return denial
+        try { verifySurface() } catch { fail('surface_changed'); return 'Episode surface or sandbox changed' }
+        const transportOpen = iface === 'mcp' ? mcpFiber !== undefined && mcpFiber.uid !== null : robotWire !== undefined && !robotWireClosed
+        if (!transportOpen) { fail('mcp_scope_unavailable'); return 'Robot transport unavailable' }
+        return undefined
       })
-      const denied = gate.denial()
-      persist()
-      if (!completed || signal.aborted || denied) return undefined
-      return { kind: 'retry' }
-    })
-    scope.on('agent/assistant-stream', ({ frame }) => {
-      if (frame.type === 'start') {
-        if (!gate.beginProviderAttempt()) {
-          agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean generation limit' })
-        }
+      scope.on('agent/pre-step', async (_payload, next) => {
+        gate.updateClock(await clock.refresh(signal))
+        if (gate.denial()) { persist(); return { kind: 'reject' } }
+        const decision = await next()
+        if (decision.kind === 'reject') return decision
+        verifySurface()
+        if (!gate.admitStep()) { persist(); return { kind: 'reject' } }
+        const admittedAt = process.hrtime.bigint().toString()
+        activity.first_admission_ns ??= admittedAt
+        activity.last_admission_ns = admittedAt
         persist()
-      } else if (frame.type === 'chunk' && gate.observeModelChunk(frame.chunk)) {
-        persist()
-      }
-    })
-    scope.on('tools/result', (exec, result) => {
-      // Emit observers run synchronously before a serialized successor can enter.
-      if (exec.name === 'run_code' || exec.parent !== undefined) gate.observe(exec.name, result)
-      try { persist() } catch {
-        gate.close('policy_record_failed')
-        agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean policy record failed' })
-      }
-      return undefined
-    })
+        return decision
+      })
+      installExecutionHooks(scope, gate, operation => hostControl(ready, controlToken!, operation), persist, fail, variant)
+      scope.on('tools/result', (exec, result) => {
+        gate.observe(exec.name, result, exec.arguments)
+        try { persist() } catch { fail('policy_record_failed') }
+        return undefined
+      })
 
-    const policy = scope.sandboxPolicy.resolve({ session: agent.session })
-    if (policy.mode !== 'read-only') throw new Error('PyRUA-Lean requires read-only confinement')
-    sandbox = await verifySandbox((argv, p, s) => scope.sandbox.confine(argv, p, s), { ...policy, mode: 'read-only' as const }, workspace, signal)
-    persist()
-    // Resolve only here, immediately before constructing the owned MCP client.
-    // No resolved header is persisted in a patch, policy record, prompt or result.
-    const credential = await ctx.credentials.resolve(credentialRef(ready.token_env))
-    if (!credential || credential.value !== secret) throw new Error('PyRUA-Lean: robot credential reference does not resolve to the supplied episode secret')
-    const authorization = bearerAuthorization(credential.value)
-    const remaining = ready.deadline_ms - Date.now()
-    if (remaining <= 0) throw new Error('PyRUA-Lean episode deadline expired during startup')
-    const fiber = await scope.plugin(McpClient, {
-      transport: 'streamable-http', serverName: 'pyrualean', url: ready.mcp_url,
-      headers: { Authorization: authorization },
-      failOnStartupError: true, reconnect: { enabled: false },
-      toolCallTimeoutMs: Math.min(2_147_483_647, remaining),
-    })
-    mcpFiber = fiber
-    if (fiber.uid === null) throw new Error('PyRUA-Lean MCP scope was disposed during startup')
-    verifySurface()
-    scope.effect(() => armDeadline(ready.deadline_ms, () => {
-      gate.close('deadline')
-      agent.cancel({ kind: 'hook', reason: 'PyRUA-Lean episode deadline' })
-      try { persist() } catch { gate.close('policy_record_failed') }
-    }))
-    scope.effect(() => () => { if (!gate.embodied.terminal) gate.close('host_disposed'); persist() })
-    ctx.effect(() => async () => {
-      // Agent and root teardown may overlap. Join the public Fiber lifetime,
-      // without treating its completion as proof of MCP transport closure.
-      if (!gate.embodied.terminal) gate.close('host_disposed')
-      agent.cancel({ kind: 'disposed' })
-      try {
-        await agent.whenIdle()
-        await disposeMcpFiber(fiber)
-        mcpDisposal.state = 'settled'
-      } catch (error) {
-        mcpDisposal.state = 'failed'
-        mcpDisposal.error = errorRecord(error)
-        throw error
-      } finally { persist() }
-    })
-    startupVerified = true
-    persist()
+      const policy = scope.sandboxPolicy.resolve({ session: agent.session })
+      if (policy.mode !== 'workspace-write' || resolve(policy.workspaceRoot) !== workspace || policy.additionalWritableRoots?.length) {
+        throw new Error('PyRUA-Lean requires workspace-write confinement rooted at ready.workspace')
+      }
+      sandbox = await verifySandbox((argv, p, s) => scope.sandbox.confine(argv, p, s), { ...policy, mode: 'workspace-write' as const }, workspace, signal, ready.out_dir)
+      persist()
+      const credential = await ctx.credentials.resolve(credentialRef(ready.capability_env))
+      if (!credential || credential.value !== capability) throw new Error('Relay capability does not resolve to supplied secret')
+      if (ready.mode === 'ptc') await hostControl(ready, controlToken!, 'claim')
+      gate.updateClock(await clock.refresh(signal))
+      if (gate.denial()) throw new Error('Episode deadline expired during startup')
+      let closeTransport: () => Promise<void>
+      if (iface === 'mcp') {
+        const remaining = ready.absolute_deadline_ms - Date.now()
+        const fiber = await scope.plugin(McpClient, {
+          transport: 'streamable-http', serverName: 'pyrualean', url: ready.mcp_url,
+          failOnStartupError: true, reconnect: { enabled: false },
+          toolCallTimeoutMs: Math.min(2_147_483_647, Math.max(1, remaining)),
+        })
+        mcpFiber = fiber
+        if (fiber.uid === null) throw new Error('MCP scope was disposed during startup')
+        closeTransport = () => disposeMcpFiber(fiber)
+      } else {
+        // Interface v3: the host endpoint is a private transport; only bare-named tools are registered.
+        const opened = await RobotWire.connect(ready.mcp_url, ready.absolute_deadline_ms)
+        robotWire = opened
+        const definitions = iface === 'native' ? directTools(scope, ready, opened)
+          : interfaceTools(ready).map(tool => robotTool(tool, gate, opened))
+        for (const definition of definitions) scope.tools.register(definition)
+        closeTransport = async () => { robotWireClosed = true; await opened.close() }
+      }
+      verifySurface()
+      scope.effect(() => clock.watch(state => {
+        gate.updateClock(state)
+        try { persist() } catch { fail('policy_record_failed') }
+      }, fail))
+      ctx.effect(() => async () => {
+        agent.cancel({ kind: 'disposed' })
+        try {
+          await agent.whenIdle()
+          await closeTransport()
+          mcpDisposal.state = 'settled'
+        } catch (error) {
+          mcpDisposal.state = 'failed'
+          mcpDisposal.error = errorRecord(error)
+          throw error
+        } finally { persist() }
+      })
+      startupVerified = true
+      persist()
     })
     return undefined
   })

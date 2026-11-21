@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseLaunchArgs } from '../lib/launch.js'
-import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace } from '../lib/lifecycle.js'
+import { parseLaunchArgs, resultStatus } from '../lib/launch.js'
+import { armDeadline, disposeMcpFiber, errorRecord, outsideWorkspace, parsePolicyClock, PolicyClock, policyDeadline, validateHostResponse, hostControl } from '../lib/lifecycle.js'
+import { EpisodeGate } from '../lib/protocol.js'
+import { ready, png } from './fixtures.mjs'
 
-test('launch CLI has only the native PTC surface and preserves ordered provider patches', () => {
+test('launch CLI derives mode from ready and preserves ordered provider patches', () => {
   const args = parseLaunchArgs(['--ready-file', '/control/ready.json', '--provider', 'provider', '--model', 'model', '--reasoning', 'high', '--patch', '/a.yml', '--patch', '/b.yml', '--home', '/home/owned', '--out', '/control/harness/harness-result.json'])
   assert.deepEqual(args.patches, ['/a.yml', '/b.yml'])
   assert.equal(args.out, '/control/harness/harness-result.json')
@@ -38,6 +40,131 @@ test('deadline timer is cancellable and preserves the fixed epoch', async () => 
   armDeadline(Date.now() - 1, () => { fired = true })
   assert.equal(fired, true)
 })
+
+test('clock parsing validates the relay schema and caps the absolute deadline', () => {
+  const value = { ...ready(), deadline_ms: 2000, absolute_deadline_ms: 8000 }
+  const clock = { schema: 'atomic-rate-limit-clock-v1', deadline_ms: 9000, absolute_deadline_ms: 10000, rate_limit_unresolved: false }
+  assert.equal(policyDeadline(value, clock), 8000)
+  assert.equal(policyDeadline(value, { ...clock, deadline_ms: 3000.25 }), 3000.25)
+  for (const invalid of [null, {}, { ...clock, schema: 'wrong' }, { ...clock, deadline_ms: Infinity },
+    { ...clock, absolute_deadline_ms: -1 }, { ...clock, rate_limit_unresolved: 'false' }]) {
+    assert.equal(policyDeadline(value, invalid), 2000)
+    assert.equal(parsePolicyClock(value, invalid).rate_limit_unresolved, false)
+  }
+  const gate = new EpisodeGate(value)
+  gate.updateClock(parsePolicyClock(value, { ...clock, rate_limit_unresolved: true }))
+  assert.equal(gate.denial(1000), 'episode_closed:rate_limit_unresolved')
+  const expired = new EpisodeGate(value)
+  assert.equal(expired.denial(2000), 'episode_closed:deadline')
+})
+
+test('clock fetch uses capability and frozen fallback after any failed read', async () => {
+  const value = ready()
+  const extended = { schema: 'atomic-rate-limit-clock-v1', deadline_ms: value.deadline_ms + 10000,
+    absolute_deadline_ms: value.absolute_deadline_ms, rate_limit_unresolved: false }
+  let behavior = 'ok'
+  const clock = new PolicyClock(value, 'fixture-capability', async (url, options) => {
+    assert.equal(url, value.policy_clock_url)
+    assert.equal(options.headers.Authorization, 'Bearer fixture-capability')
+    assert.equal(options.redirect, 'error')
+    assert.ok(options.signal instanceof AbortSignal)
+    if (behavior === 'throw') throw new Error('unavailable')
+    return { ok: behavior !== 'status', json: async () => {
+      if (behavior === 'parse') throw new SyntaxError('invalid JSON')
+      return behavior === 'shape' ? {} : extended
+    } }
+  })
+  for (const failure of ['throw', 'status', 'parse', 'shape']) {
+    behavior = 'ok'; await clock.refresh()
+    assert.equal(clock.deadline(), extended.deadline_ms)
+    behavior = failure; await clock.refresh()
+    assert.equal(clock.deadline(), value.deadline_ms)
+  }
+})
+
+test('clock watcher reports expiry and is cancellable without any network', async () => {
+  for (const rate_limit_unresolved of [false, true]) {
+    const value = { ...ready(), deadline_ms: Date.now() - 1 }
+    const clock = new PolicyClock(value, 'fixture', async () => ({ ok: true, json: async () => ({
+      schema: 'atomic-rate-limit-clock-v1', deadline_ms: value.deadline_ms,
+      absolute_deadline_ms: value.absolute_deadline_ms, rate_limit_unresolved,
+    }) }))
+    const seen = []
+    await new Promise(resolve => {
+      const cancel = clock.watch(state => seen.push(state), reason => {
+        seen.push(reason); cancel(); resolve()
+      })
+    })
+    assert.equal(seen.length, 2)
+    assert.equal(seen[1], rate_limit_unresolved ? 'rate_limit_unresolved' : 'deadline')
+  }
+  let release
+  const clock = new PolicyClock(ready(), 'fixture', () => new Promise(resolve => { release = resolve }))
+  let called = false
+  const cancel = clock.watch(() => { called = true }, () => { called = true })
+  cancel(); release({ ok: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(called, false)
+})
+
+test('persisted unresolved clock evidence outranks a concurrent reader deadline fallback', async () => {
+  const value = { ...ready(), deadline_ms: Date.now() - 1 }
+  const pluginClock = new PolicyClock(value, 'fixture', async () => ({
+    ok: true, json: async () => ({ schema: 'atomic-rate-limit-clock-v1',
+      deadline_ms: value.deadline_ms, absolute_deadline_ms: value.absolute_deadline_ms, rate_limit_unresolved: true }),
+  }))
+  const launcherClock = new PolicyClock(value, 'fixture', async () => { throw new Error('clock temporarily unavailable') })
+  const [observed, cancellation] = await Promise.all([
+    pluginClock.refresh(),
+    new Promise(resolve => {
+      const cancel = launcherClock.watch(() => {}, reason => { cancel(); resolve(reason) })
+    }),
+  ])
+  const gate = new EpisodeGate(value)
+  gate.updateClock(observed)
+  const policy = gate.snapshot()
+  assert.equal(policy.stop_reason, 'rate_limit_unresolved')
+  assert.equal(launcherClock.state.rate_limit_unresolved, false)
+  assert.equal(cancellation, 'deadline')
+  assert.equal(resultStatus(policy.stop_reason, 'aborted', true, cancellation), 'rate_limit_unresolved')
+  assert.equal(resultStatus(null, 'aborted', true, cancellation), 'timeout')
+  assert.equal(resultStatus(policy.stop_reason, 'aborted', true, 'signal'), 'planner_error')
+})
+
+test('host control response contracts admit images but reject mismatched identities', async () => {
+  const value = ready()
+  const claim = { ok: true, episode_id: value.episode_id }
+  assert.equal(validateHostResponse(value, 'claim', claim), claim)
+  const begin = { ...claim, program: 1, executions_used: 0, budget_exhausted: false }
+  assert.equal(validateHostResponse(value, 'program_begin', begin), begin)
+  const end = { ...claim, program: 1, executions_used: 1, counted: true,
+    images: [{ name: 'agentview', mimeType: 'image/png', data: png }], image_errors: [] }
+  assert.equal(validateHostResponse(value, 'program_end', end), end)
+  for (const bad of [{ ...end, ok: false }, { ...end, episode_id: 'other' }, { ...end, program: 0 },
+    { ...end, executions_used: 41 }, { ...end, image_errors: [1] },
+    { ...end, images: [{ name: 'bad', mimeType: 'image/png', data: 'aaaa' }] }]) {
+    assert.throws(() => validateHostResponse(value, 'program_end', bad))
+  }
+  await assert.rejects(hostControl(ready('direct'), 'fixture', 'claim'), /no host control channel/)
+  await assert.rejects(hostControl(value, 'x'.repeat(5000), 'claim'), /Invalid host control request/)
+})
+
+test('host statuses distinguish policy exits from SDK failures', () => {
+  for (const [stop, reason, failed, status] of [
+    ['generation_limit', 'blocked', false, 'call_budget'],
+    ['deadline', 'aborted', true, 'timeout'],
+    ['rate_limit_unresolved', 'aborted', true, 'rate_limit_unresolved'],
+    ['finished', 'completed', false, 'completed'],
+    ['finished', 'blocked', false, 'completed'],
+    [null, 'completed', false, 'completed'],
+    [null, 'error', false, 'planner_error'],
+    [null, 'max-tokens', false, 'planner_error'],
+    [null, 'blocked', false, 'planner_error'],
+    [null, 'completed', true, 'planner_error'],
+    ['host_control_failed', null, false, 'planner_error'],
+  ]) assert.equal(resultStatus(stop, reason, failed), status)
+})
+
 
 test('infrastructure and teardown causes are retained separately without success substitution', () => {
   const error = new AggregateError([new Error('SDK transport failed'), new Error('Host close unconfirmed')], 'Both operations failed')

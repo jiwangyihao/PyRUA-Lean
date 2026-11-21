@@ -1,18 +1,20 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, realpath } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SdkPromptContentBlock } from '@deepseek-ai/dsh-sdk-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { outsideWorkspace } from './lifecycle.js'
 import { isRecord } from './type-guard.js'
 
-export const PROTOCOL = 'pyrualean-native-ptc-v1'
-export const READY_SCHEMA = 'pyrualean-robot-service-v1'
-export const RAW_TOOLS = ['robot_call', 'robot_get', 'finish'] as const
-export const ROBOT_TOOLS = RAW_TOOLS.map(name => `mcp__pyrualean__${name}`)
+export const PROTOCOL = 'pyrualean-dsh-surface-v2'
+export const READY_SCHEMA = 'pyrualean-dsh-ready-v2'
+export type Mode = 'ptc' | 'direct'
+export const RAW_TOOLS = { ptc: ['robot_call', 'robot_get', 'finish'], direct: ['python', 'finish'] } as const
+export type SurfaceInterfaceName = 'mcp' | 'registered' | 'injected' | 'native'
 const FINISH_STATUSES = ['success', 'failure', 'stuck']
-const TERMINAL_REASONS = ['finished', 'backend_terminal', 'timeout', 'cancelled', 'closing']
+const TERMINAL_REASONS = ['finished', 'backend_terminal', 'timeout', 'cancelled', 'closing', 'call_budget']
 const SHA256 = /^[a-f0-9]{64}$/
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
@@ -21,34 +23,52 @@ export interface SurfaceTool {
   description: string
   input_schema: Record<string, unknown>
 }
+export interface InterfaceTool extends SurfaceTool {
+  kind: 'method' | 'property' | 'finish'
+  positional: string[]
+  signature: string
+}
+/** PTC: one registered tool per robo member; direct: natively registered python/finish. */
+export type SurfaceInterface =
+  | { name: 'registered' | 'injected'; data_mode: 'json' | 'ndarray'; tools: InterfaceTool[] }
+  | { name: 'registered'; tools: ['finish', 'python'] }
 export interface SurfaceManifest {
   protocol: typeof PROTOCOL
-  robot: string
-  primitives: 'full' | 'no-vla'
+  mode: Mode
   tools: SurfaceTool[]
   api_reference: string
-  result_contract: unknown
+  result_contract: Record<string, unknown>
+  interface?: SurfaceInterface
 }
 export interface ReadyImage {
   mimeType: 'image/png'
   data: string
   sha256: string
 }
+export interface ProgramImage {
+  name: string
+  mimeType: 'image/png'
+  data: string
+}
 export interface RobotReady {
   schema: typeof READY_SCHEMA
-  protocol: typeof PROTOCOL
+  mode: Mode
   episode_id: string
   mcp_url: string
-  token_env: string
-  robot: string
-  primitives: 'full' | 'no-vla'
   surface_digest: string
   surface_manifest: SurfaceManifest
   prompt: string
   images: ReadyImage[]
   deadline_ms: number
+  absolute_deadline_ms: number
+  policy_clock_url: string
+  capability_env: 'ATOMIC_RELAY_CAPABILITY'
+  host_control_socket: string | null
+  host_control_token_env: 'PYRUALEAN_HOST_CONTROL_TOKEN' | null
   max_turns: number
+  max_executions: number
   out_dir: string
+  workspace: string
 }
 
 function required(condition: unknown, message: string): asserts condition {
@@ -68,7 +88,7 @@ function unicodeOrder(left: string, right: string): number {
   return a.length - b.length
 }
 
-/** Canonical manifest JSON: sorted Unicode keys, compact UTF-8, no nonfinite values. */
+/** Python canonical JSON for the shared manifest's integer-only numeric vocabulary. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'boolean') return JSON.stringify(value)
   if (typeof value === 'string') {
@@ -76,8 +96,8 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(value)
   }
   if (typeof value === 'number') {
-    required(Number.isFinite(value), 'nonfinite manifest number')
-    return JSON.stringify(value)
+    required(Number.isSafeInteger(value) && !Object.is(value, -0), 'manifest numbers must be safe integers (no floats)')
+    return String(value)
   }
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
   required(isRecord(value), 'manifest must be lossless JSON')
@@ -87,42 +107,89 @@ export function digestManifest(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex')
 }
 
+function loopback(value: unknown, label: string): URL {
+  required(typeof value === 'string', `missing ${label} URL`)
+  const endpoint = new URL(value)
+  required(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname), `${label} must use literal loopback HTTP`)
+  required(!endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash && !!endpoint.port, `${label} URL must specify a port without credentials or query data`)
+  return endpoint
+}
+
+export function pngBytes(data: unknown): Buffer {
+  required(typeof data === 'string' && BASE64.test(data), 'invalid PNG encoding')
+  const bytes = Buffer.from(data, 'base64')
+  required(bytes.toString('base64') === data && bytes.length > 8
+    && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])), 'invalid PNG bytes')
+  return bytes
+}
+
 export function validateReady(value: unknown, now = Date.now()): RobotReady {
-  required(isRecord(value), 'ready document must be an object')
-  required(value.schema === READY_SCHEMA && value.protocol === PROTOCOL, 'unsupported ready schema or protocol')
-  required(nonempty(value.episode_id) && nonempty(value.robot), 'missing episode or robot identity')
-  required(value.primitives === 'full' || value.primitives === 'no-vla', 'invalid primitives selection')
-  required(typeof value.token_env === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value.token_env), 'invalid token environment name')
-  required(!['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP'].includes(value.token_env.toUpperCase()), 'token environment name is retained by Node startup')
-  required(typeof value.mcp_url === 'string', 'missing MCP endpoint')
-  const endpoint = new URL(value.mcp_url)
-  required(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname), 'MCP endpoint must use literal loopback HTTP')
-  required(!endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash && !!endpoint.port, 'MCP URL must not contain credentials or query data and must specify a port')
+  required(isRecord(value) && value.schema === READY_SCHEMA, 'unsupported ready schema')
+  required(value.mode === 'ptc' || value.mode === 'direct', 'invalid execution mode')
+  required(nonempty(value.episode_id), 'missing episode identity')
+  loopback(value.mcp_url, 'MCP')
+  const clock = loopback(value.policy_clock_url, 'policy clock')
+  required(clock.pathname === '/v1/policy-clock', 'invalid policy clock path')
+  required(value.capability_env === 'ATOMIC_RELAY_CAPABILITY', 'invalid relay capability environment')
   required(Number.isSafeInteger(value.deadline_ms) && (value.deadline_ms as number) > now, 'episode deadline expired or invalid')
-  required(Number.isSafeInteger(value.max_turns) && (value.max_turns as number) > 0, 'max_turns must be a positive integer')
-  required(nonempty(value.out_dir) && isAbsolute(value.out_dir), 'out_dir must be absolute')
+  required(Number.isSafeInteger(value.absolute_deadline_ms) && (value.absolute_deadline_ms as number) >= (value.deadline_ms as number), 'invalid absolute deadline')
+  if (value.mode === 'ptc') {
+    required(value.host_control_socket === `@pyrualean-host-control-${value.episode_id}`
+      && Buffer.byteLength(value.host_control_socket as string) <= 107
+      && !(value.host_control_socket as string).includes('\0'), 'invalid host control socket')
+    required(value.host_control_token_env === 'PYRUALEAN_HOST_CONTROL_TOKEN', 'invalid host control token environment')
+  } else {
+    required(value.host_control_socket === null && value.host_control_token_env === null, 'direct mode cannot have host control')
+  }
+  required(value.max_turns === 40 && value.max_executions === 40, 'both episode budgets must be 40')
+  required(nonempty(value.workspace) && isAbsolute(value.workspace) && !value.workspace.includes('\0'), 'workspace must be absolute')
+  required(nonempty(value.out_dir) && isAbsolute(value.out_dir) && !value.out_dir.includes('\0'), 'out_dir must be absolute')
+  outsideWorkspace(value.workspace, value.out_dir)
   required(nonempty(value.prompt), 'missing initial task prompt')
   required(typeof value.surface_digest === 'string' && SHA256.test(value.surface_digest), 'invalid surface digest')
   const manifest = value.surface_manifest
-  required(isRecord(manifest) && manifest.protocol === PROTOCOL && manifest.primitives === value.primitives && nonempty(manifest.robot), 'surface identity mismatch')
-  required(typeof manifest.api_reference === 'string' && manifest.result_contract !== undefined, 'incomplete surface manifest')
-  required(Array.isArray(manifest.tools) && manifest.tools.length === RAW_TOOLS.length, 'surface must contain exactly three robot tools')
+  required(isRecord(manifest) && manifest.protocol === PROTOCOL && manifest.mode === value.mode, 'surface identity mismatch')
+  required(typeof manifest.api_reference === 'string' && isRecord(manifest.result_contract), 'incomplete surface manifest')
+  const expected: readonly string[] = RAW_TOOLS[value.mode]
+  required(Array.isArray(manifest.tools) && manifest.tools.length === expected.length, 'wrong mode tool set')
   const names = new Set<string>()
   for (const tool of manifest.tools) {
-    required(isRecord(tool) && typeof tool.name === 'string' && RAW_TOOLS.some(name => name === tool.name), 'unexpected surface tool')
+    required(isRecord(tool) && typeof tool.name === 'string' && expected.includes(tool.name), 'unexpected surface tool')
     required(!names.has(tool.name), 'duplicate surface tool')
     names.add(tool.name)
-    required(typeof tool.description === 'string' && isRecord(tool.input_schema), 'invalid tool description or input schema')
-    required(tool.input_schema.type === 'object' && tool.input_schema.additionalProperties === false, 'robot tool arguments must reject extra fields')
+    required(typeof tool.description === 'string' && isRecord(tool.input_schema)
+      && tool.input_schema.type === 'object', 'invalid tool description or input schema')
+  }
+  const surface = manifest.interface
+  if (surface !== undefined) {
+    required(isRecord(surface), 'invalid surface interface')
+    if (value.mode === 'direct') {
+      required(surface.name === 'registered' && canonicalJson(surface.tools) === '["finish","python"]'
+        && Object.keys(surface).length === 2, 'invalid direct interface')
+    } else {
+      required((surface.name === 'registered' || surface.name === 'injected')
+        && (surface.data_mode === 'json' || surface.data_mode === 'ndarray')
+        && Array.isArray(surface.tools) && Object.keys(surface).length === 3, 'invalid PTC interface')
+      const seen = new Set<string>()
+      for (const tool of surface.tools) {
+        required(isRecord(tool) && typeof tool.name === 'string' && /^[a-z][a-z0-9_]*$/.test(tool.name)
+          && tool.name !== 'run_code' && !seen.has(tool.name), 'invalid interface tool name')
+        seen.add(tool.name)
+        required(['method', 'property', 'finish'].includes(String(tool.kind)) && typeof tool.description === 'string'
+          && typeof tool.signature === 'string' && isRecord(tool.input_schema) && tool.input_schema.type === 'object'
+          && Array.isArray(tool.positional) && tool.positional.every(name => typeof name === 'string'),
+        `invalid interface tool ${tool.name}`)
+      }
+      required(surface.tools.filter(tool => tool.kind === 'finish').length === 1
+        && surface.tools.some(tool => tool.name === 'finish' && tool.kind === 'finish'), 'interface lacks finish')
+    }
   }
   required(digestManifest(manifest) === value.surface_digest, 'surface manifest digest mismatch')
   required(Array.isArray(value.images), 'images must be an array')
   for (const image of value.images) {
-    required(isRecord(image) && image.mimeType === 'image/png' && typeof image.data === 'string' && BASE64.test(image.data), 'invalid initial PNG encoding')
+    required(isRecord(image) && image.mimeType === 'image/png', 'invalid initial image')
     required(typeof image.sha256 === 'string' && SHA256.test(image.sha256), 'invalid initial image digest')
-    const bytes = Buffer.from(image.data, 'base64')
-    required(bytes.toString('base64') === image.data && bytes.length > 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])), 'invalid initial PNG bytes')
-    required(createHash('sha256').update(bytes).digest('hex') === image.sha256, 'initial image digest mismatch')
+    required(createHash('sha256').update(pngBytes(image.data)).digest('hex') === image.sha256, 'initial image digest mismatch')
   }
   return value as unknown as RobotReady
 }
@@ -134,26 +201,64 @@ export async function readReady(path: string): Promise<RobotReady> {
     const stat = await file.stat()
     required(stat.isFile(), 'ready file must be a regular file')
     required(process.platform === 'win32' || (stat.mode & 0o077) === 0, 'ready file must be owner-private')
-    return validateReady(JSON.parse(await file.readFile('utf8')))
+    const source = await file.readFile('utf8')
+    // The host guarantees no float literals. Enforce that before JSON.parse
+    // erases the distinction between Python's 1.0 and integer 1.
+    const value: unknown = JSON.parse(source, function (_key, item, context?: { source?: string }) {
+      if (typeof item === 'number' && context?.source && /[.eE]/.test(context.source)) {
+        throw new Error('PyRUA-Lean ready numbers must be integer literals')
+      }
+      return item
+    })
+    const ready = validateReady(value)
+    const workspace = await realpath(ready.workspace)
+    outsideWorkspace(workspace, await realpath(path))
+    outsideWorkspace(workspace, await realpath(ready.out_dir))
+    return ready
   } finally {
     await file.close()
+  }
+}
+
+export function surfaceInterface(ready: RobotReady): SurfaceInterfaceName {
+  const surface = ready.surface_manifest.interface
+  if (surface === undefined) return 'mcp'
+  return ready.mode === 'direct' ? 'native' : surface.name
+}
+
+/** Interface-v3 PTC tools; empty for MCP and direct surfaces. */
+export function interfaceTools(ready: RobotReady): InterfaceTool[] {
+  const surface = ready.surface_manifest.interface
+  return ready.mode === 'ptc' && surface !== undefined ? (surface as { tools: InterfaceTool[] }).tools : []
+}
+
+/** Names the model may call: nested names in PTC, top-level names in direct mode. */
+export function surfaceNames(ready: RobotReady): string[] {
+  switch (surfaceInterface(ready)) {
+    case 'mcp': return RAW_TOOLS[ready.mode].map(name => `mcp__pyrualean__${name}`)
+    case 'native': return [...RAW_TOOLS.direct]
+    default: return interfaceTools(ready).map(tool => tool.name)
   }
 }
 
 /** Inline images go to the SDK's attachment admission, never into model-visible text. */
 export function initialContent(ready: RobotReady): SdkPromptContentBlock[] {
   return [
-    { type: 'text', text: `Robot episode task:\n${ready.prompt}` },
+    { type: 'text', text: ready.prompt },
     ...ready.images.map(image => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })),
   ]
 }
 
-/** Inspect official discovery output; do not create a second tool/schema implementation. */
+/** Inspect official discovery output against the manifest for the episode's interface. */
 export function assertSurface(ready: RobotReady, definitions: readonly Pick<ToolDefinition, 'name' | 'description' | 'parameters'>[]): void {
-  required(definitions.length === RAW_TOOLS.length, 'Agent has tools outside the robot surface')
-  for (const expected of ready.surface_manifest.tools) {
-    const actual = definitions.find(tool => tool.name === `mcp__pyrualean__${expected.name}`)
-    required(actual && actual.description === expected.description && canonicalJson(actual.parameters) === canonicalJson(expected.input_schema), `MCP discovery disagrees with manifest for ${expected.name}`)
+  const names = surfaceNames(ready)
+  required(definitions.length === names.length, 'Agent has tools outside its mode surface')
+  const iface = surfaceInterface(ready)
+  const expected = iface === 'registered' || iface === 'injected' ? interfaceTools(ready)
+    : ready.surface_manifest.tools.map(tool => ({ ...tool, name: iface === 'mcp' ? `mcp__pyrualean__${tool.name}` : tool.name }))
+  for (const tool of expected) {
+    const actual = definitions.find(definition => definition.name === tool.name)
+    required(actual && actual.description === tool.description && canonicalJson(actual.parameters) === canonicalJson(tool.input_schema), `Tool discovery disagrees with manifest for ${tool.name}`)
   }
 }
 
@@ -178,149 +283,224 @@ export function robotResponse(result: unknown): Record<string, unknown> | undefi
   } catch { return undefined }
 }
 
-/** Only finish markers and all-zero token usage leave an attempt without output. */
-export function isModelOutput(chunk: StreamChunk): boolean {
-  if (chunk.type === 'finish') return false
-  if (chunk.type !== 'usage') return true
-  const usage = chunk.usage
-  return usage.inputTokens !== 0 || usage.outputTokens !== 0
-    || (usage.totalTokens ?? 0) !== 0 || (usage.cacheReadTokens ?? 0) !== 0
-    || (usage.cacheWriteTokens ?? 0) !== 0 || (usage.reasoningTokens ?? 0) !== 0
+export interface Finish { status: string; summary: string }
+export function successfulFinish(ready: RobotReady, result: unknown, args?: unknown): Finish | undefined {
+  if (!isRecord(result) || result.isError !== false) return undefined
+  const value = robotResponse(result)
+  // ArmMcpServer's direct finish has no structuredContent and may cut its
+  // summary mid-JSON. A successful MCP completion still acknowledges the
+  // admitted declaration; retain its original arguments in that case.
+  if (!value && ready.mode === 'direct' && isRecord(args)
+    && FINISH_STATUSES.includes(String(args.status)) && typeof args.summary === 'string') {
+    return { status: String(args.status), summary: args.summary }
+  }
+  return finishFrom(ready, value)
+}
+
+/** A host finish acknowledgement; PTC acknowledgements must also close the episode as finished. */
+function finishFrom(ready: RobotReady, value: Record<string, unknown> | undefined): Finish | undefined {
+  if (!value || value.ok !== true || value.error !== undefined || !FINISH_STATUSES.includes(String(value.status)) || typeof value.summary !== 'string') return undefined
+  if (ready.mode === 'ptc' && (!isRecord(value.episode)
+    || value.episode.id !== ready.episode_id || value.episode.terminal !== true || value.episode.reason !== 'finished')) return undefined
+  return { status: String(value.status), summary: value.summary }
+}
+
+/** Python indexes Unicode characters rather than UTF-16 code units. */
+export function trimFeedback(text: string, limit: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= limit) return text
+  const half = Math.floor(limit / 2)
+  return `${chars.slice(0, half).join('')}\n... [${chars.length - 2 * half} chars omitted] ...\n${chars.slice(-half).join('')}`
+}
+
+/** How one variant shapes program feedback; legacy MCP variants keep the indented envelope. */
+export interface FeedbackStyle {
+  compact: boolean
+  /** Drop the sandbox wrapper's Landlock advisory line from program output. */
+  stripAdvisory: boolean
+  /** Interface-v3: drop host/runtime frames and map program line numbers back to the model's code. */
+  normalize?: { language: 'typescript' | 'python'; preludeLines: number }
+}
+export const LEGACY_FEEDBACK: FeedbackStyle = Object.freeze({ compact: false, stripAdvisory: false })
+const LANDLOCK_ADVISORY = 'landlock-run: partial enforcement (older Landlock ABI)'
+// The pinned Node function-body evaluator (`new AsyncFunction`) reports body line 1 as
+// `<anonymous>` line 4; its REPL reports statement line 1 as `ptc-repl` line 1 (unified-sdk-v8 smoke).
+const FUNCTION_BODY_HEADER_LINES = 3
+
+/** Keep only frames in model code; host paths and runtime frames are not the model's program. */
+export function normalizeException(text: string, language: 'typescript' | 'python', preludeLines: number): string {
+  const shift = (line: string, header = 0): string => String(Math.max(1, Number(line) - preludeLines - header))
+  if (language === 'python') return text.replace(/File "<model>", line (\d+)/g, (_match, line: string) => `File "<model>", line ${shift(line)}`)
+  return text.split('\n').flatMap(line => {
+    if (!/^\s+at /.test(line)) return [line]
+    const rewritten = line.replace(/\(eval at evaluate \([^()]*\), (<anonymous>:\d+:\d+)\)/, '($1)')
+    if (!/(?:<anonymous>|ptc-repl):\d+:\d+/.test(rewritten) || /file:\/\/|node:internal/.test(rewritten)) return []
+    return [rewritten.replace(/(<anonymous>|ptc-repl):(\d+):(\d+)/g, (_match, file: string, row: string, column: string) =>
+      `${file}:${shift(row, file === '<anonymous>' ? FUNCTION_BODY_HEADER_LINES : 0)}:${column}`)]
+  }).join('\n')
+}
+
+export function feedbackText(cell: number, result: unknown, elapsed: number, images: readonly ProgramImage[] = [], imageErrors: readonly string[] = [], style: FeedbackStyle = LEGACY_FEEDBACK): string {
+  let logs: string[] = []
+  let value: string | undefined
+  let exception: string | undefined
+  if (isRecord(result)) {
+    if (result.isError === true && isRecord(result.error)) {
+      // Official 0.2.2-rc.1 exposes error logs only in CodeRunFailedError.
+      // Separate its sandbox footer and captured output from the exception.
+      let message = String(result.error.message)
+      const footer = message.lastIndexOf('\nFile sandbox: ')
+      if (footer !== -1) message = message.slice(0, footer)
+      const captured = message.indexOf('\nCaptured output:\n')
+      if (captured !== -1) {
+        logs = [message.slice(captured + '\nCaptured output:\n'.length)]
+        message = message.slice(0, captured)
+      }
+      exception = style.normalize ? normalizeException(message, style.normalize.language, style.normalize.preludeLines) : message
+    } else if (isRecord(result.value)) {
+      if (Array.isArray(result.value.logs)) logs = result.value.logs.map(String)
+      if (Object.hasOwn(result.value, 'result')) value = JSON.stringify(result.value.result)
+    }
+  }
+  if (style.stripAdvisory) {
+    // The sandbox wrapper's advisory is followed by its own blank line; neither is program output.
+    const lines = logs.join('\n').split('\n')
+    logs = [lines.filter((line, index) => line !== LANDLOCK_ADVISORY && !(line === '' && lines[index - 1] === LANDLOCK_ADVISORY)).join('\n')]
+  }
+  const body = {
+    cell, stdout: trimFeedback(logs.join('\n'), 8000),
+    ...value === undefined ? {} : { value: trimFeedback(value, 4000) },
+    ...exception === undefined ? {} : { exception: trimFeedback(exception, 4000) },
+    elapsed_s: Math.round(Math.max(0, elapsed) * 100) / 100,
+    ...images.length ? { images: images.map(image => image.name) } : {},
+    ...imageErrors.length ? { image_errors: imageErrors } : {},
+  }
+  const text = JSON.stringify(body, null, style.compact ? undefined : 2)
+  const chars = Array.from(text)
+  return chars.length > 20000 ? `${chars.slice(0, 20000).join('')}\n[truncated]` : text
+}
+
+/** Reshape only the durable dispatch log; values returned to programs are untouched. */
+export function dispatchLogContent(content: ContentBlock[]): ContentBlock[] {
+  return content.map(block => {
+    if (block.type !== 'text') return block
+    const chars = Array.from(block.text)
+    if (chars.length <= 65536) return block
+    return { type: 'text', text: JSON.stringify({
+      sha256: createHash('sha256').update(block.text, 'utf8').digest('hex'),
+      chars: chars.length, preview: chars.slice(0, 512).join(''),
+    }) }
+  })
 }
 
 export class EpisodeGate {
-  readonly embodied: { terminal: boolean; reason: string | null; declaration: { status: string; summary: string } | null } = { terminal: false, reason: null, declaration: null }
+  readonly embodied: { terminal: boolean; reason: string | null } = { terminal: false, reason: null }
+  finish: Finish | null = null
   stopReason: string | null = null
   admittedGenerations = 0
-  providerAttempts = 0
-  imageOffloadAttempts = 0
-  rateLimitedAttempts = 0
-  rateLimitWaitMs = 0
-  transientFailedAttempts = 0
-  transientWaitMs = 0
-  programResults = 0
-  robotResults = 0
-  private rateLimitedInStep = 0
-  private transientFailuresInStep = 0
-  private modelOutputObserved = false
-  private attemptFinished = false
-  constructor(readonly ready: RobotReady) {}
-
-  close(reason: string): void { this.stopReason ??= reason }
-
-  denial(now = Date.now()): string | undefined {
-    if (this.embodied.terminal) return `episode_terminal:${this.embodied.reason}`
-    if (now >= this.ready.deadline_ms) this.close('deadline')
-    return this.stopReason === null ? undefined : `episode_closed:${this.stopReason}`
+  executions = 0
+  runCodeCalls = 0
+  robotCalls = 0
+  deadlineMs: number
+  absoluteDeadlineMs: number
+  rateLimitUnresolved = false
+  readonly names: readonly string[]
+  /** Interface-v3 PTC tools record their own host responses through recordRobot. */
+  readonly selfRecording: boolean
+  private readonly prefix: string
+  constructor(readonly ready: RobotReady) {
+    this.deadlineMs = ready.deadline_ms
+    this.absoluteDeadlineMs = ready.absolute_deadline_ms
+    this.names = surfaceNames(ready)
+    const iface = surfaceInterface(ready)
+    this.selfRecording = iface === 'registered' || iface === 'injected'
+    this.prefix = iface === 'mcp' ? 'mcp__pyrualean__' : ''
   }
 
+  close(reason: string): void { this.stopReason ??= reason }
+  effectiveDeadline(): number { return Math.min(this.deadlineMs, this.absoluteDeadlineMs, this.ready.absolute_deadline_ms) }
+  updateClock(clock: { deadline_ms: number; absolute_deadline_ms: number; rate_limit_unresolved: boolean }): void {
+    this.deadlineMs = clock.deadline_ms
+    this.absoluteDeadlineMs = clock.absolute_deadline_ms
+    this.rateLimitUnresolved ||= clock.rate_limit_unresolved
+    if (this.rateLimitUnresolved) this.close('rate_limit_unresolved')
+  }
+  denial(now = Date.now()): string | undefined {
+    if (this.finish !== null) return 'episode_closed:finished'
+    if (now >= this.effectiveDeadline()) this.close(this.rateLimitUnresolved ? 'rate_limit_unresolved' : 'deadline')
+    return this.stopReason === null ? undefined : `episode_closed:${this.stopReason}`
+  }
   admitStep(now = Date.now()): boolean {
     if (this.denial(now)) return false
     if (this.admittedGenerations >= this.ready.max_turns) { this.close('generation_limit'); return false }
     this.admittedGenerations++
-    this.rateLimitedInStep = 0
-    this.transientFailuresInStep = 0
     return true
   }
-
-  get attemptHasOutput(): boolean { return this.modelOutputObserved }
-
-  /** Retain raw SDK attempts, without charging known output-free recovery to the generation budget. */
-  beginProviderAttempt(): boolean {
-    this.modelOutputObserved = false
-    this.attemptFinished = false
-    this.providerAttempts++
-    if (this.providerAttempts - this.rateLimitedAttempts - this.transientFailedAttempts
-      - this.imageOffloadAttempts > this.ready.max_turns) {
-      this.close('generation_limit')
-      return false
-    }
-    return true
-  }
-
-  /** The SDK owns image offload and retry; only record its local preparation rejection here. */
-  observeModelChunk(chunk: StreamChunk): boolean {
-    if (this.attemptFinished) return false
-    if (isModelOutput(chunk)) this.modelOutputObserved = true
-    if (chunk.type !== 'finish') return false
-    this.attemptFinished = true
-    if (this.modelOutputObserved || chunk.reason.kind !== 'error') return false
-    const failure = chunk.reason.failure
-    if (failure.code !== 'IMAGE_OFFLOAD_REQUIRED' || typeof failure.offloadImages !== 'number'
-      || !Number.isSafeInteger(failure.offloadImages) || failure.offloadImages <= 0) return false
-    this.imageOffloadAttempts++
-    return true
-  }
-
-  /** Rate limits consume episode time, not the generation allowance. */
-  rateLimitPause(random = Math.random, now = Date.now()): number | undefined {
-    this.rateLimitedAttempts++
-    this.rateLimitedInStep++
-    if (this.denial(now)) return undefined
-    const base = Math.min(120_000, 5_000 * 2 ** Math.min(this.rateLimitedInStep - 1, 5))
-    const pause = Math.max(0, Math.min(Math.round(base * (0.5 + random())), Math.floor(this.ready.deadline_ms - now)))
-    this.rateLimitWaitMs += pause
-    return pause
-  }
-
-  /** Only the first ten no-output transient failures may re-issue a request. */
-  transientPause(now = Date.now()): number | undefined {
-    this.transientFailedAttempts++
-    this.transientFailuresInStep++
-    if (this.denial(now) || this.transientFailuresInStep > 10) return undefined
-    const pause = Math.max(0, Math.min(60_000, 2_000 * this.transientFailuresInStep, Math.floor(this.ready.deadline_ms - now)))
-    this.transientWaitMs += pause
-    return pause
-  }
-
   admitTool(name: string, nested: boolean, now = Date.now()): string | undefined {
     const denied = this.denial(now)
     if (denied) return denied
-    if (name === 'run_code' && !nested) return undefined
-    if (nested && ROBOT_TOOLS.includes(name)) return undefined
-    return 'Only run_code and its three program-only robot bindings are admitted'
+    if (this.ready.mode === 'ptc') {
+      if (name === 'run_code' && !nested || nested && this.names.includes(name)) return undefined
+    } else if (!nested && this.names.includes(name)) return undefined
+    return 'Tool is not callable on this episode execution surface'
   }
-
-  observe(name: string, result: unknown): void {
-    if (name === 'run_code') { this.programResults++; return }
-    if (!ROBOT_TOOLS.includes(name)) return
-    this.robotResults++
-    // A failed suffix cannot undo an earlier authoritative terminal response.
-    if (this.embodied.terminal) return
-    const response = robotResponse(result)
-    if (response === undefined) { this.close('robot_transport_error'); return }
+  get finishName(): string { return `${this.prefix}finish` }
+  /** Validate one host response's episode evidence; false closes the episode. */
+  private episodeEvidence(response: Record<string, unknown>): boolean {
     const episode = response.episode
-    if (!isRecord(episode) || episode.id !== this.ready.episode_id || typeof episode.terminal !== 'boolean'
-      || !(episode.reason === null || typeof episode.reason === 'string')
-      || Object.keys(episode).some(key => !['id', 'terminal', 'reason'].includes(key))) {
-      this.close('invalid_robot_response'); return
+    if (this.ready.mode === 'ptc' || episode !== undefined) {
+      if (!isRecord(episode) || episode.id !== this.ready.episode_id || typeof episode.terminal !== 'boolean'
+        || (episode.terminal ? !TERMINAL_REASONS.includes(String(episode.reason)) : episode.reason !== null)) {
+        this.close('invalid_robot_response'); return false
+      }
+      if (episode.terminal) { this.embodied.terminal = true; this.embodied.reason = String(episode.reason) }
     }
-    if (!episode.terminal) {
-      if (episode.reason !== null) this.close('invalid_robot_response')
-      return
+    return true
+  }
+  /** Interface-v3 PTC: one host response from a natively registered tool. */
+  recordRobot(kind: InterfaceTool['kind'], response: Record<string, unknown> | undefined): Finish | undefined {
+    if (kind !== 'finish') this.robotCalls++
+    if (response === undefined) { this.close('robot_transport_error'); return undefined }
+    if (!this.episodeEvidence(response) || kind !== 'finish') return undefined
+    const declaration = finishFrom(this.ready, response)
+    if (declaration) { this.finish = declaration; this.close('finished') }
+    return declaration
+  }
+  observe(name: string, result: unknown, args?: unknown): void {
+    if (this.selfRecording || name === 'run_code' || !this.names.includes(name)) return
+    if (name === `${this.prefix}robot_call` || name === `${this.prefix}robot_get`) this.robotCalls++
+    if (this.ready.mode === 'direct' && name === this.finishName) {
+      const declaration = successfulFinish(this.ready, result, args)
+      if (declaration) { this.finish = declaration; this.close('finished'); return }
     }
-    if (typeof episode.reason !== 'string' || !TERMINAL_REASONS.includes(episode.reason)) {
-      this.close('invalid_robot_response'); return
+    const response = robotResponse(result)
+    if (this.ready.mode === 'direct') {
+      // Native tool errors are recoverable. Pure feedback can be prefix-cut
+      // (not valid JSON), so it is not evidence of a transport failure.
+      if (isRecord(result) && result.isError === true) return
+      if (name === `${this.prefix}python`) {
+        const cell = response?.cell
+        this.executions = Math.min(this.ready.max_executions,
+          Number.isSafeInteger(cell) && (cell as number) > 0 ? Math.max(this.executions, cell as number) : this.executions + 1)
+        if (!response) return
+      }
     }
-    this.embodied.terminal = true
-    this.embodied.reason = episode.reason
-    if (episode.reason === 'finished' && name === 'mcp__pyrualean__finish' && response.ok === true
-      && typeof response.status === 'string' && FINISH_STATUSES.includes(response.status) && typeof response.summary === 'string') {
-      this.embodied.declaration = { status: response.status, summary: response.summary }
+    if (response === undefined) { this.close('robot_transport_error'); return }
+    if (!this.episodeEvidence(response)) return
+    if (name === this.finishName) {
+      const declaration = successfulFinish(this.ready, result)
+      if (declaration) { this.finish = declaration; this.close('finished') }
     }
   }
-
   snapshot() {
     return {
-      schema: 'pyrualean-dsh-policy-v1', protocol: PROTOCOL, episode_id: this.ready.episode_id,
-      surface_digest: this.ready.surface_digest, stop_reason: this.stopReason, embodied: { ...this.embodied },
-      counts: {
-        admitted_generations: this.admittedGenerations, provider_attempts: this.providerAttempts,
-        image_offload_attempts: this.imageOffloadAttempts,
-        rate_limited_attempts: this.rateLimitedAttempts, rate_limit_wait_ms: this.rateLimitWaitMs,
-        transient_failed_attempts: this.transientFailedAttempts, transient_wait_ms: this.transientWaitMs,
-        program_results: this.programResults, robot_results: this.robotResults,
-      },
+      schema: 'pyrualean-dsh-policy-v2', mode: this.ready.mode, episode_id: this.ready.episode_id,
+      surface_digest: this.ready.surface_digest, stop_reason: this.stopReason,
+      finish: this.finish, embodied: { ...this.embodied },
+      effective_deadline_ms: this.effectiveDeadline(), absolute_deadline_ms: this.absoluteDeadlineMs,
+      rate_limit_unresolved: this.rateLimitUnresolved,
+      counts: { admitted_generations: this.admittedGenerations, executions: this.executions,
+        run_code_calls: this.runCodeCalls, robot_calls: this.robotCalls },
     }
   }
 }

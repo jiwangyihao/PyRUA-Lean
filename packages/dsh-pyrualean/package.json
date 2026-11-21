@@ -1,7 +1,7 @@
 {
   "name": "dsh-pyrualean",
-  "version": "0.1.0-next.3",
-  "description": "Native-PTC-only PyRUA-Lean episode policy and official DeepSeek Harness launch client",
+  "version": "0.1.0-next.8",
+  "description": "Unified PyRUA-Lean episode policy for official DeepSeek Harness PTC and direct execution",
   "type": "module",
   "license": "Apache-2.0",
   "main": "lib/index.js",
@@ -25,7 +25,8 @@
   },
   "dependencies": {
     "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.1",
-    "@deepseek-ai/schemastery": "3.19.0"
+    "@deepseek-ai/schemastery": "3.19.0",
+    "undici": "8.11.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
@@ -33,6 +34,7 @@
     "@deepseek-ai/dsh-attachment": "0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials": "0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials-local": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-experimental-ptc-runtime-python": "0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
     "@deepseek-ai/dsh-mcp-client": "0.2.2-rc.1",
     "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.1",
@@ -52,6 +54,7 @@
     "@deepseek-ai/dsh-attachment": "0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials": "0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials-local": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-experimental-ptc-runtime-python": "file:./deepseek-ai-dsh-experimental-ptc-runtime-python-0.2.2-rc.1.tgz",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
     "@deepseek-ai/dsh-mcp-client": "0.2.2-rc.1",
     "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.1",

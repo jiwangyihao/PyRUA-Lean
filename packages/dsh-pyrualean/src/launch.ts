@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 import type { DeepSeekHarnessOptions, HarnessNotification, RunResult } from '@deepseek-ai/dsh-sdk-client'
-import { initialContent, PROTOCOL, readReady } from './protocol.js'
-import { armDeadline, errorRecord, outsideWorkspace, writeControl } from './lifecycle.js'
+import { initialContent, readReady } from './protocol.js'
+import { errorRecord, outsideWorkspace, PolicyClock } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import { isRecord } from './type-guard.js'
+import { sdkVariant } from './variants.js'
+import { writeResult } from './result.js'
 
 export interface LaunchOptions {
   readyFile: string
@@ -27,7 +29,7 @@ export const USAGE = `Usage: pyrualean-dsh --ready-file FILE --provider PROVIDER
 
 Starts one official installed DSH sdk-minimal host and one fresh robot episode.
 --out is the explicit host-result JSON file, never the Python benchmark verdict.
-The environment variable named by ready.token_env must contain the robot secret.
+ATOMIC_RELAY_CAPABILITY is required; PTC also requires PYRUALEAN_HOST_CONTROL_TOKEN.
 `
 
 export function parseLaunchArgs(args: string[]): LaunchOptions {
@@ -51,41 +53,65 @@ export function parseLaunchArgs(args: string[]): LaunchOptions {
 
 export interface LaunchResult { out: string; exitCode: number }
 
+export type ResultStatus = 'completed' | 'call_budget' | 'timeout' | 'planner_error' | 'rate_limit_unresolved'
+export function resultStatus(stop: unknown, finishReason: unknown, failed: boolean, cancellation: string | null = null): ResultStatus {
+  // An authenticated unresolved clock observation survives another reader's
+  // failed fetch and frozen-deadline fallback. Explicit signals still win.
+  stop = stop === 'rate_limit_unresolved' && cancellation === 'deadline' ? stop : cancellation ?? stop
+  if (stop === 'rate_limit_unresolved') return 'rate_limit_unresolved'
+  if (stop === 'deadline') return 'timeout'
+  if (failed) return 'planner_error'
+  if (stop === 'generation_limit') return 'call_budget'
+  if (stop === 'finished' && finishReason !== 'error') return 'completed'
+  if (stop !== null && stop !== undefined || finishReason !== 'completed') return 'planner_error'
+  return 'completed'
+}
+
 /** Official SDK/profile launch only. The SDK owns all inference and process teardown. */
 export async function launchEpisode(options: LaunchOptions, signal?: AbortSignal): Promise<LaunchResult> {
   if (typeof options.out !== 'string' || !options.out.trim()) throw new Error('--out is required')
   const readyFile = resolve(options.readyFile)
   const ready = await readReady(readyFile)
-  const token = process.env[ready.token_env]
-  if (!token?.trim()) throw new Error('Robot token environment is empty')
+  sdkVariant(ready.mode)
+  const capability = process.env[ready.capability_env]
+  if (!capability?.trim() || ready.mode === 'ptc' && !process.env[ready.host_control_token_env!]?.trim()) throw new Error('Missing episode capabilities')
+  const clock = new PolicyClock(ready, capability)
   const out = resolve(options.out)
   const outputDirectory = dirname(out)
-  if (out === readyFile || out === resolve(ready.out_dir, 'result.json')) throw new Error('--out must be a separate host-result JSON file')
+  if (out === readyFile || out === resolve(ready.out_dir, 'result.json') || out === resolve(outputDirectory, 'policy-state.json')) throw new Error('--out must be a separate host-result JSON file')
   const sessionId = `pyrualean-${randomUUID()}`
   const stateFile = join(outputDirectory, 'policy-state.json')
   const home = resolve(options.home ?? join(outputDirectory, 'dsh-home'))
+  const workspace = await realpath(ready.workspace)
+  const controlPaths = [readyFile, stateFile, out, home, ...options.patches]
+  for (const path of controlPaths) outsideWorkspace(workspace, resolve(path))
   await mkdir(outputDirectory, { recursive: true, mode: 0o700 })
   await mkdir(home, { recursive: true, mode: 0o700 })
+  for (const path of controlPaths) {
+    outsideWorkspace(workspace, resolve(await realpath(dirname(path)), path.slice(dirname(path).length + 1)))
+  }
+  outsideWorkspace(workspace, await realpath(home))
 
   // A failed launch is not automatically replayable: a backend effect may be uncertain.
   const claim = await open(`${readyFile}.dsh-claim`, 'wx', 0o600)
   try { await claim.writeFile(JSON.stringify({ episode_id: ready.episode_id, session_id: sessionId, out, pid: process.pid })) }
   finally { await claim.close() }
-  await writeFile(out, JSON.stringify({ schema: 'pyrualean-dsh-result-v1', phase: 'starting', episode_id: ready.episode_id }), { flag: 'wx', mode: 0o600 })
-  await writeFile(stateFile, JSON.stringify({ startup_verified: false, episode_id: ready.episode_id, session_id: sessionId }), { flag: 'wx', mode: 0o600 })
-
-  const workspace = await mkdtemp(join(outputDirectory, 'workspace-'))
-  outsideWorkspace(workspace, readyFile)
-  outsideWorkspace(workspace, stateFile)
-  outsideWorkspace(workspace, out)
-  outsideWorkspace(workspace, home)
+  await writeFile(out, JSON.stringify({ schema: 'pyrualean-dsh-result-v2', mode: ready.mode,
+    episode_id: ready.episode_id, session_id: sessionId, status: 'planner_error',
+    finish_reason: null, errors: [], policy: null, exit_code: 1 }), { flag: 'wx', mode: 0o600 })
+  await writeFile(stateFile, JSON.stringify({ startup_verified: false, mode: ready.mode, episode_id: ready.episode_id, session_id: sessionId }), { flag: 'wx', mode: 0o600 })
   const harness = new DeepSeekHarness({
     profile: 'sdk-minimal',
     // Operator patches may add a provider; the product overlay is last and pins execution policy.
     patches: [...options.patches, fileURLToPath(new URL('../cordis.patch.yml', import.meta.url))],
     dshHome: home, processCwd: workspace, cwd: workspace, provider: options.provider, model: options.model,
     ...options.reasoning === undefined ? {} : { reasoningEffort: options.reasoning as DeepSeekHarnessOptions['reasoningEffort'] },
-    env: { ...process.env, PYRUALEAN_DSH_READY_FILE: readyFile, PYRUALEAN_DSH_SESSION_ID: sessionId, PYRUALEAN_DSH_STATE_FILE: stateFile },
+    env: {
+      ...process.env, PYRUALEAN_DSH_READY_FILE: readyFile, PYRUALEAN_DSH_SESSION_ID: sessionId, PYRUALEAN_DSH_STATE_FILE: stateFile,
+      PYRUALEAN_DSH_MODE: ready.mode,
+      ATOMIC_RELAY_CAPABILITY: capability,
+      PYRUALEAN_HOST_CONTROL_TOKEN: ready.mode === 'ptc' ? process.env[ready.host_control_token_env!] : undefined,
+    },
   })
   let native: RunResult | null = null
   const notifications: HarnessNotification[] = []
@@ -101,7 +127,7 @@ export async function launchEpisode(options: LaunchOptions, signal?: AbortSignal
   }
   const aborted = (): void => stop('signal')
   signal?.addEventListener('abort', aborted, { once: true })
-  const cancelDeadline = armDeadline(ready.deadline_ms, () => stop('deadline'))
+  const cancelDeadline = clock.watch(() => {}, stop)
   let hostClosed = false
   try {
     signal?.throwIfAborted()
@@ -120,9 +146,7 @@ export async function launchEpisode(options: LaunchOptions, signal?: AbortSignal
     cancelDeadline()
     signal?.removeEventListener('abort', aborted)
     try { await close(); hostClosed = true } catch (error) { cleanupErrors.push(errorRecord(error)) }
-    if (hostClosed) {
-      try { await rm(workspace, { recursive: true, force: true }) } catch (error) { cleanupErrors.push(errorRecord(error)) }
-    }
+    // The robot host owns the shared workspace and its artifacts; never remove it.
   }
 
   let policy: Record<string, unknown> | null = null
@@ -135,28 +159,25 @@ export async function launchEpisode(options: LaunchOptions, signal?: AbortSignal
       cleanupErrors.push({ name: 'McpFiberDisposalError', message: JSON.stringify(value.mcp_fiber_disposal ?? { state: 'unobserved' }) })
     }
   } catch (error) { cleanupErrors.push(errorRecord(error)) }
-  const infrastructureStop = ['surface_changed', 'invalid_robot_response', 'robot_transport_error', 'mcp_scope_unavailable', 'policy_record_failed'].includes(String(policy?.stop_reason))
-  const exitCode = cancellation === 'deadline' ? 124 : cancellation === 'signal' ? 130
-    : failure !== null || cleanupErrors.length > 0 || native?.finishReason === 'error' || infrastructureStop ? 1 : 0
-  writeControl(out, {
-    schema: 'pyrualean-dsh-result-v1', protocol: PROTOCOL, episode_id: ready.episode_id, session_id: sessionId,
+  const ending = native?.events.findLast(event => event.type === 'turn/end')?.data.reason
+  const finishReason = ending?.kind ?? native?.finishReason ?? null
+  const errors = [
+    ...failure ? [{ phase: 'sdk', ...failure }] : [],
+    ...ending?.kind === 'error' ? [{ phase: 'request', name: 'SdkRequestError', message: ending.error.message, code: ending.error.code }] : [],
+    ...cleanupErrors.map(error => ({ phase: 'cleanup', ...error })),
+  ]
+  const status = resultStatus(policy?.stop_reason, finishReason, errors.length > 0, cancellation)
+  const exitCode = cancellation === 'signal' ? 130 : status === 'timeout' ? 124
+    : status === 'planner_error' || cleanupErrors.length > 0 ? 1 : 0
+  writeResult(out, {
+    schema: 'pyrualean-dsh-result-v2', mode: ready.mode, episode_id: ready.episode_id, session_id: sessionId,
+    status, finish_reason: finishReason, errors, policy, exit_code: exitCode,
+    ...policy?.ptc_runtime ? { ptc_runtime: policy.ptc_runtime } : {},
     requested_route: { provider: options.provider, model: options.model, reasoning: options.reasoning ?? null },
-    sdk_finish_reason: native?.finishReason ?? null,
-    sdk_turn_end_reason: native?.events.findLast(event => event.type === 'turn/end')?.data.reason ?? null,
-    sdk_status: (native?.notifications ?? notifications).findLast(notification => notification.method === 'session.status' && notification.params.sessionId === sessionId)?.params.status ?? null,
-    // No relabeling of blocked/error as completed; usage and original reasons stay in these SDK events.
-    run_result: native, partial_notifications: native === null ? notifications : [],
-    policy, error: failure, cancellation,
-    cleanup: {
-      host_closed: hostClosed,
-      mcp_fiber_disposal: policy?.mcp_fiber_disposal ?? { state: 'unobserved' },
-      mcp_transport_closure: 'unobservable',
-      complete: hostClosed && cleanupErrors.length === 0 ? null : false,
-      requires_python_drain: true,
-      errors: cleanupErrors,
-      retained_workspace: hostClosed ? null : workspace,
-    },
-    benchmark_result_owner: 'python_robot_service', exit_code: exitCode,
+    run_result: native, partial_notifications: native === null ? notifications : [], cancellation,
+    cleanup: { host_closed: hostClosed, mcp_fiber_disposal: policy?.mcp_fiber_disposal ?? { state: 'unobserved' },
+      mcp_transport_closure: 'unobservable', complete: hostClosed && cleanupErrors.length === 0 ? null : false,
+      requires_python_drain: true, errors: cleanupErrors },
   })
   return { out, exitCode }
 }

@@ -5,8 +5,10 @@ import { test } from 'node:test'
 test('packed metadata carries Apache licensing and both root attribution documents', async () => {
   const metadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(metadata.license, 'Apache-2.0')
+  assert.equal(metadata.version, '0.1.0-next.8')
   assert.equal(metadata.engines.dsh, '0.2.2-rc.1')
   assert.equal(metadata.devDependencies['@deepseek-ai/dsh'], '0.2.2-rc.1')
+  assert.equal(metadata.dependencies.undici, '8.11.2')
   for (const name of ['LICENSE', 'NOTICE']) {
     assert.ok(metadata.files.includes(name))
     assert.deepEqual(
@@ -14,4 +16,50 @@ test('packed metadata carries Apache licensing and both root attribution documen
       await readFile(new URL(`../../../${name}`, import.meta.url)),
     )
   }
+})
+
+test('overlay retains shared defaults and selects only the mode executor', async () => {
+  const overlay = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const rows = new Map()
+  let row
+  for (const line of overlay.split('\n')) {
+    const id = line.match(/^\s*- id: (.+)$/)
+    if (id) { row = []; rows.set(id[1], row) }
+    else if (row) row.push(line)
+  }
+  const disabled = (id, mode) => {
+    const field = rows.get(id).find(line => /^\s*disabled:/.test(line)).trim()
+    const expression = field.slice('disabled: !!js '.length)
+    return new Function('process', `return (${expression})`)({ env: { PYRUALEAN_DSH_MODE: mode } })
+  }
+  for (const mode of ['ptc', 'direct']) {
+    assert.equal(disabled('tool-executor-native', mode), mode === 'ptc')
+    assert.equal(disabled('ptc-runtime', mode), mode !== 'ptc')
+    assert.equal(disabled('tool-executor-ptc', mode), mode !== 'ptc')
+  }
+  assert.match(rows.get('agent-loop').join('\n'), /agents: \[\]\n\s+maxParallelToolCalls: 1/)
+  assert.match(rows.get('system-prompt').join('\n'), /personaPrefix: ''/)
+  assert.match(rows.get('sandbox-policy').join('\n'), /mode: workspace-write/)
+  assert.match(rows.get('sandbox-policy').join('\n'), /workspaceRoot: !!js process.cwd\(\)/)
+  assert.match(rows.get('ptc-runtime').join('\n'), /executionMode: !!js .*'persistent-in-memory' \|\| 'per-call'/)
+  assert.match(rows.get('tool-executor-ptc').join('\n'), /maxParallelSubCalls: 1/)
+  assert.match(rows.get('llm-retry').join('\n'), /disabled: true/)
+  for (const id of ['compaction-basic', 'image-offload', 'token-meter', 'attachment-local']) assert.equal(rows.has(id), false)
+  assert.doesNotMatch(overlay, /timeoutMs|maxTimeoutMs|PROMPT_STYLE|prompt_style|imageLimit/)
+})
+
+test('launcher passes mode and capabilities and retains the host workspace', async () => {
+  const launch = await readFile(new URL('../src/launch.ts', import.meta.url), 'utf8')
+  const policy = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8')
+  assert.match(launch, /patches: \[\.\.\.options.patches, fileURLToPath\(new URL\('\.\.\/cordis.patch.yml', import.meta.url\)\)\]/)
+  assert.match(launch, /PYRUALEAN_DSH_MODE: ready.mode/)
+  assert.match(launch, /ATOMIC_RELAY_CAPABILITY: capability/)
+  assert.match(launch, /PYRUALEAN_HOST_CONTROL_TOKEN: ready.mode === 'ptc'/)
+  assert.match(launch, /realpath\(ready.workspace\)/)
+  assert.doesNotMatch(launch, /rm\(workspace|mkdtemp/)
+  assert.doesNotMatch(policy, /agent\/request-error|agent\/assistant-stream|rateLimitControl/)
+  assert.doesNotMatch(policy, /headers: \{ Authorization/)
+  assert.match(policy, /ready.absolute_deadline_ms - Date.now\(\)/)
+  assert.doesNotMatch(policy.match(/export const inject = .+/)[0], /ptcRuntime/)
+  assert.match(policy, /ready.mode === 'ptc' \? \['ptcRuntime'\] : \[\]/)
 })

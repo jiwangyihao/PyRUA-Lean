@@ -1,6 +1,6 @@
 # Overlay for the official sdk-minimal profile, not the base profile.
 - id: tool-executor-native
-  disabled: true
+  disabled: !!js process.env.PYRUALEAN_DSH_MODE === 'ptc'
 - id: tool-fs
   disabled: true
 - id: tool-working-directory
@@ -11,20 +11,23 @@
   disabled: true
 - id: mcp-resources
   disabled: true
-# General retries stay disabled; the episode plugin alone handles pre-output
-# RATE_LIMIT and bounded TRANSPORT/TIMEOUT/SERVER recovery.
+# The node-local relay owns all provider retries.
 - id: llm-retry
   disabled: true
 - id: sandbox-policy
   config:
-    mode: read-only
+    mode: workspace-write
     workspaceRoot: !!js process.cwd()
     additionalWritableRoots: []
 - id: system-prompt
   config:
     includeHarnessIdentity: false
     includeRuntimeContext: false
-    personaPrefix: You operate the assigned robot through the generated program SDK. A finish declaration is not a benchmark verdict.
+    personaPrefix: ''
+- id: agent-loop
+  config:
+    agents: []
+    maxParallelToolCalls: 1
 - insert:
     - id: pyrualean-credentials
       name: '@deepseek-ai/dsh-credentials-local'
@@ -32,10 +35,26 @@
         watch: false
     - id: ptc-runtime
       name: '@deepseek-ai/dsh-ptc-runtime-node'
+      disabled: !!js process.env.PYRUALEAN_DSH_MODE !== 'ptc' || ![undefined, 'per-call', 'persist'].includes(process.env.PYRUALEAN_DSH_PTC_VARIANT)
+      config:
+        executionMode: !!js process.env.PYRUALEAN_DSH_PTC_VARIANT === 'persist' && 'persistent-in-memory' || 'per-call'
+    - id: ptc-runtime-adapter
+      name: './lib/adapter.js'
+      disabled: !!js process.env.PYRUALEAN_DSH_MODE !== 'ptc' || process.env.PYRUALEAN_DSH_PTC_VARIANT !== 'adapter'
       config:
         executionMode: per-call
+    # Interface v3 (registered/injected robo tools); the runtime fixes its execution mode per variant.
+    - id: ptc-runtime-interface
+      name: './lib/interface-node.js'
+      disabled: !!js process.env.PYRUALEAN_DSH_MODE !== 'ptc' || !['reg-ts', 'inj-ts', 'reg-ts-persist'].includes(process.env.PYRUALEAN_DSH_PTC_VARIANT)
+      config:
+        executionMode: !!js process.env.PYRUALEAN_DSH_PTC_VARIANT === 'reg-ts-persist' && 'persistent-in-memory' || 'per-call'
+    - id: ptc-runtime-python
+      name: './lib/python.js'
+      disabled: !!js process.env.PYRUALEAN_DSH_MODE !== 'ptc' || !['python-stdlib', 'python-libs', 'reg-py-json', 'reg-py-numpy'].includes(process.env.PYRUALEAN_DSH_PTC_VARIANT)
     - id: tool-executor-ptc
       name: '@deepseek-ai/dsh-tool-executor-ptc'
+      disabled: !!js process.env.PYRUALEAN_DSH_MODE !== 'ptc'
       config:
         maxParallelSubCalls: 1
     - id: pyrualean-episode

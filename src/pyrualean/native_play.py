@@ -31,7 +31,8 @@ READY_SCHEMA = 'pyrualean-robot-service-v1'
 PROTOCOL = 'pyrualean-native-ptc-v1'
 _SERVICE_OWNED = frozenset({
     '--robot', '--task', '--seed', '--suite', '--out', '--ready-file',
-    '--primitives', '--budget-s', '--max-turns', '--token-env', '--host', '--port',
+    '--primitives', '--prompt-style', '--budget-s', '--max-turns', '--token-env', '--host', '--port',
+    '--absolute-deadline-ms',
 })
 
 
@@ -69,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument('--model', type=_nonempty, required=True)
     parser.add_argument('--reasoning', type=_nonempty, default='high')
     parser.add_argument('--primitives', choices=('no-vla', 'full'), default='no-vla')
+    parser.add_argument('--prompt-style', choices=('native', 'cells'), default='native')
     parser.add_argument('--budget-s', type=_positive_float, default=7200.0)
     parser.add_argument('--max-turns', type=_positive_int, default=40)
     parser.add_argument('--python', type=_nonempty, default=sys.executable,
@@ -193,6 +195,8 @@ def _validate_ready(ready: dict[str, Any], args, robot_out: Path) -> None:
     }
     if any(ready.get(key) != value for key, value in expected.items()):
         raise ValueError('Robot readiness does not match the requested episode contract')
+    if ready.get('prompt_style', 'native') != args.prompt_style:
+        raise ValueError('Robot readiness does not match the requested prompt style')
     if type(ready.get('max_turns')) is not int:
         raise ValueError('Invalid readiness generation allowance')
     if not isinstance(ready.get('episode_id'), str) or not ready['episode_id'].strip():
@@ -229,6 +233,23 @@ def _await_ready(process, path: Path, args, robot_out: Path, received) -> dict[s
         time.sleep(0.05)
 
 
+def _absolute_deadline(args) -> int:
+    '''Cap at job start + timeout_s - startup grace - shutdown grace - 60 s slack.'''
+    inherited = os.environ.get('PYRUALEAN_JOB_DEADLINE_MS')
+    if inherited is not None:
+        try:
+            job_deadline_ms = int(inherited)
+        except ValueError:
+            raise ValueError('Invalid scheduler job deadline') from None
+        cap = job_deadline_ms - math.ceil((args.startup_timeout_s + args.shutdown_timeout_s + 60) * 1000)
+    else:
+        # Standalone callers retain the existing startup + policy + cleanup bound.
+        cap = int(time.time() * 1000 + (args.startup_timeout_s + args.budget_s) * 1000)
+    if cap <= time.time() * 1000:
+        raise TimeoutError('Scheduler budget has no time left before cleanup')
+    return cap
+
+
 def run_episode(args) -> int:
     launcher = shutil.which(args.launcher)
     interpreter = shutil.which(args.python)
@@ -242,6 +263,7 @@ def run_episode(args) -> int:
         backend_args.pop(0)
     if any(part.split('=', 1)[0] in _SERVICE_OWNED for part in backend_args):
         raise ValueError('Backend arguments may not override the owned episode contract')
+    absolute_deadline_ms = _absolute_deadline(args)
 
     root = args.out.expanduser().resolve()
     root.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -261,9 +283,12 @@ def run_episode(args) -> int:
         '--ready-file', str(ready_file), '--primitives', args.primitives,
         '--budget-s', str(args.budget_s), '--max-turns', str(args.max_turns),
         '--token-env', TOKEN_ENV, '--host', '127.0.0.1', '--port', '0',
+        '--absolute-deadline-ms', str(absolute_deadline_ms),
     ]
     if args.suite is not None:
         service_argv += ['--suite', args.suite]
+    if args.prompt_style == 'cells':
+        service_argv += ['--prompt-style', 'cells']
     service_argv += backend_args
     host_argv = [
         launcher, *args.launcher_arg, '--ready-file', str(ready_file),
@@ -293,9 +318,7 @@ def run_episode(args) -> int:
                 host_argv, stdin=subprocess.DEVNULL, stdout=host_log,
                 stderr=subprocess.STDOUT, env=environment, start_new_session=True,
             )
-            cleanup_deadline = (time.monotonic()
-                                + max(0.0, ready['deadline_ms'] / 1000 - time.time())
-                                + args.shutdown_timeout_s)
+            cleanup_deadline = time.monotonic() + max(0.0, absolute_deadline_ms / 1000 - time.time())
             while True:
                 _check_interrupt(received)
                 try:
@@ -305,8 +328,8 @@ def run_episode(args) -> int:
                     if processes['robot'].poll() not in (None, 0):
                         raise RuntimeError('Robot service failed while the Harness was active')
                     if time.monotonic() >= cleanup_deadline:
-                        raise TimeoutError('Harness exceeded the episode and cleanup deadlines')
-            if processes['harness'].returncode != 0:
+                        break  # Drain both owners inside the already reserved cleanup grace.
+            if processes['harness'].returncode not in (None, 0):
                 errors.append('Harness client returned a nonzero exit status')
         except _Interrupted as error:
             interrupted = error.signum
@@ -344,10 +367,13 @@ def run_episode(args) -> int:
     else:
         errors.append('No identity-bound robot readiness was delivered')
 
+    rate_limit_unresolved = (robot_result is not None and robot_result.get('rate_limit_unresolved') is True
+                            or host_result is not None and host_result.get('cancellation') == 'rate_limit_unresolved')
     supervision = {
         'schema': 'pyrualean-native-supervision-v1',
         'episode_id': ready['episode_id'] if ready else None,
-        'status': 'cancelled' if interrupted else ('infrastructure_error' if errors else 'completed'),
+        'status': 'cancelled' if interrupted else ('rate_limit_unresolved' if rate_limit_unresolved
+                  else 'infrastructure_error' if errors else 'completed'),
         'requested': {'robot': args.robot, 'task': args.task, 'seed': args.seed,
                       'suite': args.suite, 'primitives': args.primitives,
                       'provider': args.provider, 'model': args.model},
@@ -369,7 +395,7 @@ def run_episode(args) -> int:
     }, ensure_ascii=False))
     if interrupted:
         return 128 + interrupted
-    return 2 if errors else 0
+    return 2 if errors and not rate_limit_unresolved else 0
 
 
 def main(argv: list[str] | None = None) -> int:

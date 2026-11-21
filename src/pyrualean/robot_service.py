@@ -14,6 +14,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import hmac
 import inspect
 import io
 import ipaddress
@@ -22,6 +23,9 @@ import math
 import os
 import re
 import signal
+import socket
+import socketserver
+import struct
 import sys
 import tempfile
 import threading
@@ -31,6 +35,7 @@ from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from . import arms
 from ._backend import EpisodeFinished, Ledger
 from ._robot import PRIMITIVE_SETS
 from .hosts.common import RpentBackend, stop_all
@@ -42,6 +47,7 @@ PROTOCOL = 'pyrualean-native-ptc-v1'
 READY_SCHEMA = 'pyrualean-robot-service-v1'
 RESULT_SCHEMA = 'pyrualean-robot-result-v1'
 TOKEN_ENV = 'PYRUALEAN_ROBOT_TOKEN'
+PROMPT_STYLES = ('native', 'cells')
 
 
 def canonical_json(value: Any) -> str:
@@ -126,7 +132,8 @@ class RobotResult:
         return blocks
 
 
-def _tools_spec(methods: set[str], properties: set[str]) -> list[dict[str, Any]]:
+def _tools_spec(methods: set[str], properties: set[str],
+                prompt_style: str = 'native') -> list[dict[str, Any]]:
     return [
         {
             'name': 'robot_call',
@@ -155,8 +162,13 @@ def _tools_spec(methods: set[str], properties: set[str]) -> list[dict[str, Any]]
         },
         {
             'name': 'finish',
-            'description': 'End this episode. Success is determined by the original benchmark, '
-                           'not this declaration.',
+            'description': (
+                'End the episode. Call it once the task predicate has fired '
+                '(a tool result showed terminated=true) or when you cannot make progress, then stop.'
+                if prompt_style == 'cells' else
+                'End this episode. Success is determined by the original benchmark, '
+                'not this declaration.'
+            ),
             'input_schema': {
                 'type': 'object',
                 'properties': {
@@ -179,7 +191,10 @@ class RobotSurface:
     validates_arguments = True
 
     def __init__(self, robo: Any, *, episode_id: str | None = None,
-                 primitives: str = 'full', out_dir: Path | None = None):
+                 primitives: str = 'full', out_dir: Path | None = None,
+                 prompt_style: str = 'native'):
+        if prompt_style not in PROMPT_STYLES:
+            raise ValueError('Unknown prompt style')
         self.robo = robo
         self.episode_id = episode_id or uuid.uuid4().hex
         self.out_dir = out_dir
@@ -192,7 +207,7 @@ class RobotSurface:
             'protocol': PROTOCOL,
             'robot': f'{type(robo).__module__}.{type(robo).__qualname__}',
             'primitives': primitives,
-            'tools': _tools_spec(self.methods, self.properties),
+            'tools': _tools_spec(self.methods, self.properties, prompt_style),
             'api_reference': api_reference(type(robo), primitives=primitives),
             'result_contract': {
                 'success': 'Complete JSON value under value; finish returns ok, status, summary.',
@@ -223,6 +238,13 @@ class RobotSurface:
         self._reason: str | None = None
         self._finish: dict[str, str] | None = None
         self._deadline: float | None = None
+        self._absolute_deadline: float | None = None
+        self._deadline_epoch_ms: int | None = None
+        self._pause_started: float | None = None
+        self._pause_started_epoch_ms: float | None = None
+        self.rate_limit_pause_ms = 0.0
+        self.rate_limited_attempts = 0
+        self.rate_limit_unresolved = False
         self.calls = 0
         self.uncertain_effects = False
         self.errors: list[str] = []
@@ -246,11 +268,62 @@ class RobotSurface:
     def get_tools_spec(self) -> list[dict[str, Any]]:
         return self.metadata['surface_manifest']['tools']
 
-    def set_deadline(self, budget_s: float) -> None:
+    def set_deadline(self, budget_s: float, absolute_deadline_ms: int | None = None) -> None:
         with self._state:
             if self._deadline is not None:
                 raise RuntimeError('Episode deadline is immutable')
-            self._deadline = time.monotonic() + budget_s
+            now, epoch = time.monotonic(), time.time() * 1000
+            self._deadline = now + budget_s
+            self._deadline_epoch_ms = int(epoch + budget_s * 1000)
+            self._absolute_deadline = (self._deadline if absolute_deadline_ms is None
+                                       else now + (absolute_deadline_ms - epoch) / 1000)
+
+    def _effective_deadline(self, now: float) -> float:
+        active = 0 if self._pause_started is None else max(0, now - self._pause_started)
+        return min(self._absolute_deadline, self._deadline + self.rate_limit_pause_ms / 1000 + active)
+
+    def _finish_pause(self, now: float) -> None:
+        if self._pause_started is not None:
+            self.rate_limit_pause_ms += max(0, min(now, self._absolute_deadline) - self._pause_started) * 1000
+            self._pause_started = self._pause_started_epoch_ms = None
+
+    def rate_limit_control(self, operation: str) -> dict[str, Any]:
+        '''Host-only control. No Robot/MCP tool dispatches this method.'''
+        with self._state:
+            now = time.monotonic()
+            if operation == 'begin':
+                if self._pause_started is not None:
+                    raise ValueError('Rate-limit wait already active')
+                if self._reason is not None or now >= self._effective_deadline(now):
+                    self.rate_limit_unresolved = True
+                else:
+                    self.rate_limited_attempts += 1
+                    self._pause_started, self._pause_started_epoch_ms = now, time.time() * 1000
+            elif operation == 'end':
+                if now >= self._absolute_deadline and self._pause_started is not None:
+                    self.rate_limit_unresolved = True
+                self._finish_pause(now)
+            elif operation != 'claim':
+                raise ValueError('Unknown rate-limit control operation')
+            return {'ok': True, 'episode_id': self.episode_id,
+                    'rate_limit_pause_ms': self.rate_limit_pause_ms,
+                    'rate_limit_pause_started_at_ms': self._pause_started_epoch_ms,
+                    'rate_limit_unresolved': self.rate_limit_unresolved}
+
+    def expire_deadline(self) -> float | None:
+        '''Recheck under the same lock as begin/end before committing a timeout.'''
+        with self._state:
+            if self._deadline is None or self._reason is not None:
+                return None
+            now = time.monotonic()
+            remaining = self._effective_deadline(now) - now
+            if remaining > 0:
+                return remaining
+            self.rate_limit_unresolved |= (self._pause_started is not None
+                                          or self.rate_limit_pause_ms > 0 and now >= self._absolute_deadline)
+            self._reason = 'timeout'
+        self.cancel('timeout')
+        return None
 
     def close_admission(self, reason: str = 'closing') -> None:
         if reason not in {'finished', 'backend_terminal', 'timeout', 'cancelled', 'closing'}:
@@ -269,6 +342,12 @@ class RobotSurface:
                 return
             self._reason = self._reason or reason
             self._cancel_started = True
+            now = time.monotonic()
+            if self._absolute_deadline is not None and now >= self._absolute_deadline:
+                self.rate_limit_unresolved |= self._pause_started is not None or self.rate_limit_pause_ms > 0
+            if self._pause_started is not None:
+                self.rate_limit_unresolved |= reason == 'timeout'
+                self._finish_pause(now)
             self._cancel_done.clear()
             self.uncertain_effects |= self._active
             self.robo._stop_reason = reason
@@ -335,8 +414,7 @@ class RobotSurface:
 
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> RobotResult:
         with self._serial:
-            if self._deadline is not None and time.monotonic() >= self._deadline:
-                self.cancel('timeout')
+            self.expire_deadline()
             with self._state:
                 if self._reason is not None:
                     return RobotResult({'error': 'RuntimeError: Episode is terminal',
@@ -391,6 +469,50 @@ class RobotSurface:
             return RobotResult(payload, images)
 
 
+class _RateLimitServer(socketserver.ThreadingUnixStreamServer):
+    '''A PID-bound, credential-authenticated host channel, never an MCP surface.
+
+    Claim runs before inference. SO_PEERCRED is kernel supplied: Node policy
+    subprocesses cannot reuse the host's claim even if they learn its token.
+    '''
+    daemon_threads = True
+
+    def __init__(self, surface: RobotSurface, secret: str):
+        self.surface, self.secret = surface, secret
+        self.owner_pid: int | None = None
+        self.claim_lock = threading.Lock()
+        self.address = '\0pyrualean-rate-limit-' + surface.episode_id
+        super().__init__(self.address, _RateLimitHandler)
+
+    def dispatch(self, peer_pid: int, request: Any) -> dict[str, Any]:
+        if (not isinstance(request, dict) or set(request) != {'episode_id', 'token', 'operation'}
+                or request['episode_id'] != self.surface.episode_id
+                or not isinstance(request['token'], str)
+                or not hmac.compare_digest(request['token'].encode(), self.secret.encode())):
+            raise ValueError('Unauthorized')
+        with self.claim_lock:
+            if request['operation'] == 'claim' and self.owner_pid is None:
+                self.owner_pid = peer_pid
+            if self.owner_pid != peer_pid:
+                raise ValueError('Unauthorized')
+        return self.surface.rate_limit_control(request['operation'])
+
+
+class _RateLimitHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        self.request.settimeout(5)
+        try:
+            peer_pid, _, _ = struct.unpack('3i', self.request.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+            data = self.rfile.readline(4097)
+            if len(data) > 4096 or not data.endswith(b'\n'):
+                raise ValueError('Invalid control request')
+            result = self.server.dispatch(peer_pid, json.loads(data))
+        except (ValueError, TypeError, KeyError, OSError):
+            result = {'ok': False}
+        self.wfile.write((canonical_json(result) + '\n').encode())
+
+
 def _prompt(adapter: Any, card: Any, primitives: str, max_turns: int, budget_s: float) -> str:
     contract = f'''# Native programmatic robot control
 Protocol: {PROTOCOL}. Use the official native JavaScript PTC executor and its
@@ -416,24 +538,114 @@ credentials, simulator source or task-definition files.'''
     ])
 
 
+def _cells_contract(adapter: Any, card: Any, primitives: str) -> str:
+    '''Keep the Python-cells framing, adapting only incompatible executor claims.'''
+    words = arms.robot_words(adapter, primitives)
+    # Keep each adapter's camera examples, but only show attaches MCP images.
+    words['show_examples'] = re.sub(
+        r'`robo\.(?:show|image)\(([^()]*)\)`',
+        lambda match: ('`await tools.mcp__pyrualean__robot_call('
+                       '{method: "show", args: [' + match[1] + '], kwargs: {}})`'),
+        words['show_examples'],
+    )
+    feedback = arms.FEEDBACK_NOTES['cells']['pure'].replace(
+        'stdout, stderr, the exception if any, and the value of a trailing expression.',
+        'console output and the exception if any.',
+    ).replace(
+        '`print(robo.state())`',
+        '`console.log(await tools.mcp__pyrualean__robot_call('
+        '{method: "state", args: [], kwargs: {}}))`',
+    )
+    images = arms.IMAGE_NOTES['on-demand'].replace(
+        'to see a current camera view, or '
+        '`display(image)` to show any image array you built (a crop, an '
+        'overlay, a picture you kept in memory), when you need to look before ',
+        'to see a current camera view when you need to look before ',
+    ).format(show_examples=words['show_examples'])
+    contract = arms.CELLS_CONTRACT.replace(
+        '''`python(code)`.  Each call executes your code in a persistent Python session
+(like a notebook): `robo` (a `{cls}` bound to the live simulator{svc_nl}), `np`, `math`, `time`,
+`log(value)` and `display(image)` are predefined, and every variable,
+function or import you create stays
+available in later calls: helpers you define once can be called directly in
+any later call, without re-defining or re-importing them.''',
+        '''`run_code`.  Each call executes your code in a fresh TypeScript program.
+`robo` is a `{cls}` bound to the live simulator{svc_nl}; call its methods through
+`await tools.mcp__pyrualean__robot_call({{method, args, kwargs}})` and read its
+properties through `await tools.mcp__pyrualean__robot_get({{property}})`.
+Nothing persists between calls: helpers must be re-defined in each program.''',
+    ).replace(
+        '''The session is sandboxed: you may import `numpy`, `math`, `time`, `json`,
+`re`, `PIL` and other pure-computation modules, but not `os`, `sys`,
+`subprocess`, `pathlib` or networking, and `open` only works inside your
+workspace; code that reaches for Python internals (`__globals__`,
+`__subclasses__`, ...) is refused.''',
+        '''Programs run in a sandbox: use TypeScript for pure computation, not
+Python imports, NumPy, shell, networking or filesystem writes.
+Python signatures in the API reference describe `robo`; results come back as complete JSON values (dataclasses as objects, arrays as nested lists, bytes as base64 objects, nonfinite numbers as strings).''',
+    ).replace(
+        '''Your working directory is a scratch workspace: you may keep notes or helper
+files there.  Do not read files outside it and do not use the shell to reach
+the simulator; every action goes through `python`.''',
+        '''Your working directory is read-only: you cannot keep notes or helper
+files there.  Do not read files outside it and do not use the shell to reach
+the simulator; every action goes through `run_code`.''',
+    )
+    scoring_head, scoring_tail = arms.SCORING_NOTES['live']['cells']
+    return contract.format(
+        feedback_note=feedback, image_note=images,
+        scoring_head=scoring_head, scoring_tail=scoring_tail,
+        ending_note=arms.ENDING_NOTES['calls'].format(
+            tool='run_code', max_env_steps=card.max_env_steps,
+        ),
+        **words,
+    )
+
+
+def render_prompt(adapter: Any, card: Any, primitives: str, max_turns: int,
+                  budget_s: float, style: str = 'native') -> str:
+    '''Render either style offline, without booting a robot or changing its surface.
+
+    Native is the original prompt byte-for-byte. Cells retains the calls-budget
+    framing (no numeric call allowance or wall-clock note), with no guide append.
+    '''
+    if style == 'native':
+        return _prompt(adapter, card, primitives, max_turns, budget_s)
+    if style != 'cells':
+        raise ValueError('Unknown prompt style')
+    knowledge_primitives = primitives if adapter.robot_cls.VLA_PRIMITIVES else 'full'
+    return '\n\n'.join([
+        _cells_contract(adapter, card, primitives).rstrip(),
+        '# API reference (the `robo` object)\n\n'
+        + api_reference(adapter.robot_cls, primitives=primitives),
+        knowledge_text(adapter.knowledge, primitives=knowledge_primitives).strip(),
+        card.render(),
+    ])
+
+
 class RobotService:
     '''Own the resources returned by a host, not an externally supplied bridge/session.
 
     ``start`` boots once and publishes readiness; ``wait`` waits for finish, a
-    backend terminal call, or the fixed deadline, then returns ``close``'s result.
+    backend terminal call, or the pause-aware deadline, then returns ``close``'s result.
     ``close`` is idempotent and drains before conclusion, snapshots and teardown.
     '''
 
     def __init__(self, cell: Any, out_dir: str | Path, *, robot: str = 'libero',
                  primitives: str = 'full', budget_s: float = 300.0, max_turns: int = 30,
                  token_env: str = TOKEN_ENV, host: str = '127.0.0.1', port: int = 0,
-                 rpent_root: str | None = None, boot_options: dict[str, Any] | None = None):
+                 rpent_root: str | None = None, boot_options: dict[str, Any] | None = None,
+                 prompt_style: str = 'native', absolute_deadline_ms: int | None = None):
         if primitives not in PRIMITIVE_SETS:
             raise ValueError('Unknown primitive set')
+        if prompt_style not in PROMPT_STYLES:
+            raise ValueError('Unknown prompt style')
         if robot in {'robodojo_xpl', 'robodojo_xpl_rgb'} and primitives != 'no-vla':
             raise ValueError('The official RoboDojo hosts require --primitives no-vla')
         if not math.isfinite(budget_s) or budget_s <= 0:
             raise ValueError('budget_s must be positive and finite')
+        if absolute_deadline_ms is not None and (type(absolute_deadline_ms) is not int or absolute_deadline_ms <= 0):
+            raise ValueError('absolute_deadline_ms must be a positive epoch millisecond integer')
         if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns <= 0:
             raise ValueError('max_turns must be a positive integer')
         if not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', token_env):
@@ -444,8 +656,10 @@ class RobotService:
         if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
             raise ValueError('Invalid MCP port')
         self.cell, self.robot, self.primitives = cell, robot, primitives
+        self.prompt_style = prompt_style
         self.out_dir = Path(out_dir).expanduser().resolve()
         self.budget_s, self.max_turns = budget_s, max_turns
+        self.absolute_deadline_ms = absolute_deadline_ms
         self.token_env, self.host, self.port = token_env, host, port
         self.rpent_root, self.boot_options = rpent_root, dict(boot_options or {})
         self.episode_id = uuid.uuid4().hex
@@ -461,6 +675,8 @@ class RobotService:
         self._result: dict[str, Any] | None = None
         self._close_lock = threading.Lock()
         self._watcher: threading.Thread | None = None
+        self._rate_limit_server: _RateLimitServer | None = None
+        self._rate_limit_thread: threading.Thread | None = None
         self._started = False
         self._started_at_ms: int | None = None
         self._stop_requested = False
@@ -517,7 +733,8 @@ class RobotService:
             self.backend = factory(self.toolkit) if callable(factory) else RpentBackend(self.toolkit)
             robo = adapter.robot_cls(self.backend, ledger=self.ledger, primitives=self.primitives)
             self.surface = RobotSurface(robo, episode_id=self.episode_id,
-                                        primitives=self.primitives, out_dir=self.out_dir)
+                                        primitives=self.primitives, out_dir=self.out_dir,
+                                        prompt_style=self.prompt_style)
             card = host.dump_card(self.toolkit, self.cell, self.out_dir)
             images = []
             for path in card.images.values():
@@ -525,19 +742,29 @@ class RobotService:
                 images.append({'mimeType': 'image/png',
                                'data': base64.b64encode(image).decode('ascii'),
                                'sha256': hashlib.sha256(image).hexdigest()})
-            prompt = _prompt(adapter, card, self.primitives, self.max_turns, self.budget_s)
+            prompt = render_prompt(adapter, card, self.primitives, self.max_turns,
+                                   self.budget_s, self.prompt_style)
             metadata = self.surface.metadata
             _atomic_json(self.out_dir / 'surface-contract.json', metadata)
             self.server = ArmMcpServer(self.surface, host=self.host, port=self.port, token=secret)
             url = self.server.start()
-            deadline_ms = int(time.time() * 1000 + self.budget_s * 1000)
-            self.surface.set_deadline(self.budget_s)
+            self.surface.set_deadline(self.budget_s, self.absolute_deadline_ms)
+            deadline_ms = self.surface._deadline_epoch_ms
+            self._rate_limit_server = _RateLimitServer(self.surface, secret)
+            self._rate_limit_thread = threading.Thread(
+                target=self._rate_limit_server.serve_forever, kwargs={'poll_interval': 0.05},
+                daemon=True, name='robot-rate-limit-control')
+            self._rate_limit_thread.start()
             document = {
                 'schema': READY_SCHEMA, 'episode_id': self.episode_id, 'mcp_url': url,
                 'token_env': self.token_env, 'robot': self.robot, 'primitives': self.primitives,
                 **metadata, 'prompt': prompt, 'images': images, 'deadline_ms': deadline_ms,
                 'max_turns': self.max_turns, 'out_dir': str(self.out_dir),
+                'absolute_deadline_ms': self.absolute_deadline_ms or deadline_ms,
+                'rate_limit_control_socket': '@' + self._rate_limit_server.address[1:],
             }
+            if self.prompt_style == 'cells':
+                document['prompt_style'] = 'cells'
             _atomic_json(ready_path, document)
             self.ready = document
             self._watcher = threading.Thread(target=self._watch_deadline, daemon=True,
@@ -552,9 +779,11 @@ class RobotService:
 
     def _watch_deadline(self) -> None:
         assert self.surface is not None
-        remaining = max(0.0, self.surface._deadline - time.monotonic())
-        if not self.surface.terminal.wait(remaining):
-            self.surface.cancel('timeout')
+        while not self.surface.terminal.is_set():
+            remaining = self.surface.expire_deadline()
+            if remaining is None:
+                return
+            self.surface.terminal.wait(remaining)
 
     def wait(self) -> dict[str, Any]:
         if self.ready is None or self.surface is None:
@@ -578,6 +807,12 @@ class RobotService:
                 surface.drain()
                 if self._watcher is not None and self._watcher is not threading.current_thread():
                     self._watcher.join()
+            if self._rate_limit_server is not None:
+                if self._rate_limit_thread is not None and self._rate_limit_thread.is_alive():
+                    self._rate_limit_server.shutdown()
+                self._rate_limit_server.server_close()
+                if self._rate_limit_thread is not None and self._rate_limit_thread.ident is not None:
+                    self._rate_limit_thread.join()
             cleanup_errors = list(self._startup_cleanup_errors)
             if surface is not None:
                 cleanup_errors.extend(surface.cleanup_errors)
@@ -616,7 +851,8 @@ class RobotService:
                 cleanup_errors = [error.replace(self._secret, '[redacted]')
                                   for error in cleanup_errors]
             terminal_reason = surface.episode['reason'] if surface is not None else reason
-            status = ('error' if self.errors or cleanup_errors else terminal_reason
+            status = ('error' if self.errors or cleanup_errors else
+                      'rate_limit_unresolved' if surface and surface.rate_limit_unresolved else terminal_reason
                       if terminal_reason in {'cancelled', 'timeout'} else 'completed')
             result = {
                 'schema': RESULT_SCHEMA, 'protocol': PROTOCOL, 'episode_id': self.episode_id,
@@ -633,6 +869,12 @@ class RobotService:
                 'cleanup_complete': not cleanup_errors,
                 'started_at_ms': self._started_at_ms, 'ended_at_ms': int(time.time() * 1000),
                 'deadline_ms': self.ready['deadline_ms'] if self.ready else None,
+                'absolute_deadline_ms': self.ready['absolute_deadline_ms'] if self.ready else self.absolute_deadline_ms,
+                'rate_limit_pause_ms': surface.rate_limit_pause_ms if surface else 0,
+                'rate_limited_attempts': surface.rate_limited_attempts if surface else 0,
+                'rate_limit_unresolved': surface.rate_limit_unresolved if surface else False,
+                'effective_deadline_ms': min(self.ready['absolute_deadline_ms'],
+                    self.ready['deadline_ms'] + surface.rate_limit_pause_ms) if self.ready and surface else None,
                 'max_turns': self.max_turns, 'out_dir': str(self.out_dir),
                 **(surface.metadata if surface else {}),
             }
@@ -669,7 +911,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--ready-file', required=True, type=Path)
     parser.add_argument('--primitives', choices=PRIMITIVE_SETS, default='full')
+    parser.add_argument('--prompt-style', choices=PROMPT_STYLES, default='native')
     parser.add_argument('--budget-s', type=float, default=300.0)
+    parser.add_argument('--absolute-deadline-ms', type=int)
     parser.add_argument('--max-turns', type=int, default=30)
     parser.add_argument('--token-env', default=TOKEN_ENV)
     parser.add_argument('--host', default='127.0.0.1', help='loopback MCP listener address')
@@ -705,6 +949,8 @@ def main(argv: list[str] | None = None) -> int:
             host.cell_from_args(args), args.out, robot=args.robot, primitives=args.primitives,
             budget_s=args.budget_s, max_turns=args.max_turns, token_env=args.token_env,
             host=args.host, port=args.port, rpent_root=args.rpent_root, boot_options=options,
+            prompt_style=args.prompt_style,
+            absolute_deadline_ms=args.absolute_deadline_ms,
         )
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, interrupt)
