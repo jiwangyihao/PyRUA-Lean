@@ -25,6 +25,7 @@ import { DeployedPythonPtcRuntime, DIRECT_INTERFACE_REPORT, feedbackStyle, INTER
 import type { PtcRuntimeReport, PtcVariant, SdkVariant } from './variants.js'
 import { pythonPrelude, typescriptPrelude } from './prelude.js'
 import { directTools, InjectedRoboExecutor, injectedSdkText, robotTool } from './interface.js'
+import { attachOptionalExtensions } from './extensions.js'
 import { RobotWire } from './wire.js'
 export const name = 'pyrualean-episode'
 export const inject = ['agents', 'tools', 'sandbox', 'sandboxPolicy', 'credentials', 'attachments', 'llm']
@@ -283,6 +284,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         closeTransport = async () => { robotWireClosed = true; await opened.close() }
       }
       verifySurface()
+      scope.effect(() => attachOptionalExtensions(ctx, scope, ready, variant, iface, robotWire))
       scope.effect(() => clock.watch(state => {
         gate.updateClock(state)
         try { persist() } catch { fail('policy_record_failed') }

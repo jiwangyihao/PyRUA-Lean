@@ -1,0 +1,11 @@
+- insert:
+    - id: ptc-system1
+      name: './lib/index.js'
+      disabled: !!js process.env.DSH_PTC_SYSTEM1_DISABLED === '1'
+      config:
+        provider: !!js process.env.DSH_PTC_SYSTEM1_PROVIDER
+        model: !!js process.env.DSH_PTC_SYSTEM1_MODEL
+        reasoningEffort: !!js process.env.DSH_PTC_SYSTEM1_REASONING
+        agentPreset: !!js process.env.DSH_PTC_SYSTEM1_PRESET
+        failClosed: !!js process.env.DSH_PTC_SYSTEM1_FAIL_CLOSED !== '0'
+        policy: !!js process.env.DSH_PTC_SYSTEM1_POLICY || ''

@@ -1,0 +1,11 @@
+- insert:
+    - id: code-evolution
+      name: './lib/index.js'
+      disabled: !!js process.env.DSH_CODE_EVOLUTION_DISABLED === '1'
+      config:
+        repoDir: !!js process.env.DSH_CODE_EVOLUTION_REPO_DIR
+        language: !!js process.env.DSH_CODE_EVOLUTION_LANGUAGE || 'python'
+        registerRepoTools: !!js process.env.DSH_CODE_EVOLUTION_REGISTER_TOOLS !== '0'
+        subagentProvider: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER
+        subagentModel: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_MODEL
+        subagentPreset: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PRESET
