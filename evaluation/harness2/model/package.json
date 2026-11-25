@@ -1,0 +1,1 @@
+{"name":"pyrualean-harness2-model-gateway","private":true,"type":"module","scripts":{"start":"bun gateway.ts"},"dependencies":{"@oh-my-pi/pi-ai":"19.2.0","@oh-my-pi/pi-coding-agent":"19.2.0","@oh-my-pi/pi-utils":"19.2.0"}}

@@ -1,0 +1,3 @@
+- insert:
+    - id: harness2-admission-replay
+      name: ./admission-replay.mjs

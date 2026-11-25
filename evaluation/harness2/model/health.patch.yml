@@ -1,0 +1,21 @@
+# Health inference has no executable shell or mutating file tools.
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: tool-fs
+  config:
+    read: false
+    readImage: true
+    write: false
+    edit: false
+    applyPatch: false
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+    personaPrefix: You are inspecting one real robotics simulator frame for the T1/T2 evaluation. Do not move the robot. Call read_image once, then describe visible evidence briefly and stop.

@@ -1,0 +1,45 @@
+# OMP supplies only the LLM transport. The official DSH parent/fork/tool loop is unchanged.
+# Set PYRUALEAN_MODEL_BASE_URL from the gateway's private ready.json.
+# Load PYRUALEAN_MODEL_API_KEY from ready.json's token_file; never log the local bearer.
+# Set PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS=1 when the episode overlay supplies credentials-local.
+# Optional PYRUALEAN_MODEL_EPISODE labels the ledger; DSH fork session IDs are automatic.
+- id: llm-deepseek
+  disabled: true
+- id: llm-retry
+  disabled: true
+- insert:
+    - id: harness2-model-attribution
+      name: './attribution.mjs'
+    - id: harness2-model-credentials
+      name: '@deepseek-ai/dsh-credentials-local'
+      disabled: !!js process.env.PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS === '1'
+      config:
+        watch: false
+    - id: harness2-omp-codex
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          omp-codex:
+            api: openai-completions
+            apiKeyEnv: PYRUALEAN_MODEL_API_KEY
+            baseURL: !!js process.env.PYRUALEAN_MODEL_BASE_URL
+            defaultInput: [text, image]
+            reasoning: low
+            timeoutMs: 300000
+            streamIdleTimeoutMs: 300000
+            compat:
+              supportsUsageInStreaming: true
+              supportsReasoningEffort: true
+              supportsDeveloperRole: true
+              supportsStore: false
+              maxTokensField: max_completion_tokens
+            models:
+              - id: openai-codex/gpt-6-astra
+                name: GPT-6 Astra via local OMP subscription
+                input: [text, image]
+                contextWindow: 922000
+                reasoningEfforts:
+                  low: low
+                  medium: medium
+                  high: high
+                  xhigh: xhigh

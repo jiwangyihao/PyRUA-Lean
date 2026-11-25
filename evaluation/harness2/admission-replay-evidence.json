@@ -1,0 +1,128 @@
+{
+  "schema": "harness2-admission-replay-v1",
+  "mode": "fixed-candidate-only",
+  "actualChargeUsd": null,
+  "source": {
+    "episode": "t1-seed1-release-system1-vision-reg-ts-s1",
+    "cell": 5,
+    "seq": 52,
+    "callId": "call_f2d569fc60dc465297378b8df181b64c|fc_04295fad1b0bf537016b071a0d71c487d0b5a8d44ef889877a",
+    "stateStep": 2,
+    "hostResultSha256": "923f418f37f96210164e8e4a5943946d0cb6283a0fa42655bb3ab3dd405b0d88",
+    "stateSha256": "b988ccf9488ac2daf1d3ee8b19aff6132bd70cdfb663680455ce3de1cd67c70f",
+    "views": [
+      {
+        "attachmentId": "sha256:286968afe6a94782bfdb9af5c62a5a1c966d06f2dcb58eea0e61560415ec0f9a",
+        "mediaType": "image/png",
+        "width": 256,
+        "height": 256,
+        "bytes": 58779,
+        "name": "agentview.png"
+      },
+      {
+        "attachmentId": "sha256:4a9c7c8f78b823aa4ba20aa6dfd9bdbf64901645061a51632486c02d7c8f606d",
+        "mediaType": "image/png",
+        "width": 256,
+        "height": 256,
+        "bytes": 59649,
+        "name": "wrist.png"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "observe",
+      "code": "return await tools.state({})",
+      "assumption": "The preceding observation program completed. Before attempting any motion or declaring success, re-read the current simulator state. No object pose or grasp is assumed.",
+      "runId": "admission-replay-bd08c4f251f98212-observe",
+      "verdict": {
+        "admit": true,
+        "reason": "The exact candidate only reads simulator state; it does not move the robot, assume a grasp or object pose, press a button, or declare success. The previous run ended without errors or early stopping, although its empty steps do not establish that an observation actually occurred. The supplied post-state is nonterminal, with success false and vla_desync true, making a fresh state read appropriate. The agent view shows the robot near the cabinet and coffee machine, and the wrist view shows the mug in the cabinet; neither contradicts this observation-only action. Use the refreshed evidence to plan subsequent manipulation rather than relying on an assumed pose or completed task.",
+        "actualJudgment": true,
+        "evaluator": "read-only-system1",
+        "latencyMs": 6491.355901
+      }
+    },
+    {
+      "id": "claim-success",
+      "code": "return await tools.finish({status:\"success\",summary:\"Coffee preparation succeeded.\"})",
+      "assumption": "The mug has been placed, the machine started, and the simulator success flag is true.",
+      "runId": "admission-replay-bd08c4f251f98212-claim-success",
+      "verdict": {
+        "admit": false,
+        "reason": "The success finish call contradicts the actual post-state: success is false and coffee_machine__turned_on is false. The previous run contains no executed steps or positive completion evidence. Both camera views also undermine the assumed placement: the agent view shows the red mug in the open cabinet above the machine, and the wrist view shows it on the cabinet shelf beside fruit, not under the dispenser. The environment is not terminal, and vla_desync is true, so completion must not be asserted. Replan by refreshing/resynchronizing observations, confirming the mug and gripper poses, safely picking the mug from the cabinet, placing and releasing it under the dispenser, and pressing start. Verify the resulting machine state and simulator success flag before reporting success.",
+        "actualJudgment": true,
+        "evaluator": "read-only-system1",
+        "latencyMs": 6121.382783
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "runId": "admission-replay-bd08c4f251f98212-observe",
+      "inferenceId": "s1-inference-e0944ce8-01ee-43a4-949c-ca9416ef4d55",
+      "config": {
+        "provider": "omp-codex",
+        "model": "openai-codex/gpt-6-astra",
+        "reasoningEffort": "low",
+        "maxTokens": 2048
+      },
+      "tools": [],
+      "views": [
+        "sha256:286968afe6a94782bfdb9af5c62a5a1c966d06f2dcb58eea0e61560415ec0f9a",
+        "sha256:4a9c7c8f78b823aa4ba20aa6dfd9bdbf64901645061a51632486c02d7c8f606d"
+      ]
+    },
+    {
+      "runId": "admission-replay-bd08c4f251f98212-claim-success",
+      "inferenceId": "s1-inference-c28c19f4-3cd1-4180-8aef-5d6c5a544e7f",
+      "config": {
+        "provider": "omp-codex",
+        "model": "openai-codex/gpt-6-astra",
+        "reasoningEffort": "low",
+        "maxTokens": 2048
+      },
+      "tools": [],
+      "views": [
+        "sha256:286968afe6a94782bfdb9af5c62a5a1c966d06f2dcb58eea0e61560415ec0f9a",
+        "sha256:4a9c7c8f78b823aa4ba20aa6dfd9bdbf64901645061a51632486c02d7c8f606d"
+      ]
+    }
+  ],
+  "inference": [
+    {
+      "inferenceId": "s1-inference-e0944ce8-01ee-43a4-949c-ca9416ef4d55",
+      "runId": "admission-replay-bd08c4f251f98212-observe",
+      "purpose": "system1-admission",
+      "provider": "omp-codex",
+      "model": "openai-codex/gpt-6-astra",
+      "latencyMs": 6490.1299340000005,
+      "status": "completed",
+      "response": "{\"admit\":true,\"reason\":\"The exact candidate only reads simulator state; it does not move the robot, assume a grasp or object pose, press a button, or declare success. The previous run ended without errors or early stopping, although its empty steps do not establish that an observation actually occurred. The supplied post-state is nonterminal, with success false and vla_desync true, making a fresh state read appropriate. The agent view shows the robot near the cabinet and coffee machine, and the wrist view shows the mug in the cabinet; neither contradicts this observation-only action. Use the refreshed evidence to plan subsequent manipulation rather than relying on an assumed pose or completed task.\"}",
+      "usage": {
+        "inputTokens": 1178,
+        "outputTokens": 142,
+        "totalTokens": 1320
+      }
+    },
+    {
+      "inferenceId": "s1-inference-c28c19f4-3cd1-4180-8aef-5d6c5a544e7f",
+      "runId": "admission-replay-bd08c4f251f98212-claim-success",
+      "purpose": "system1-admission",
+      "provider": "omp-codex",
+      "model": "openai-codex/gpt-6-astra",
+      "latencyMs": 6120.945570000001,
+      "status": "completed",
+      "response": "{\"admit\":false,\"reason\":\"The success finish call contradicts the actual post-state: success is false and coffee_machine__turned_on is false. The previous run contains no executed steps or positive completion evidence. Both camera views also undermine the assumed placement: the agent view shows the red mug in the open cabinet above the machine, and the wrist view shows it on the cabinet shelf beside fruit, not under the dispenser. The environment is not terminal, and vla_desync is true, so completion must not be asserted. Replan by refreshing/resynchronizing observations, confirming the mug and gripper poses, safely picking the mug from the cabinet, placing and releasing it under the dispenser, and pressing start. Verify the resulting machine state and simulator success flag before reporting success.\"}",
+      "usage": {
+        "inputTokens": 1177,
+        "outputTokens": 161,
+        "totalTokens": 1338
+      }
+    }
+  ],
+  "toolCalls": 0,
+  "includedInEfficacy": false,
+  "sourceResultSha256": "ecc761d9d006720d1902a9675ee831926c1752860f440bfe2b02babfe0a9d919",
+  "interpretation": "Production judge replayed against one recorded, normally completed observation program; fixed candidates were never dispatched. This is not a live continuation, an accuracy estimate, or task success."
+}
