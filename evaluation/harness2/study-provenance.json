@@ -1,0 +1,96 @@
+{
+  "schema": "pyrualean-harness2-study-provenance-v1",
+  "simulator": {
+    "schema": "pyrualean-harness2-simulator-provenance-v1",
+    "python": "3.10.21",
+    "platform": "Linux-6.8.0-71-generic-x86_64-with-glibc2.39",
+    "packages": {
+      "robocasa": null,
+      "robosuite": "1.5.2",
+      "mujoco": "3.3.1",
+      "numpy": "1.26.4",
+      "Pillow": "12.3.0",
+      "rpent": "0.0.0"
+    },
+    "source_sha256": {
+      "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/RPent/robots/robocasa/robot_spec.py": "bc778bb25ded7327c3c707b27bc8e108b46807a30e7fe98b8e48b01c8502db43",
+      "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/RPent/robots/robocasa/env_server.py": "635ced34e1c9551b5622a72b912aed0ea9456456657569147dc83769cf209cb2",
+      "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/RPent/robots/robocasa/env_client.py": "d9b14e88ac5c800cad114543920a01d4204adb2b3d51485d098c68ae901a4394",
+      "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/RPent/robots/robocasa/toolkit.py": "ac57b61f6ea7ef87d68fd1db0165a4cbcd8a34487d721f460cf45f6a8628d3dc",
+      "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/RPent/robots/robocasa/primitives.py": "ca2dfe4a6f3b09e32a99711c5199f7a089c924dac62e7ff3c98a5558e34855a2"
+    },
+    "no_vla": true,
+    "pythonhashseed": "0",
+    "render_backend": "egl",
+    "gpu_physical_index": 1,
+    "gpu_exclusivity": "shared, not reserved",
+    "assets_root": "/pfs/pfs-7jnepv/lgd/pyrualean-repro/robocasa/assets"
+  },
+  "baseline": {
+    "commit": "3b064679",
+    "transport_only_patch": "Distinct local robot MCP bearer; literal-loopback validation; no System1/evolution mechanisms enabled",
+    "wire_js_sha256": "bdf4bf56de0657601df9c5343bee2424a60e27a67a895dc5b2a655c70e8c8c58",
+    "index_js_sha256": "d94ba6a7416bbdda87a4e8b5ae8964220cb21e0f69ac341d38e54d986044785e"
+  },
+  "releases": [
+    {
+      "path": "/var/tmp/pyrua-T1T2-build.GILZf1lZ/packages",
+      "checksum_manifest_sha256": "a4bd7b6701d30a93b13b7394ed7d20369c0e36b159bbd0486422fe8bdb0ddcbe",
+      "scope": "T1 scored arms and TypeScript evolution scored/controlled arms"
+    },
+    {
+      "path": "/var/tmp/pyrua-T1T2-python.0CDwOOuL/packages",
+      "checksum_manifest_sha256": "aca27520fbe0a4c279b2f199eea166a8696e1a40d580625eb1070d05d9cc7a2f",
+      "execution_js_sha256": "9140422838b75d07c14dffe9fc64b32462e8d41eca3c7962f7ca70dfddd229b8",
+      "scope": "Both Python evolution scored arms and controlled Python diagnostics; fixed canonical timeout handoff"
+    }
+  ],
+  "node": {
+    "version": "24.12.0",
+    "sha256": "16143bdaa79716e871d3d9b2f50ce680bca293eba7f0c3fc1d004ed2258fc839"
+  },
+  "private_evidence": [
+    {
+      "path": "/var/tmp/pyrua-harness2-SimBench-f0n8J2Sc/backend-evidence.tar.gz",
+      "sha256": "3ccfa3edd450f2bc9953fa50ee02c67a05e3b0e1389007d066025c0a5d56a764",
+      "contains": "Only newly generated backend scene/observation directories; no capability files"
+    },
+    {
+      "path": "/var/tmp/pyrua-harness2-AdmissionPair-seed1-VeKZ0U"
+    },
+    {
+      "path": "/var/tmp/pyrua-harness2-EvolutionPair-p7C9F4AG"
+    },
+    {
+      "path": "/var/tmp/pyrua-mechanism-python-SimBench-20261126"
+    },
+    {
+      "path": "/var/tmp/pyrua-T2Mechanism-EvolutionPair-fM1lz3Ry"
+    }
+  ],
+  "cleanup": "All SimBench-owned authenticated bridge/tunnel services closed after verdicts; no previous jobs/services/mounts were stopped or changed",
+  "reviewer": {
+    "eligible_stops": 16,
+    "valid_stop": 0,
+    "false_alarm": 2,
+    "inconclusive": 14,
+    "host_fallback": 0,
+    "effective_fraction": null,
+    "effective_bounds": [
+      0,
+      0.875
+    ],
+    "classified_only_fraction": 0,
+    "classified_only_denominator": 2,
+    "prompt_tokens": 51430,
+    "completion_tokens": 2578,
+    "api_equivalent_usd": 0.6432,
+    "actual_charge_usd": null,
+    "included_in_episode_cost": false,
+    "first_batch_limitation": "The original two reviews had missing before-RGB in their reviewer packets and an origin-metadata prompt limitation. Their inconclusive results were preserved without rerun.",
+    "sources": [
+      "/var/tmp/pyrua-stop-review-57cb731aadbf76ac",
+      "/var/tmp/pyrua-stop-review-ef8b17854bdd32b9"
+    ]
+  }
+}

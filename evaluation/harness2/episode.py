@@ -1,0 +1,400 @@
+"""Run the official DSH episode locally against a NEW SSH-forwarded simulator.
+
+The simulator endpoint has no provider access. Gateway and host capabilities
+remain in local process environments; control files and raw traces are private.
+An optional study-root runtime-selection.json pins queued evolution arms by
+variant. Its selection is captured once before simulator startup; live episodes
+never switch artifacts.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import inspect
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, ProxyHandler
+
+
+class RemoteBackend:
+    def __init__(self, endpoint, episode, token):
+        self.endpoint, self.episode = endpoint, episode
+        self.authorization = "Bearer " + token
+        self.opener = build_opener(ProxyHandler({}))
+
+    def rpc(self, op, **values):
+        body = json.dumps({"op": op, "episode": self.episode, **values}).encode()
+        request = Request(self.endpoint.rstrip("/") + "/rpc", body,
+                          {"Content-Type": "application/json", "Authorization": self.authorization})
+        try:
+            with self.opener.open(request, timeout=300) as response:
+                value = json.load(response)
+        except HTTPError as error:
+            value = json.load(error)
+        if not value.get("ok"):
+            raise RuntimeError(value.get("error", "Bridge response lacks success"))
+        return value["value"]
+
+    def execute_tool(self, name, input_dict):
+        return self.rpc("execute", name=name, arguments=input_dict)
+
+    def solved(self):
+        return self.rpc("status")["success"]
+
+    def artifact(self, name, step=-1):
+        value = self.rpc("artifact", name=name, step=step)
+        data = base64.b64decode(value["data"], validate=True)
+        if hashlib.sha256(data).hexdigest() != value["sha256"]:
+            raise ValueError("Simulator artifact digest mismatch")
+        return data
+
+    def env_steps(self):
+        return self.rpc("status")["env_steps"]
+
+    def cancel(self):
+        self.rpc("cancel")
+
+
+def _split_type(text, separator):
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        depth += char == "["
+        depth -= char == "]"
+        if char == separator and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    return parts + [text[start:]]
+
+
+def annotation_schema(annotation):
+    text = annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
+    text = text.replace(" ", "").replace("typing.", "")
+    parts = _split_type(text, "|")
+    if len(parts) > 1:
+        return {"oneOf": [annotation_schema(part) for part in parts]}
+    scalar = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "None": "null"}
+    if text in scalar:
+        return {"type": scalar[text]}
+    head, bracket, rest = text.partition("[")
+    if bracket and rest.endswith("]") and head in {"Sequence", "list", "tuple"}:
+        items = _split_type(rest[:-1], ",")
+        return ({"type": "array", "items": annotation_schema(items[0])}
+                if len(items) == 1 or items[1:] == ["..."] else {"type": "array"})
+    return {}
+
+
+def interface_tools(surface):
+    tools = []
+    for name in sorted(surface.methods | surface.properties):
+        if name == "display":
+            tools.append(dict(name=name, kind="method", positional=["image"], signature="display(image)",
+                              description="Attach a computed image at program end.",
+                              input_schema=dict(type="object", properties={"image": {}},
+                                                required=["image"], additionalProperties=False)))
+            continue
+        member = getattr(type(surface.robo), name)
+        function = member.fget if isinstance(member, property) else member
+        description = (inspect.getdoc(function) or "").split("\n\n")[0].replace("\n", " ")
+        if name in surface.properties:
+            tools.append(dict(name=name, kind="property", positional=[], signature=name,
+                              description=description, input_schema=dict(type="object", properties={},
+                                                                         additionalProperties=False)))
+            continue
+        signature = inspect.signature(function)
+        parameters = [p for p in signature.parameters.values() if p.name != "self"]
+        if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD, p.POSITIONAL_ONLY) for p in parameters):
+            raise ValueError(f"Cannot expose {name} as a named-argument tool")
+        shown = signature.replace(parameters=[p.replace(annotation=p.empty) for p in parameters],
+                                  return_annotation=signature.empty)
+        tools.append(dict(name=name, kind="method", description=description, signature=name+str(shown),
+                          positional=[p.name for p in parameters if p.kind == p.POSITIONAL_OR_KEYWORD],
+                          input_schema=dict(type="object", additionalProperties=False,
+                                            properties={p.name: annotation_schema(p.annotation) for p in parameters},
+                                            required=[p.name for p in parameters if p.default is p.empty])))
+    finish = next(item for item in surface.get_tools_spec() if item["name"] == "finish")
+    tools.append(dict(finish, kind="finish", positional=["status", "summary"], signature="finish(status, summary)"))
+    return tools
+
+
+def prompt_for(card, surface, variant, extra):
+    from pyrualean.prompt import knowledge_text
+    language = "Python" if variant == "reg-py-json" else "TypeScript"
+    return "\n\n".join([
+        "# Native programmatic robot control\n"
+        f"Solve the benchmark task using a fresh {language} async-function body in run_code. "
+        "Call documented robot methods as await tools.<method>({...}) with named parameters; "
+        "read properties as await tools.<property>({}). Robot values are complete JSON values. "
+        "Variables and helpers do not persist between calls. Print or return useful results. "
+        "Call tools.show({\"camera\": \"agentview\"}) and tools.show({\"camera\": \"wrist\"}) "
+        "when visual feedback is needed; images arrive only at program end. No VLA is available. "
+        "Only the environment's success flag establishes task success. End with "
+        "await tools.finish({\"status\": \"success\" or \"failure\" or \"stuck\", \"summary\": ...}); "
+        "use syntax appropriate to the selected language. Never infer success from appearance alone. "
+        "Use only the documented robot API for actions, no networking, shell, or simulator internals.",
+        "# API reference\n" + surface.metadata["surface_manifest"]["api_reference"],
+        knowledge_text("robocasa", primitives="no-vla"), card.render(), extra,
+    ])
+
+
+def save(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+def run(args):
+    from pyrualean.robocasa import RobocasaRobot
+    from pyrualean.prompt import TaskCard
+    from pyrualean.sdk_ptc_surface import SdkPtcSurface, HostControlServer
+    from pyrualean.mcp_server import ArmMcpServer
+    from pyrualean.robot_service import canonical_json
+
+    os.umask(0o077)
+    out = args.out.resolve()
+    out.mkdir(mode=0o700, parents=True)
+    workspace, controls = out / "workspace", out / "control"
+    workspace.mkdir(mode=0o700)
+    controls.mkdir(mode=0o700)
+    if args.bridge_token_file.stat().st_mode & 0o077:
+        raise ValueError("Bridge capability file must be owner-private")
+    backend = RemoteBackend(args.simulator_url, args.episode,
+                            args.bridge_token_file.read_text(encoding="ascii").strip())
+    started = time.monotonic()
+    record = dict(schema="pyrualean-harness2-episode-v1", episode=args.episode,
+                  arm=args.arm, variant=args.variant, task=args.task, seed=args.seed,
+                  suite="target", no_vla=True, status="starting", success=None,
+                  success_source="simulator_predicate", errors=[], boot_s=None)
+    surface = mcp = host_control = clock = None
+    process = None
+    try:
+        selection_path = out.parent / "runtime-selection.json"
+        if args.evolution != "none" and selection_path.exists():
+            selection = json.loads(selection_path.read_text())
+            if selection.get("schema") != "pyrualean-harness2-runtime-selection-v1":
+                raise ValueError("Unsupported study artifact selection schema")
+            selected = selection.get("variants", {}).get(args.variant, {}).get("evolution")
+            if selected:
+                packages = Path(selected["packages"])
+                if not packages.is_absolute():
+                    raise ValueError("Selected artifact root must be absolute")
+                checksum_path = Path(selected["checksum_manifest"])
+                checksums = checksum_path.read_bytes()
+                if hashlib.sha256(checksums).hexdigest() != selected["release_manifest_sha256"]:
+                    raise ValueError("Selected checksum manifest digest mismatch")
+                verified_files = 0
+                for line in checksums.decode("utf-8").splitlines():
+                    expected, filename = line.split(maxsplit=1)
+                    relative = Path(filename)
+                    if relative.is_absolute() or ".." in relative.parts or relative.parts[0] != "packages":
+                        raise ValueError("Checksum manifest escaped the selected package root")
+                    candidate = packages.joinpath(*relative.parts[1:])
+                    if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected:
+                        raise ValueError(f"Selected artifact digest mismatch: {relative}")
+                    verified_files += 1
+                record["runtime_selection"] = dict(selected, requested_launch=str(args.launch),
+                                                   verified_files=verified_files)
+                args.launch = packages / "dsh-pyrualean" / "lib" / "launch.js"
+                record["runtime_selection"]["effective_launch"] = str(args.launch)
+                args.patch = [packages / patch.parent.name / patch.name
+                              if patch.parent.name in {"dsh-pyrualean", "dsh-code-evolution", "dsh-ptc-system1"}
+                              else patch for patch in args.patch]
+                save(controls / "runtime-selection.json", selected)
+        initial = backend.rpc("start", task=args.task, suite="target", seed=args.seed,
+                              max_env_steps=args.max_env_steps)
+        save(out / "initial.json", initial)
+        record.update(pair_hash=initial["pair_hash"], boot_s=initial["boot_s"])
+        card_data = dict(initial["card"])
+        image_blocks = []
+        image_paths = {}
+        for name, image in card_data["images"].items():
+            path = out / f"initial-{name}.png"
+            path.write_bytes(base64.b64decode(image["data"], validate=True))
+            image_paths[name] = str(path)
+            image_blocks.append(image)
+        card_data["images"] = image_paths
+        card = TaskCard(**card_data)
+        robo = RobocasaRobot(backend, primitives="no-vla")
+        robo.state()
+        surface = SdkPtcSurface(robo, out, "no-vla", args.episode, 40)
+        manifest = surface.metadata["surface_manifest"]
+        manifest["interface"] = dict(name="registered", data_mode="json", tools=interface_tools(surface))
+        surface._metadata = dict(protocol=manifest["protocol"], surface_manifest=manifest,
+                                 surface_digest=hashlib.sha256(canonical_json(manifest).encode()).hexdigest())
+        capability, control_token, robot_token = (secrets.token_urlsafe(32) for _ in range(3))
+        mcp = ArmMcpServer(surface, host="127.0.0.1", token=robot_token)
+        mcp_url = mcp.start()
+        host_control = HostControlServer(surface, args.episode, control_token)
+        address = host_control.start()
+        deadline = int(time.time()*1000 + args.budget_s*1000)
+        clock_state = dict(schema="atomic-rate-limit-clock-v1", deadline_ms=deadline,
+                           absolute_deadline_ms=deadline, rate_limit_unresolved=False)
+
+        class ClockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/v1/policy-clock" or not hmac.compare_digest(
+                        self.headers.get("Authorization", ""), "Bearer " + capability):
+                    self.send_error(403)
+                    return
+                body = json.dumps(clock_state).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        clock = ThreadingHTTPServer(("127.0.0.1", 0), ClockHandler)
+        threading.Thread(target=clock.serve_forever, daemon=True).start()
+        ready = dict(schema="pyrualean-dsh-ready-v2", mode="ptc", episode_id=args.episode,
+                     mcp_url=mcp_url, **{key: surface.metadata[key] for key in ("surface_manifest", "surface_digest")},
+                     prompt=prompt_for(card, surface, args.variant, args.extra_prompt), images=image_blocks,
+                     deadline_ms=deadline, absolute_deadline_ms=deadline,
+                     policy_clock_url=f"http://127.0.0.1:{clock.server_port}/v1/policy-clock",
+                     capability_env="ATOMIC_RELAY_CAPABILITY", host_control_socket=address,
+                     host_control_token_env="PYRUALEAN_HOST_CONTROL_TOKEN", max_turns=40, max_executions=40,
+                     out_dir=str(controls), workspace=str(workspace))
+        save(controls / "ready.json", ready)
+        gateway = json.loads(args.gateway_ready.read_text())
+        token = Path(gateway["token_file"]).read_text().strip()
+        env = {key: value for key, value in os.environ.items()
+               if key in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}}
+        env.update(ATOMIC_RELAY_CAPABILITY=capability, PYRUALEAN_HOST_CONTROL_TOKEN=control_token,
+                   PYRUALEAN_ROBOT_TOKEN=robot_token,
+                   PYRUALEAN_DSH_PTC_VARIANT=args.variant, PYRUALEAN_MODEL_API_KEY=token,
+                   PYRUALEAN_MODEL_BASE_URL=gateway["base_url"],
+                   PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS="1",
+                   PYRUALEAN_MODEL_EPISODE=args.episode,
+                   PYRUALEAN_BENCH_TRACE=str(out / "trace.jsonl"),
+                   PATH=str(args.node.parent)+":"+env.get("PATH", ""))
+        env.update(DSH_PTC_SYSTEM1_PROVIDER="omp-codex",
+                   DSH_PTC_SYSTEM1_MODEL="openai-codex/gpt-6-astra",
+                   DSH_PTC_SYSTEM1_OBSERVATION="text" if args.monitor == "text" else "vision",
+                   DSH_PTC_SYSTEM1_ADMISSION="1" if args.monitor == "admission" else "0",
+                   DSH_PTC_SYSTEM1_REASONING="low",
+                   DSH_CODE_EVOLUTION_LANGUAGE="python" if args.variant == "reg-py-json" else "typescript",
+                   DSH_CODE_EVOLUTION_REPO_DIR=str((args.code_repo or controls / "code-repo").resolve()),
+                   DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER="omp-codex",
+                   DSH_CODE_EVOLUTION_SUBAGENT_MODEL="openai-codex/gpt-6-astra",
+                   DSH_CODE_EVOLUTION_STREAMING="0" if args.evolution == "full" else "1",
+                   DSH_CODE_EVOLUTION_LEGACY_BARRIERS="1" if args.evolution == "full" else "0")
+        record.update(monitor=args.monitor, evolution=args.evolution,
+                      code_repository=env["DSH_CODE_EVOLUTION_REPO_DIR"])
+        repository = Path(env["DSH_CODE_EVOLUTION_REPO_DIR"])
+        record["repository_before"] = {
+            str(path.relative_to(repository).with_suffix("")): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in repository.rglob("*")
+            if path.is_file() and not path.is_symlink() and path.suffix in {".ts", ".py"}
+        } if repository.exists() else {}
+        record["usage_before"] = sorted(path.name for path in (repository / ".evolution-audit").glob("usage-*.json"))
+        command = [str(args.node), str(args.launch), "--ready-file", str(controls / "ready.json"),
+                   "--provider", "omp-codex", "--model", "openai-codex/gpt-6-astra",
+                   "--reasoning", "low", "--out", str(controls / "host-result.json"),
+                   "--home", str(controls / "dsh-home")]
+        for patch in [Path(__file__).with_name("trace.patch.yml"), *args.patch]:
+            command.extend(["--patch", str(patch.resolve())])
+        save(out / "command.json", {"argv": command, "cwd": str(workspace),
+                                    "environment_keys": sorted(env), "model": "openai-codex/gpt-6-astra"})
+        policy_start = time.monotonic()
+        with (out / "host.stdout.log").open("wb") as stdout, (out / "host.stderr.log").open("wb") as stderr:
+            process = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
+                                       start_new_session=True)
+            try:
+                code = process.wait(timeout=args.budget_s+60)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                code = process.wait(timeout=30)
+                record["errors"].append("Owned host exceeded deadline and shutdown grace")
+        record.update(exit_code=code, policy_wall_s=time.monotonic()-policy_start)
+        host_result = controls / "host-result.json"
+        if host_result.exists():
+            native = json.loads(host_result.read_text())
+            record.update(status=native["status"], host_errors=native.get("errors", []),
+                          executions_used=surface.executions_used, robot_calls=surface.calls)
+        else:
+            record["status"] = "host_result_missing"
+        record.update(backend.rpc("status"))
+    except Exception as error:
+        record["status"] = "infrastructure_error"
+        record["errors"].append(f"{type(error).__name__}: {error}")
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=30)
+        for name, resource, method in (("host_control", host_control, "close"), ("mcp", mcp, "stop")):
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception as error:
+                    record["errors"].append(f"{name} cleanup: {error}")
+        if surface is not None:
+            try:
+                surface.close(cancel=backend.cancel)
+                surface.write_ledger()
+            except Exception as error:
+                record["errors"].append(f"surface cleanup: {error}")
+        if clock is not None:
+            clock.shutdown()
+            clock.server_close()
+        try:
+            record["final_environment"] = backend.rpc("close")
+            record["success"] = record["final_environment"]["success"]
+        except Exception as error:
+            record["errors"].append(f"simulator cleanup: {error}")
+        if record.get("code_repository"):
+            repository = Path(record["code_repository"])
+            if repository.exists():
+                record["repository_after"] = {
+                    str(path.relative_to(repository).with_suffix("")): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in repository.rglob("*")
+                    if path.is_file() and not path.is_symlink() and path.suffix in {".ts", ".py"}
+                }
+                prior_usage = set(record.get("usage_before", []))
+                record["runtime_usage_new"] = [json.loads(path.read_text())
+                    for path in sorted((repository / ".evolution-audit").glob("usage-*.json"))
+                    if path.name not in prior_usage]
+                shutil.copytree(repository, out / "repository-after", ignore=shutil.ignore_patterns("*.lock", "*.tmp"))
+                record["repository_archive"] = str(out / "repository-after")
+        record["total_wall_s"] = time.monotonic()-started
+        save(out / "episode.json", record)
+    print(json.dumps(record, allow_nan=False), flush=True)
+    return 0 if record["status"] in {"completed", "call_budget", "timeout"} else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--simulator-url", required=True)
+    parser.add_argument("--bridge-token-file", type=Path, required=True)
+    parser.add_argument("--gateway-ready", type=Path, required=True)
+    parser.add_argument("--launch", type=Path, required=True)
+    parser.add_argument("--node", type=Path, required=True)
+    parser.add_argument("--patch", type=Path, action="append", default=[])
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--episode", required=True)
+    parser.add_argument("--arm", required=True)
+    parser.add_argument("--variant", choices=("reg-ts", "reg-py-json"), required=True)
+    parser.add_argument("--monitor", choices=("none", "text", "vision", "admission"), default="none")
+    parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
+    parser.add_argument("--code-repo", type=Path)
+    parser.add_argument("--task", default="PrepareCoffee")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--budget-s", type=float, default=600)
+    parser.add_argument("--max-env-steps", type=int, default=1200)
+    parser.add_argument("--extra-prompt", default="")
+    args = parser.parse_args()
+    raise SystemExit(run(args))
+
+
+if __name__ == "__main__":
+    main()
