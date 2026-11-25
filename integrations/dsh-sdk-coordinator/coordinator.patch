@@ -1,0 +1,183 @@
+--- a/reproduction/atomic_controller.py
++++ b/reproduction/atomic_controller.py
+@@ -67,6 +67,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import ast
+ import contextlib
+ import copy
+ import fcntl
+@@ -1008,7 +1009,8 @@
+     nodes = sdk_nodes(source, receipt['dsh_sdk'])
+     pool_path = Path(source['pool']).resolve(strict=True)
+     root.mkdir(mode=0o700, parents=True)
+-    build(argparse.Namespace(**{**vars(args), 'root': root, 'pool': pool_path, 'frozen_bindings': None}))
++    build(argparse.Namespace(**{**vars(args), 'root': root, 'pool': pool_path,
++                               'frozen_bindings': None, 'harness': 'dsh-sdk'}))
+     build_path = root / 'build/receipt.json'
+     built = load(build_path)
+     bundle = root / 'build/atomic-worker.zip'
+@@ -1160,6 +1162,48 @@
+     return scope
+ 
+ 
++def validate_sdk_snapshot_sources(files):
++    """Validate optional v2 host sources without importing or executing them.
++
++    The worker loads its bundled regular pyrualean package ahead of installed
++    dependencies. A pip-installed submodule cannot repair an incomplete bundle.
++    Legacy coordinator shims do not require this optional snapshot feature.
++    """
++    shim = files.get('reproduction/sdk_ptc_surface.py')
++    if shim is None:
++        return
++    shim_tree = ast.parse(Path(shim).read_text(encoding='utf-8'), filename=str(shim))
++    if not any(isinstance(node, ast.ImportFrom) and node.module == 'pyrualean.sdk_ptc_surface'
++               for node in ast.walk(shim_tree)):
++        return
++    contracts = {
++        'pyrualean/sdk_ptc_surface.py': {
++            'SdkPtcSurface': {'observe_snapshot', 'program_begin', 'program_end',
++                              'execute_tool', 'stop_admission', 'drain', 'close'},
++            'HostControlServer': {'handle_request', 'start', 'close'},
++        },
++        'pyrualean/snapshots.py': {'SnapshotCache': {'after_action', 'capture_final', 'observe', 'close'}},
++        'pyrualean/robot_service.py': {'RobotSurface': {'observe_snapshot'}},
++    }
++    required = {'pyrualean/__init__.py', *contracts}
++    missing = sorted(name for name in required if name not in files or not Path(files[name]).is_file())
++    if missing:
++        raise ValueError('SDK snapshot source bundle is incomplete: ' + ', '.join(missing)
++                         + '; stage the matching next PyRUA-Lean package in a fresh build workspace')
++    if len({Path(files[name]).resolve().parent for name in required}) != 1:
++        raise ValueError('SDK snapshot sources must come from one matching staged pyrualean package')
++    for name, classes in contracts.items():
++        tree = ast.parse(Path(files[name]).read_text(encoding='utf-8'), filename=name)
++        definitions = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
++        for class_name, required_methods in classes.items():
++            definition = definitions.get(class_name)
++            methods = {node.name for node in definition.body if isinstance(node, ast.FunctionDef)} if definition else set()
++            if not required_methods <= methods:
++                raise ValueError(f'SDK snapshot source mismatch in {name}: '
++                                 f'{class_name} requires {sorted(required_methods)}; '
++                                 'stage all matching next sources, not individual installed modules')
++
++
+ def build(args):
+     """Compile explicit worker sources locally, without reserving or executing a job."""
+     from pyrualean_coordinator import profiles
+@@ -1170,7 +1214,14 @@
+     if len(compilers) != 1:
+         raise ValueError('This Atomic build requires one exact compatible local compiler')
+     compiler = compilers.pop()
+-    # The pinned cancellation-safe MCP source applies to every Atomic provider.
++    sdk_requested = (getattr(args, 'operation', None) == 'prepare-sdk'
++                     or getattr(args, 'harness', None) == 'dsh-sdk')
++    mode = getattr(args, 'mode', None)
++    if sdk_requested and mode not in {'ptc', 'pyrua'}:
++        raise ValueError('SDK source selection requires an explicit ptc or pyrua mode')
++    sdk_snapshot = sdk_requested and mode == 'ptc'
++    # Only PTC executes the named SdkPtcSurface. SDK pyrua uses owned cells and
++    # must retain the legacy MCP pin rather than inherit the PTC source pair.
+     if getattr(args, 'frozen_bindings', None) is not None:
+         binding = load(args.frozen_bindings)
+         if binding.get('schema') != 'pyrua-atomic-fresh-bindings-v1':
+@@ -1180,8 +1231,20 @@
+             raise ValueError('Updated build must preserve the frozen worker inventory')
+         files = {name: Path(path).resolve(strict=True) for name, path in selected.items()}
+     else:
+-        files = profiles.source_manifest(REPO, provider='nv')
++        if sdk_snapshot:
++            files = profiles.source_manifest(REPO, provider='nv', sdk_snapshot=True)
++        else:
++            files = profiles.source_manifest(REPO, provider='nv')
+         files['reproduction/atomic_business.py'] = REPO / 'reproduction/atomic_business.py'
++    if sdk_requested:
++        validate_sdk_snapshot_sources(files)
++        if getattr(args, 'frozen_bindings', None) is not None:
++            if sdk_snapshot:
++                profiles.validate_sdk_source_pins(files)
++            else:
++                mcp_source = files.get('pyrualean/mcp_server.py')
++                if mcp_source is None or digest(mcp_source) != profiles.MCP_SERVER_SHA256:
++                    raise ValueError('SDK pyrua requires the pinned legacy MCP source')
+     directory = args.root.resolve() / 'build'
+     directory.mkdir(mode=0o700)
+     sources, resources = [], []
+--- a/pyrualean_coordinator/profiles.py
++++ b/pyrualean_coordinator/profiles.py
+@@ -57,6 +57,10 @@
+ MCP_TOOL_TIMEOUT_S = 7200
+ MCP_PROTOCOL = "serialized-mcp-cancellation-safe-v3"
+ MCP_SERVER_SHA256 = "9d324bc727aa3a3d4d685355775dd21394fa0e7793c3e20c83725693d899b6a2"
++# Explicit SDK PTC treatment only: this MCP relies on the named owned surface's
++# serial admission, stop_admission and drain, not legacy standalone lifespan drain.
++SDK_MCP_SERVER_SHA256 = "3aca3a4e7b5a7b90354f8c38887e68c2eb0a01d78b469df139a4eecfe7fbaa7c"
++SDK_OWNED_SURFACE_SHA256 = "228e4550e13a7e0b1e0dcbc4d957a9dd52a1e9fac12823f295d18bf7dcd4ce2e"
+ RLDX_PROTOCOL_ENV = {
+     "RLDX_MAX_CHUNKS": "40", "RLDX_SETTLE_PATIENCE": "999", "RLDX_ACTION_STEPS_PER_CHUNK": "8",
+ }
+@@ -713,7 +717,18 @@
+     }
+ 
+ 
+-def source_manifest(source_root=None, *, provider="responses"):
++def validate_sdk_source_pins(mapping):
++    """Bind SDK PTC's next MCP to its exact owned surface, never cells or a generic toolkit."""
++    for name, expected in (
++        ("pyrualean/mcp_server.py", SDK_MCP_SERVER_SHA256),
++        ("pyrualean/sdk_ptc_surface.py", SDK_OWNED_SURFACE_SHA256),
++    ):
++        source = mapping.get(name)
++        if source is None or not Path(source).is_file() or hashlib.sha256(Path(source).read_bytes()).hexdigest() != expected:
++            raise ValueError("SDK requires the pinned next MCP + owned SdkPtcSurface source combination: " + name)
++
++
++def source_manifest(source_root=None, *, provider="responses", sdk_snapshot=False):
+     """Select code/resources from an explicit local workspace, never runtime assets."""
+     workspace = Path(source_root) if source_root else Path(__file__).resolve().parents[1]
+     package = workspace / "PyRUA-Lean" / "src" / "pyrualean"
+@@ -762,8 +777,11 @@
+             raise ValueError("Profile source/resource bound exceeded")
+         if destination.endswith(".py") and "__pycache__" in destination:
+             raise ValueError("Cached bytecode is never uploaded")
+-    if provider == "nv" and hashlib.sha256(mapping["pyrualean/mcp_server.py"].read_bytes()).hexdigest() != MCP_SERVER_SHA256:
+-        raise ValueError("NV requires the pinned cancellation-safe-v3 MCP source")
++    if provider == "nv":
++        if sdk_snapshot:
++            validate_sdk_source_pins(mapping)
++        elif hashlib.sha256(mapping["pyrualean/mcp_server.py"].read_bytes()).hexdigest() != MCP_SERVER_SHA256:
++            raise ValueError("NV requires the pinned cancellation-safe-v3 MCP source")
+     return mapping
+ 
+ 
+--- a/reproduction/test_sdk_host.py
++++ b/reproduction/test_sdk_host.py
+@@ -91,7 +91,7 @@
+         refused = self.call('state')
+         self.assertIn('open program window', refused.result['error'])
+         self.assertEqual(refused.result['episode'], dict(id='episode', terminal=False, reason=None))
+-        self.assertEqual(refused.images, ())
++        self.assertEqual(refused.images, [])
+         self.assertEqual(json.loads(refused.content_blocks[0]['text']), refused.result)
+         self.assertTrue(self.surface.program_begin()['ok'])
+         self.assertEqual(self.surface.program_begin(), {'ok': False})
+@@ -118,7 +118,7 @@
+         converted = object()
+         numpy = SimpleNamespace(asarray=Mock(return_value=converted))
+         with patch.dict(sys.modules, {'numpy': numpy}), patch(
+-                'reproduction.sdk_ptc_surface._to_png', return_value=b'displayed PNG') as encode:
++                'pyrualean.sdk_ptc_surface._to_png', return_value=b'displayed PNG') as encode:
+             shown = self.call('show', 'agentview')
+             displayed = self.call('display', array)
+             self.assertFalse(shown.images)
+@@ -138,7 +138,7 @@
+         self.surface.program_begin()
+         self.call('display', [[1]])
+         with patch.dict(sys.modules, {'numpy': SimpleNamespace(asarray=lambda value: value)}), patch(
+-                'reproduction.sdk_ptc_surface._to_png', side_effect=ValueError('bad image')):
++                'pyrualean.sdk_ptc_surface._to_png', side_effect=ValueError('bad image')):
+             result = self.surface.program_end()
+         self.assertEqual(result['image_errors'], ['ValueError: bad image'])
+         self.assertTrue(self.surface.program_begin()['ok'])
