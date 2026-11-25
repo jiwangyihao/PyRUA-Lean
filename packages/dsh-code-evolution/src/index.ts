@@ -2,20 +2,25 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type {} from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import { formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
 import { LayeredCodeStore } from './store.js'
 import { SubagentForkDispatcher } from './subagent.js'
+import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { EvolutionFlight } from './planner.js'
+import { StreamingCodeEvolutionSession } from './stream.js'
+import { EvolutionExecution } from './execution.js'
+import { createGovernanceService, GovernanceForkDispatcher } from './governance.js'
+import { repositoryTools } from './repository-tools.js'
+import { ownsReadOnlyFork } from './fork.js'
 import { DEFAULT_LAYERS } from './types.js'
 import type {
   CodeEvolutionConfig,
   CodeEvolutionDispatcher,
   CodeEvolutionService,
-  DeclareFunctionRequest,
-  ImproveFunctionRequest,
   PrimitiveContract,
   RepoLanguage,
 } from './types.js'
@@ -33,6 +38,10 @@ export const Config: z<CodeEvolutionConfig> = z.object({
   subagentReasoning: z.string() as z<CodeEvolutionConfig['subagentReasoning']>,
   subagentPreset: z.string(),
   maxRepairAttempts: z.number().default(2),
+  streaming: z.boolean().default(true),
+  legacyBatchScheduling: z.boolean().default(false),
+  strictImproveContract: z.boolean().default(false),
+  maxConcurrentSubagents: z.number().default(8),
   rootToolName: z.string().default('run_code'),
 })
 
@@ -47,9 +56,20 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
   const layers = rawConfig.layers?.length ? [...rawConfig.layers] : [...DEFAULT_LAYERS]
   const rootToolName = rawConfig.rootToolName ?? 'run_code'
   const maxRepairAttempts = rawConfig.maxRepairAttempts ?? 2
+  if (rawConfig.legacyBatchScheduling && rawConfig.streaming !== false) throw new Error('Legacy scheduling is a non-streaming ablation only')
   const store = new LayeredCodeStore(repoDir, language, layers)
   let dispatcher: CodeEvolutionDispatcher = new SubagentForkDispatcher(ctx, rawConfig)
   let primitiveContract: PrimitiveContract | null = null
+  const governance = createGovernanceService(store,new GovernanceForkDispatcher(ctx,rawConfig))
+  const options = (agent:Agent, signal:AbortSignal) => ({store,dispatcher,primitiveContract,agent,signal,maxRepairAttempts,
+    legacyBatchScheduling:rawConfig.legacyBatchScheduling,
+    strictImproveContract:rawConfig.strictImproveContract, maxConcurrentSubagents:rawConfig.maxConcurrentSubagents})
+  const streams = rawConfig.streaming === false ? undefined : new StreamingCodeEvolutionSession({
+    language,rootToolName,strictImproveContract:rawConfig.strictImproveContract,
+    createFlight:(agent,signal)=>new EvolutionFlight(options(agent,signal)),
+  })
+  const execution = new EvolutionExecution(rootToolName,store.rootDir,streams,(run,signal,flight,usageNonce) =>
+    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance)
 
   const service: CodeEvolutionService = {
     language,
@@ -57,6 +77,7 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     layers: store.layers,
 
     registerPrimitiveContract(contract: PrimitiveContract) {
+      if (contract.language !== language) throw new Error(`PTC runtime language ${contract.language} differs from repository language ${language}`)
       primitiveContract = contract
       return () => {
         if (primitiveContract === contract) primitiveContract = null
@@ -95,68 +116,17 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
       return formatCatalogSummary(await store.listModules(), store.layers)
     },
 
-    resolveAndEvolve(code, options) {
-      return resolveAndEvolveCode(code, {
-        store,
-        dispatcher,
-        primitiveContract,
-        agent: options.agent,
-        signal: options.signal,
-        declare: options.declare,
-        improve: options.improve,
-        maxRepairAttempts,
-      })
+    governance,
+    resolveAndEvolve(code,request) {
+      return resolveAndEvolveCode(code,{...options(request.agent,request.signal),declare:request.declare,improve:request.improve})
     },
-
-    attachScope(scope: Context) {
-      const disposers: Array<() => void> = []
-      const lastEvolutionByToken = new WeakMap<symbol, string>()
-
-      // Intercept root `run_code`: resolve stubs & @improve directives into on-disk layered modules before PTC runs.
-      disposers.push(
-        scope.on('tools/execute', async (exec, next) => {
-          if (exec.name !== rootToolName || exec.parent !== undefined || !exec.agent) return next()
-          const args = (exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}) as Record<string, unknown>
-          if (typeof args.code !== 'string') return next()
-          const declareList = Array.isArray(args.declare) ? (args.declare as DeclareFunctionRequest[]) : undefined
-          const improveList = Array.isArray(args.improve) ? (args.improve as ImproveFunctionRequest[]) : undefined
-          const resolved = await service.resolveAndEvolve(args.code, {
-            agent: exec.agent,
-            signal: exec.signal,
-            declare: declareList,
-            improve: improveList,
-          })
-          args.code = resolved.executableCode
-          if (resolved.summary.implemented.length || resolved.summary.improved.length || resolved.summary.reused.length) {
-            const lines = ['[Code Evolution]']
-            if (resolved.summary.reused.length) lines.push(`reused: ${resolved.summary.reused.join(', ')}`)
-            for (const item of resolved.summary.implemented) lines.push(`implemented: ${item.id} (${item.digest.slice(0, 12)}) — ${item.summary}`)
-            for (const item of resolved.summary.improved) lines.push(`improved: ${item.id} (${item.previousDigest.slice(0, 12)} -> ${item.digest.slice(0, 12)}) — ${item.summary}`)
-            lastEvolutionByToken.set(exec.token, lines.join('\n'))
-          }
-          return next()
-        }),
-      )
-
-      disposers.push(
-        scope.on('tools/post-execute', async (exec, result, next) => {
-          if (exec.name !== rootToolName || exec.parent !== undefined) return next()
-          const decision = await next()
-          const note = lastEvolutionByToken.get(exec.token)
-          if (!note || decision.kind !== 'accept') return decision
-          lastEvolutionByToken.delete(exec.token)
-          const baseContent = decision.content ?? result.content
-          return {
-            kind: 'accept',
-            content: [...baseContent, { type: 'text', text: note }],
-            ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
-          }
-        }),
-      )
-
-      return () => {
-        for (const dispose of disposers) dispose()
-      }
+    repositoryTools: () => rawConfig.registerRepoTools === false ? [] : repositoryTools(service),
+    ownsChild: id => ownsReadOnlyFork(ctx,id),
+    executionScope: scope => execution.context(scope),
+    wrapExecutor: executor => execution.wrap(executor),
+    attachScope(scope) {
+      const detach = streams?.attachScope(scope)
+      return () => detach?.()
     },
   }
   return service
@@ -166,48 +136,7 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
   const service = createCodeEvolutionService(ctx, config)
   ctx.provide('codeEvolution', service)
 
-  const toolDisposers: Array<() => void> = []
-  if (config.registerRepoTools !== false) {
-    toolDisposers.push(
-      ctx.tools.register({
-        name: 'code_repo_tree',
-        description: 'List the layered evolving code repository catalog (layers, function IDs, signatures, and docstrings).',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
-        output: { schema: {}, render: (_a, value) => [{ type: 'text', text: String(value) }] },
-        async execute() { return service.formatCatalogSummary() },
-      }),
-      ctx.tools.register({
-        name: 'code_repo_search',
-        description: 'Search functions in the layered code repository by name, signature, or docstring.',
-        parameters: {
-          type: 'object',
-          properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } },
-          required: ['query'],
-          additionalProperties: false,
-        },
-        output: { schema: {}, render: (_a, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }] },
-        async execute(args) {
-          const a = (args ?? {}) as { query?: string; limit?: number }
-          return service.searchFunctions(a.query ?? '', a.limit ?? 20)
-        },
-      }),
-      ctx.tools.register({
-        name: 'code_repo_read',
-        description: 'Read the full source and metadata of a module in the layered code repository (e.g. skills/pick).',
-        parameters: {
-          type: 'object',
-          properties: { module_path: { type: 'string' } },
-          required: ['module_path'],
-          additionalProperties: false,
-        },
-        output: { schema: {}, render: (_a, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }] },
-        async execute(args) {
-          const a = (args ?? {}) as { module_path: string }
-          return service.readModule(a.module_path)
-        },
-      }),
-    )
-  }
+  const toolDisposers = service.repositoryTools().map(tool=>ctx.tools.register(tool))
 
   const scopeDisposers = new Map<string, () => void>()
   const isRootAgent = (agent: unknown): boolean => {
@@ -215,10 +144,16 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
     if (candidate?.session?.header !== undefined) return delegationDepthOf(agent as never) === 0
     return true
   }
-  ctx.on('agent/created', ({ agent }) => {
-    if (!isRootAgent(agent)) return undefined
-    if (scopeDisposers.has(agent.id)) return undefined
-    scopeDisposers.set(agent.id, service.attachScope(agent.ctx))
+  ctx.on('agent/created', async ({ agent }) => {
+    if (service.ownsChild(agent.id)) {
+      await agent.ctx.inject(['tools'],scope=>{
+        scope.tools.restrict({allow:[]})
+        scope.tools.setExecutor(new NativeToolExecutor(scope,()=>1))
+        scope.tools.guard(exec=>exec.name === 'structured_output' && exec.parent===undefined ? undefined : 'Compiler forks may only submit structured output')
+      })
+    } else if (isRootAgent(agent) && !scopeDisposers.has(agent.id)) {
+      scopeDisposers.set(agent.id,service.attachScope(agent.ctx))
+    }
     return undefined
   })
   ctx.on('agent/disposed', ({ agent }) => {
@@ -241,6 +176,9 @@ export { indexModule, indexPythonModule, indexTypeScriptModule, sha256, validate
 export { parseDeclarativeCodeBlock } from './parser.js'
 export { assembleExecutableCode, formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
 export { MODULE_EDIT_SCHEMA, SubagentForkDispatcher } from './subagent.js'
+export { EvolutionFlight } from './planner.js'
+export { StreamingCodeEvolutionSession } from './stream.js'
+export { createGovernanceService, GovernanceForkDispatcher } from './governance.js' 
 export { DEFAULT_LAYERS } from './types.js'
 export type {
   CodeEvolutionConfig,

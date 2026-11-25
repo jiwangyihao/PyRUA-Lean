@@ -1,3 +1,5 @@
+import type { ToolExecutor, ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { GovernanceService } from './governance.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 
@@ -22,6 +24,8 @@ export interface ModuleRecord {
   readonly filePath: string
   readonly language: RepoLanguage
   readonly source: string
+  readonly importAlternatives?: readonly {modulePath:string; alternatives:readonly string[]}[]
+  readonly declaredImports?: readonly string[]
   readonly digest: string
   readonly imports: readonly string[]
   readonly functions: readonly FunctionSymbol[]
@@ -43,11 +47,17 @@ export interface DeclareFunctionRequest {
   readonly signature: string
   readonly spec: string
   readonly isAsync?: boolean
+  readonly dependsOn?: readonly string[]
 }
+
+export type ImproveDirection = 'generalize' | 'parameterize'
 
 export interface ImproveFunctionRequest {
   readonly target: string
   readonly guidance: string
+  readonly direction?: ImproveDirection | readonly ImproveDirection[]
+  readonly targetSignature?: string
+  readonly dependsOn?: readonly string[]
 }
 
 export interface ParsedCodeBlock {
@@ -55,6 +65,7 @@ export interface ParsedCodeBlock {
   readonly improvements: readonly ImproveFunctionRequest[]
   readonly compositionCode: string
   readonly referencedIds: readonly string[]
+  readonly requestOrder?: readonly {kind:'declare'|'improve'; index:number}[]
 }
 
 export interface SubagentWorkResult {
@@ -62,7 +73,13 @@ export interface SubagentWorkResult {
   readonly summary: string
 }
 
-export interface ImplementTaskInput {
+export interface GenerationContext {
+  readonly streamingContext?: string
+  readonly dependencyModules?: readonly ModuleRecord[]
+  readonly lastError?: string | null
+}
+
+export interface ImplementTaskInput extends GenerationContext {
   readonly language: RepoLanguage
   readonly layer: string
   readonly modulePath: string
@@ -74,11 +91,12 @@ export interface ImplementTaskInput {
   readonly signal: AbortSignal
 }
 
-export interface ImproveTaskInput {
+export interface ImproveTaskInput extends GenerationContext {
   readonly language: RepoLanguage
   readonly record: ModuleRecord
   readonly targetSymbol: FunctionSymbol
   readonly guidance: string
+  readonly request?: ImproveFunctionRequest
   readonly primitiveContract: PrimitiveContract | null
   readonly catalogSummary: string
   readonly agent: Agent
@@ -112,6 +130,10 @@ export interface CodeEvolutionConfig {
   readonly subagentReasoning?: AgentOptions['reasoningEffort']
   readonly subagentPreset?: string
   readonly maxRepairAttempts?: number
+  readonly streaming?: boolean
+  readonly legacyBatchScheduling?: boolean
+  readonly maxConcurrentSubagents?: number
+  readonly strictImproveContract?: boolean
   readonly rootToolName?: string
 }
 
@@ -137,6 +159,11 @@ export interface CodeEvolutionService {
       improve?: readonly ImproveFunctionRequest[]
     },
   ): Promise<ResolveResult>
+  wrapExecutor(executor: ToolExecutor, scope: Context): ToolExecutor
+  executionScope(scope: Context): Context
+  repositoryTools(): readonly ToolDefinition[]
+  ownsChild(sessionId: string): boolean
+  readonly governance: GovernanceService
   attachScope(scope: Context): () => void
 }
 

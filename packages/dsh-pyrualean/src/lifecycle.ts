@@ -106,12 +106,224 @@ export class PolicyClock {
 interface HostClaim { ok: true; episode_id: string }
 export interface ProgramBegin extends HostClaim { program: number; executions_used: number; budget_exhausted: boolean }
 export interface ProgramEnd extends HostClaim { program: number; counted: boolean; executions_used: number; images: ProgramImage[]; image_errors: string[] }
-export interface HostResponses { claim: HostClaim; program_begin: ProgramBegin; program_end: ProgramEnd }
+export interface SnapshotOptions {
+  mode?: 'text' | 'vision'
+  cameras?: readonly string[]
+  resolution?: 'low' | 'medium' | 'high'
+  format?: 'image/png' | 'image/jpeg' | 'image/webp'
+  jpegQuality?: number
+  maxImages?: number
+  maxImageBytes?: number
+  captureTimeoutMs?: number
+}
+export interface SnapshotIdentity { program: number; sequence: number }
+export interface ObservationSnapshot extends HostClaim, SnapshotIdentity {
+  terminal: boolean
+  state?: unknown
+  images: Array<{ name: string; mimeType: NonNullable<SnapshotOptions['format']>; data: string }>
+  available_cameras: string[]
+  configured_cameras: string[]
+  note?: string
+}
+export interface HostControlOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+  options?: SnapshotOptions
+  program?: number
+  sequence?: number
+}
+export interface HostResponses { claim: HostClaim; program_begin: ProgramBegin; program_end: ProgramEnd; observe_snapshot: ObservationSnapshot }
 export type HostOperation = keyof HostResponses
 
-export function validateHostResponse<O extends HostOperation>(ready: RobotReady, operation: O, value: unknown): HostResponses[O] {
-  const fail = (): never => { throw new Error('PyRUA-Lean host control failed') }
+const MAX_SNAPSHOT_IMAGES = 3
+const MAX_SNAPSHOT_IMAGE_BYTES = 2 * 1024 * 1024
+const MAX_SNAPSHOT_CAPTURE_TIMEOUT_MS = 10_000
+const BASE64_IMAGE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+const actionSnapshots = new WeakMap<symbol, SnapshotIdentity>()
+const completedPrograms = new WeakMap<RobotReady, number>()
+
+/** Final admission evidence belongs to the program whose physical drain completed. */
+export function rememberCompletedProgram(ready: RobotReady, end: ProgramEnd): void {
+  completedPrograms.set(ready, end.program)
+}
+
+export function completedProgram(ready: RobotReady): number | undefined {
+  return completedPrograms.get(ready)
+}
+
+/** Preserve private action evidence when registered/injected tools unwrap their value. */
+export function rememberActionSnapshot(exec: { token: symbol }, response: unknown): void {
+  if (!isRecord(response)) return
+  const identity = response.system1_snapshot
+  if (isRecord(identity) && Number.isSafeInteger(identity.program) && (identity.program as number) >= 0
+    && Number.isSafeInteger(identity.sequence) && (identity.sequence as number) > 0) {
+    actionSnapshots.set(exec.token, { program: identity.program as number, sequence: identity.sequence as number })
+  }
+}
+
+export function actionSnapshot(exec: { token: symbol }): SnapshotIdentity | undefined {
+  return actionSnapshots.get(exec.token)
+}
+
+export function snapshotOptions(options: SnapshotOptions = {}): Required<Omit<SnapshotOptions, 'cameras'>> & Pick<SnapshotOptions, 'cameras'> {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid System 1 snapshot options')
+  const result = {
+    mode: options.mode === undefined ? 'vision' as const : options.mode,
+    resolution: options.resolution === undefined ? 'low' as const : options.resolution,
+    format: options.format === undefined ? 'image/jpeg' as const : options.format,
+    jpegQuality: options.jpegQuality === undefined ? 75 : options.jpegQuality,
+    maxImages: options.maxImages === undefined ? 2 : options.maxImages,
+    maxImageBytes: options.maxImageBytes === undefined ? MAX_SNAPSHOT_IMAGE_BYTES : options.maxImageBytes,
+    captureTimeoutMs: options.captureTimeoutMs === undefined ? 2000 : options.captureTimeoutMs,
+    ...(options.cameras === undefined ? {} : { cameras: options.cameras }),
+  }
+  const integer = (value: number, min: number, max: number): boolean => Number.isSafeInteger(value) && value >= min && value <= max
+  if (!['text', 'vision'].includes(result.mode) || !['low', 'medium', 'high'].includes(result.resolution)
+    || !['image/png', 'image/jpeg', 'image/webp'].includes(result.format)
+    || !integer(result.jpegQuality, 1, 100) || !integer(result.maxImages, 1, MAX_SNAPSHOT_IMAGES)
+    || !integer(result.maxImageBytes, 1, MAX_SNAPSHOT_IMAGE_BYTES) || !integer(result.captureTimeoutMs, 1, MAX_SNAPSHOT_CAPTURE_TIMEOUT_MS)
+    || (result.cameras !== undefined && (!Array.isArray(result.cameras) || !result.cameras.length
+      || result.cameras.length > result.maxImages || new Set(result.cameras).size !== result.cameras.length
+      || result.cameras.some(camera => typeof camera !== 'string' || !camera.trim() || camera.length > 256)))) {
+    throw new Error('Invalid System 1 snapshot options')
+  }
+  return result
+}
+
+/** Check bounded JPEG framing without decoding or allocating a pixel buffer. */
+function validJpegStructure(bytes: Buffer): boolean {
+  if (bytes.length < 4 || bytes.readUInt16BE(0) !== 0xffd8) return false
+  let offset = 2
+  let components = 0
+  let scanned = false
+  while (offset < bytes.length) {
+    if (bytes[offset++] !== 0xff) return false
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++
+    if (offset >= bytes.length) return false
+    const marker = bytes[offset++]!
+    if (marker === 0xd9) return scanned && offset === bytes.length
+    if (marker === 0x01) continue
+    if (marker === 0x00 || marker === 0xd8 || marker >= 0xd0 && marker <= 0xd7 || offset + 2 > bytes.length) return false
+    const length = bytes.readUInt16BE(offset)
+    if (length < 2 || offset + length > bytes.length) return false
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (components || length < 11) return false
+      components = bytes[offset + 7]!
+      if (components < 1 || components > 4 || length !== 8 + 3 * components
+        || !bytes[offset + 2] || !bytes.readUInt16BE(offset + 3) || !bytes.readUInt16BE(offset + 5)) return false
+    }
+    if (marker === 0xda) {
+      if (!components || length < 8) return false
+      const scanComponents = bytes[offset + 2]!
+      if (!scanComponents || scanComponents > components || length !== 6 + 2 * scanComponents) return false
+      offset += length
+      let hasEntropy = false
+      while (offset < bytes.length) {
+        if (bytes[offset] !== 0xff) { hasEntropy = true; offset++; continue }
+        const next = bytes[offset + 1]
+        if (next === 0x00) { hasEntropy = true; offset += 2; continue }
+        if (next !== undefined && next >= 0xd0 && next <= 0xd7) { offset += 2; continue }
+        break
+      }
+      if (!hasEntropy) return false
+      scanned = true
+      continue
+    }
+    offset += length
+  }
+  return false
+}
+
+/** Require an actual static VP8/VP8L frame, not just a RIFF or VP8X header. */
+function validWebpStructure(bytes: Buffer): boolean {
+  if (bytes.length < 20 || bytes.readUInt32LE(0) !== 0x46464952 || bytes.readUInt32LE(8) !== 0x50424557
+    || bytes.readUInt32LE(4) + 8 !== bytes.length) return false
+  let offset = 12
+  let canvasWidth = 0
+  let canvasHeight = 0
+  let image = false
+  let alpha = false
+  while (offset + 8 <= bytes.length) {
+    const chunk = bytes.readUInt32LE(offset)
+    const length = bytes.readUInt32LE(offset + 4)
+    const start = offset + 8
+    const end = start + length
+    if (end > bytes.length || length % 2 && (end >= bytes.length || bytes[end] !== 0)) return false
+    let width = 0
+    let height = 0
+    if (chunk === 0x58385056) { // VP8X: extended canvas header.
+      if (offset !== 12 || length !== 10 || bytes[start]! & 0xc3 || bytes.readUIntLE(start + 1, 3) !== 0) return false
+      canvasWidth = bytes.readUIntLE(start + 4, 3) + 1
+      canvasHeight = bytes.readUIntLE(start + 7, 3) + 1
+    } else if (chunk === 0x4c385056) { // VP8L: five-byte frame header followed by compressed pixels.
+      if (image || length <= 5 || bytes[start] !== 0x2f) return false
+      const bits = bytes.readUInt32LE(start + 1)
+      if (bits >>> 29) return false
+      width = (bits & 0x3fff) + 1
+      height = ((bits >>> 14) & 0x3fff) + 1
+    } else if (chunk === 0x20385056) { // VP8: key-frame header and a nonempty first partition.
+      if (image || length <= 10) return false
+      const tag = bytes.readUIntLE(start, 3)
+      const partition = tag >>> 5
+      if (tag & 1 || (tag >>> 1 & 7) > 3 || !(tag & 0x10) || !partition || partition + 10 > length
+        || bytes.readUIntLE(start + 3, 3) !== 0x2a019d) return false
+      width = bytes.readUInt16LE(start + 6) & 0x3fff
+      height = bytes.readUInt16LE(start + 8) & 0x3fff
+      if (!width || !height) return false
+    } else if (chunk === 0x48504c41) { // ALPH precedes its lossy color frame.
+      if (!canvasWidth || image || alpha || length < 2) return false
+      alpha = true
+    } else if (chunk === 0x4d494e41 || chunk === 0x464d4e41) return false // No animated camera snapshots.
+    if (width) {
+      if (canvasWidth && (width !== canvasWidth || height !== canvasHeight)) return false
+      image = true
+    }
+    offset = end + length % 2
+  }
+  return offset === bytes.length && image
+}
+
+function validateSnapshot(value: Record<string, unknown>, request: HostControlOptions): ObservationSnapshot {
+  const limits = snapshotOptions(request.options)
+  const fail = (reason: string): never => { throw new Error(`Invalid System 1 snapshot: ${reason}`) }
+  if (typeof value.terminal !== 'boolean' || !Number.isSafeInteger(value.program) || (value.program as number) < 0
+    || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 0) fail('missing action identity or terminal state')
+  if (request.program !== undefined && (value.program !== request.program || value.sequence !== request.sequence)) fail('action identity mismatch')
+  const cameras = (input: unknown, max: number): input is string[] => Array.isArray(input) && input.length <= max
+    && input.every(camera => typeof camera === 'string' && camera.trim().length > 0 && camera.length <= 256)
+    && new Set(input).size === input.length
+  if (!cameras(value.available_cameras, limits.mode === 'text' ? 0 : 256)
+    || !cameras(value.configured_cameras, limits.mode === 'text' ? 0 : limits.maxImages)) fail('invalid camera discovery')
+  const available = value.available_cameras as string[]
+  const configured = value.configured_cameras as string[]
+  if (configured.some(camera => !available.includes(camera))) fail('configured camera is unavailable')
+  if (limits.mode === 'vision' && limits.cameras && (configured.length !== limits.cameras.length || configured.some((camera, i) => camera !== limits.cameras![i]))) fail('camera negotiation mismatch')
+  if (value.note !== undefined && (typeof value.note !== 'string' || value.note.length > 16_384)) fail('invalid diagnostic note')
+  if (!Array.isArray(value.images) || value.images.length > (limits.mode === 'text' ? 0 : limits.maxImages)) fail('image count exceeds limit')
+  let previousCamera = -1
+  for (const image of value.images as unknown[]) {
+    if (!isRecord(image) || typeof image.name !== 'string' || typeof image.data !== 'string'
+      || image.mimeType !== limits.format || image.data.length > Math.ceil(limits.maxImageBytes / 3) * 4
+      || !BASE64_IMAGE.test(image.data)) fail('invalid image encoding, format or size')
+    const record = image as { name: string; data: string; mimeType: string }
+    const cameraIndex = configured.indexOf(record.name)
+    if (cameraIndex <= previousCamera) fail('image camera order or name mismatch')
+    previousCamera = cameraIndex
+    const bytes = record.mimeType === 'image/png' ? pngBytes(record.data) : Buffer.from(record.data, 'base64')
+    if (!bytes.length || bytes.length > limits.maxImageBytes || bytes.toString('base64') !== record.data) fail('invalid image bytes')
+    if (record.mimeType === 'image/png') continue
+    if (record.mimeType === 'image/jpeg' && !validJpegStructure(bytes)) fail('invalid JPEG bytes: missing frame or scan data')
+    if (record.mimeType === 'image/webp' && !validWebpStructure(bytes)) fail('invalid WebP bytes: missing image frame payload')
+  }
+  if ((limits.mode === 'vision' && !(value.images as unknown[]).length || limits.mode === 'text' && (value.state === undefined || value.state === null))
+    && !(typeof value.note === 'string' && value.note.trim())) fail('missing observation evidence without diagnostic')
+  return value as unknown as ObservationSnapshot
+}
+
+export function validateHostResponse<O extends HostOperation>(ready: RobotReady, operation: O, value: unknown, request: HostControlOptions = {}): HostResponses[O] {
+  const fail = (): never => { throw new Error(`PyRUA-Lean host control ${operation} rejected or returned invalid identity`) }
   if (!isRecord(value) || value.ok !== true || value.episode_id !== ready.episode_id) return fail()
+  if (operation === 'observe_snapshot') return validateSnapshot(value, request) as HostResponses[O]
   if (operation !== 'claim') {
     if (!Number.isSafeInteger(value.program) || (value.program as number) <= 0
       || !Number.isSafeInteger(value.executions_used) || (value.executions_used as number) < 0
@@ -130,34 +342,54 @@ export function validateHostResponse<O extends HostOperation>(ready: RobotReady,
   return value as unknown as HostResponses[O]
 }
 
-/** One authenticated line per connection. Cleanup is independent of tool cancellation. */
-export async function hostControl<O extends HostOperation>(ready: RobotReady, token: string, operation: O): Promise<HostResponses[O]> {
+/** One PID/token-authenticated line per connection; snapshot cancellation never cancels program_end. */
+export async function hostControl<O extends HostOperation>(ready: RobotReady, token: string, operation: O, options: HostControlOptions = {}): Promise<HostResponses[O]> {
   if (ready.mode !== 'ptc' || !ready.host_control_socket) throw new Error('PyRUA-Lean has no host control channel')
-  const request = `${JSON.stringify({ episode_id: ready.episode_id, token, operation })}\n`
+  options.signal?.throwIfAborted()
+  const capture = operation === 'observe_snapshot' ? snapshotOptions(options.options) : undefined
+  if ((options.program === undefined) !== (options.sequence === undefined)
+    || options.program !== undefined && (!Number.isSafeInteger(options.program) || options.program < 0
+      || !Number.isSafeInteger(options.sequence) || options.sequence! <= 0)) throw new Error('Invalid snapshot action identity')
+  // Ending a program drains accepted physical actions; it is not a short observation request.
+  const drainTimeoutMs = operation === 'program_end' ? Math.max(1, Math.min(2_147_483_647, ready.absolute_deadline_ms - Date.now())) : 5_000
+  const timeoutMs = options.timeoutMs ?? capture?.captureTimeoutMs ?? drainTimeoutMs
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > (capture ? MAX_SNAPSHOT_CAPTURE_TIMEOUT_MS : 2_147_483_647)) throw new Error('Invalid host control timeout')
+  const request = `${JSON.stringify({ episode_id: ready.episode_id, token, operation,
+    ...(capture ? { options: capture } : {}),
+    ...(options.program === undefined ? {} : { program: options.program, sequence: options.sequence }),
+  })}\n`
   if (!token.trim() || Buffer.byteLength(request) > 4096) throw new Error('Invalid host control request')
+  const maxBytes = capture ? capture.maxImages * Math.ceil(capture.maxImageBytes / 3) * 4 + 512 * 1024 : 64 * 1024 * 1024
   return new Promise((resolve, reject) => {
     const socket = createConnection({ path: `\0${ready.host_control_socket!.slice(1)}` })
     let data = ''
+    let bytes = 0
     let settled = false
-    const finish = (value?: HostResponses[O]): void => {
+    const finish = (error?: unknown, value?: HostResponses[O]): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
       socket.destroy()
-      if (value === undefined) reject(new Error('PyRUA-Lean host control failed'))
-      else resolve(value)
+      if (error !== undefined) reject(error)
+      else resolve(value!)
     }
-    const timer = setTimeout(() => finish(), 5_000)
+    const onAbort = (): void => finish(options.signal?.reason ?? new Error('Host control aborted'))
+    const timer = setTimeout(() => finish(new Error(`PyRUA-Lean host control ${operation} timed out after ${timeoutMs}ms`)), timeoutMs)
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    if (options.signal?.aborted) { onAbort(); return }
     socket.setEncoding('utf8')
-    socket.on('error', () => finish())
-    socket.on('close', () => finish())
+    socket.on('error', error => finish(error))
+    socket.on('close', () => finish(new Error(`PyRUA-Lean host control ${operation} closed without a response`)))
     socket.on('connect', () => socket.write(request))
-    socket.on('data', chunk => {
+    socket.on('data', (chunk: string) => {
+      bytes += Buffer.byteLength(chunk)
+      if (bytes > maxBytes) { finish(new Error('PyRUA-Lean host control response exceeds size limit')); return }
       data += chunk
       const newline = data.indexOf('\n')
       if (newline === -1) return
-      try { finish(validateHostResponse(ready, operation, JSON.parse(data.slice(0, newline)))) }
-      catch { finish() }
+      try { finish(undefined, validateHostResponse(ready, operation, JSON.parse(data.slice(0, newline)), options)) }
+      catch (error) { finish(error) }
     })
   })
 }

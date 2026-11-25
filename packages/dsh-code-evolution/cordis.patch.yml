@@ -1,4 +1,12 @@
 - insert:
+    # sdk-minimal supplies neither the subagent registry nor the native fork backend.
+    - id: code-evolution-fork-registry
+      name: '@deepseek-ai/dsh-subagent'
+      disabled: !!js process.env.DSH_CODE_EVOLUTION_DISABLED === '1' || process.env.DSH_CODE_EVOLUTION_EXTERNAL_FORK === '1'
+      config: {maxActiveSubagents: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_CONCURRENT || 8), maxDepth: 1}
+    - id: code-evolution-fork-provider
+      name: '@deepseek-ai/dsh-subagent-fork-in-process'
+      disabled: !!js process.env.DSH_CODE_EVOLUTION_DISABLED === '1' || process.env.DSH_CODE_EVOLUTION_EXTERNAL_FORK === '1'
     - id: code-evolution
       name: './lib/index.js'
       disabled: !!js process.env.DSH_CODE_EVOLUTION_DISABLED === '1'
@@ -6,6 +14,10 @@
         repoDir: !!js process.env.DSH_CODE_EVOLUTION_REPO_DIR
         language: !!js process.env.DSH_CODE_EVOLUTION_LANGUAGE || 'python'
         registerRepoTools: !!js process.env.DSH_CODE_EVOLUTION_REGISTER_TOOLS !== '0'
+        streaming: !!js process.env.DSH_CODE_EVOLUTION_STREAMING !== '0'
+        legacyBatchScheduling: !!js process.env.DSH_CODE_EVOLUTION_LEGACY_BARRIERS === '1' 
+        strictImproveContract: !!js process.env.DSH_CODE_EVOLUTION_STRICT_IMPROVE === '1'
+        maxConcurrentSubagents: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_CONCURRENT || 8)
         subagentProvider: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER
         subagentModel: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_MODEL
         subagentPreset: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PRESET

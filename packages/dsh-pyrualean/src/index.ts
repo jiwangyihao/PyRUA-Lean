@@ -14,7 +14,7 @@ import { basename, dirname, resolve } from 'node:path'
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 import { assertSurface, dispatchLogContent, EpisodeGate, feedbackText, interfaceTools, pngBytes, readReady, successfulFinish, surfaceInterface } from './protocol.js'
 import type { RobotReady } from './protocol.js'
-import { disposeMcpFiber, errorRecord, hostControl, outsideWorkspace, PolicyClock, writeControl } from './lifecycle.js'
+import { disposeMcpFiber, errorRecord, hostControl, outsideWorkspace, PolicyClock, rememberCompletedProgram, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import type { HostOperation, HostResponses, ProgramEnd } from './lifecycle.js'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -26,6 +26,7 @@ import type { PtcRuntimeReport, PtcVariant, SdkVariant } from './variants.js'
 import { pythonPrelude, typescriptPrelude } from './prelude.js'
 import { directTools, InjectedRoboExecutor, injectedSdkText, robotTool } from './interface.js'
 import { attachOptionalExtensions } from './extensions.js'
+import { codeEvolutionFor, system1For } from './optional-executors.js'
 import { RobotWire } from './wire.js'
 export const name = 'pyrualean-episode'
 export const inject = ['agents', 'tools', 'sandbox', 'sandboxPolicy', 'credentials', 'attachments', 'llm']
@@ -99,6 +100,7 @@ export function installExecutionHooks(
           record.end = await control('program_end')
           record.elapsed = (performance.now() - record.started) / 1000
           if (record.end.program !== begin.program) throw new Error('Host program end identity mismatch')
+          rememberCompletedProgram(gate.ready, record.end)
           gate.executions = record.end.executions_used
           persist()
         } catch (error) { fail('host_control_failed'); throw error }
@@ -122,7 +124,12 @@ export function installExecutionHooks(
         fail('invalid_robot_response')
         return { kind: 'block', feedback: [{ type: 'text', text: 'Nested robot images violate the program-end image contract' }] }
       }
-      return next()
+      const decision = await next()
+      if (decision.kind === 'accept' && decision.content?.some(block => block.type === 'image')) {
+        fail('invalid_robot_response')
+        return { kind: 'block', feedback: [{ type: 'text', text: 'Nested robot images violate the program-end image contract' }] }
+      }
+      return decision
     }
     if (exec.name !== 'run_code') return next()
     const decision = await next()
@@ -134,10 +141,25 @@ export function installExecutionHooks(
     const refs = images.length ? await scope.attachments.saveImages(images.map(image => ({
       data: pngBytes(image.data), mediaType: image.mimeType, name: image.name,
     }))) : []
+    // Replace only the executor's original content; retain additions from inner waterfalls.
+    const contentKey = (block: (typeof result.content)[number]): string => {
+      if (block.type === 'text') return `text:${block.text}`
+      if (block.type === 'image' && block.attachment?.attachmentId) return JSON.stringify(['image', block.attachment.attachmentId, block.attachment.name ?? ''])
+      return JSON.stringify(block)
+    }
+    const original = new Set(result.content.map(contentKey))
+    const extras = (decision.content ?? []).filter(block => !original.has(contentKey(block)))
+    const seen = new Set<string>()
     return { kind: 'accept', content: [
-      { type: 'text', text: feedbackText(record.cell, result, record.elapsed, images, record.end.image_errors, feedbackStyle(variant)) },
+      { type: 'text' as const, text: feedbackText(record.cell, result, record.elapsed, images, record.end.image_errors, feedbackStyle(variant)) },
       ...refs.map(attachment => ({ type: 'image' as const, attachment })),
-    ], ...decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {} }
+      ...extras,
+    ].filter(block => {
+      const key = contentKey(block)
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    }), ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}) }
   })
   if (gate.ready.mode === 'ptc') {
     scope.on('tools/ptc-dispatch-log', async (_dispatch, next) => dispatchLogContent(await next()))
@@ -161,10 +183,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (!config.sessionId || resolve(config.readyFile) === resolve(config.stateFile)) throw new Error('Invalid launch identity or control paths')
   const capability = process.env[ready.capability_env]
   const controlToken = ready.host_control_token_env ? process.env[ready.host_control_token_env] : undefined
+  const robotToken = process.env.PYRUALEAN_ROBOT_TOKEN
+  if (robotToken !== undefined && (robotToken === capability || robotToken === controlToken || !robotToken.trim())) throw new Error('Robot MCP requires a distinct nonempty credential')
   if (!capability?.trim() || ready.mode === 'ptc' && !controlToken?.trim()) throw new Error('Missing episode capabilities')
   bearerAuthorization(capability)
   const readyWire = JSON.stringify(ready)
-  if (readyWire.includes(capability) || controlToken && readyWire.includes(controlToken)) throw new Error('Readiness contains a capability')
+  if ([capability,controlToken,robotToken].some(secret => secret && readyWire.includes(secret))) throw new Error('Readiness contains a capability')
   if (ctx.sandboxPolicy.defaultMode !== 'workspace-write') throw new Error('PyRUA-Lean requires workspace-write sandbox policy')
 
   const gate = new EpisodeGate(ready)
@@ -189,6 +213,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   persist()
 
   ctx.on('agent/created', async ({ agent, source, signal }) => {
+    const evolution = ready.mode === 'ptc' ? codeEvolutionFor(ctx) : undefined
+    const system1 = ready.mode === 'ptc' ? system1For(ctx) : undefined
+    // A compiler child has its own native structured-output-only policy. Never
+    // install robot transport, credentials or a second EpisodeGate on that child.
+    if (evolution?.ownsChild(agent.id)) return undefined
     if (claimed || source !== 'startup' || agent.session.id !== config.sessionId) {
       throw new Error('PyRUA-Lean owns exactly one fresh Agent')
     }
@@ -203,29 +232,42 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (scopeInitialized) { fail('surface_changed'); throw new Error('Refusing to replay scoped setup') }
       scopeInitialized = true
       scope.tools.restrict({ allow: [] })
+      const repoTools = new Map<string, import('@deepseek-ai/dsh-tools').ToolDefinition>()
+      for (const definition of evolution?.repositoryTools() ?? []) {
+        if (gate.names.includes(definition.name)) throw new Error('Repository tool collides with robot capability')
+        scope.tools.register(definition)
+        repoTools.set(definition.name, scope.tools.get(definition.name, agent)!)
+      }
       if (ready.mode === 'ptc') {
         const runtime = scope.ptcRuntime
         runtimeReport = verifyPtcRuntime(runtime, variant as PtcVariant)
-        const executor = new PtcExecutor(scope, { maxParallelSubCalls: 1 }, () => 1)
+        const executor = new PtcExecutor(evolution?.executionScope(scope) ?? scope, { maxParallelSubCalls: 1 }, () => 1)
         if (spec) {
           const slot = runtime instanceof InterfaceNodePtcRuntime || runtime instanceof DeployedPythonPtcRuntime ? runtime.prelude : null
           if (!slot) throw new Error('Interface variant runtime cannot install its prelude')
           slot.install(spec.language === 'python' ? pythonPrelude(spec.data_mode)
             : typescriptPrelude(interfaceTools(ready), spec.interface === 'injected'))
         }
-        scope.tools.setExecutor(spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor)
+        const robotExecutor = spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor
+        const compiler = evolution?.wrapExecutor(robotExecutor, scope) ?? robotExecutor
+        scope.tools.setExecutor(system1?.wrapExecutor(compiler, {
+          canExecute: () => !gate.denial() && !gate.embodied.terminal && gate.executions < ready.max_executions && gate.admittedGenerations < ready.max_turns,
+          prewriteContext: ready.prompt + '\n' + ready.surface_manifest.api_reference,
+        }) ?? compiler)
       } else if (variant === 'native') {
         runtimeReport = { ...DIRECT_INTERFACE_REPORT, tools: ['finish', 'python'] }
       }
       const verifySurface = (): void => {
-        assertSurface(ready, scope.tools.definitions(agent))
+        const definitions = scope.tools.definitions(agent)
+        for (const owned of repoTools.values()) if (!definitions.includes(owned)) throw new Error('Repository tool changed or disappeared')
+        assertSurface(ready, definitions.filter(tool => repoTools.get(tool.name) !== tool))
         const policy = scope.sandboxPolicy.resolve({ session: agent.session })
         if (policy.mode !== 'workspace-write' || resolve(policy.workspaceRoot) !== workspace || policy.additionalWritableRoots?.length) {
           throw new Error('PyRUA-Lean sandbox policy changed')
         }
       }
       scope.tools.guard(exec => {
-        const denial = gate.admitTool(exec.name, exec.parent !== undefined)
+        const denial = exec.parent !== undefined && repoTools.has(exec.name) ? gate.denial() : gate.admitTool(exec.name, exec.parent !== undefined)
         if (denial) return denial
         try { verifySurface() } catch { fail('surface_changed'); return 'Episode surface or sandbox changed' }
         const transportOpen = iface === 'mcp' ? mcpFiber !== undefined && mcpFiber.uid !== null : robotWire !== undefined && !robotWireClosed
@@ -248,6 +290,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       installExecutionHooks(scope, gate, operation => hostControl(ready, controlToken!, operation), persist, fail, variant)
       scope.on('tools/result', (exec, result) => {
         gate.observe(exec.name, result, exec.arguments)
+        const denied = gate.denial() ?? (gate.embodied.terminal ? gate.embodied.reason ?? 'backend_terminal' : undefined)
+        if (denied) system1?.cancelAdmission(agent.id, denied)
         try { persist() } catch { fail('policy_record_failed') }
         return undefined
       })
@@ -268,6 +312,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const remaining = ready.absolute_deadline_ms - Date.now()
         const fiber = await scope.plugin(McpClient, {
           transport: 'streamable-http', serverName: 'pyrualean', url: ready.mcp_url,
+          ...(robotToken === undefined ? {} : {headers: {Authorization:bearerAuthorization(robotToken)}}),
           failOnStartupError: true, reconnect: { enabled: false },
           toolCallTimeoutMs: Math.min(2_147_483_647, Math.max(1, remaining)),
         })
@@ -276,7 +321,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         closeTransport = () => disposeMcpFiber(fiber)
       } else {
         // Interface v3: the host endpoint is a private transport; only bare-named tools are registered.
-        const opened = await RobotWire.connect(ready.mcp_url, ready.absolute_deadline_ms)
+        const opened = await RobotWire.connect(ready.mcp_url, ready.absolute_deadline_ms, robotToken)
         robotWire = opened
         const definitions = iface === 'native' ? directTools(scope, ready, opened)
           : interfaceTools(ready).map(tool => robotTool(tool, gate, opened))
@@ -284,7 +329,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         closeTransport = async () => { robotWireClosed = true; await opened.close() }
       }
       verifySurface()
-      scope.effect(() => attachOptionalExtensions(ctx, scope, ready, variant, iface, robotWire))
+      scope.effect(() => attachOptionalExtensions(ctx, scope, ready, variant, iface, {hostControlToken:controlToken}))
       scope.effect(() => clock.watch(state => {
         gate.updateClock(state)
         try { persist() } catch { fail('policy_record_failed') }

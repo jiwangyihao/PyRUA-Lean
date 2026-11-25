@@ -9,3 +9,9 @@
         agentPreset: !!js process.env.DSH_PTC_SYSTEM1_PRESET
         failClosed: !!js process.env.DSH_PTC_SYSTEM1_FAIL_CLOSED !== '0'
         policy: !!js process.env.DSH_PTC_SYSTEM1_POLICY || ''
+        observation:
+          mode: !!js process.env.DSH_PTC_SYSTEM1_OBSERVATION || 'vision'
+          resolution: !!js process.env.DSH_PTC_SYSTEM1_RESOLUTION || 'low'
+          format: !!js process.env.DSH_PTC_SYSTEM1_FORMAT || 'image/png'
+        admission:
+          enabled: !!js process.env.DSH_PTC_SYSTEM1_ADMISSION === '1' 

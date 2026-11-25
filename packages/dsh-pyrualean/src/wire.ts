@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { bearerAuthorization } from './credentials.js'
 
 export interface McpCallResult { content?: unknown; structuredContent?: unknown; isError?: boolean }
 interface McpClient {
@@ -8,7 +9,7 @@ interface McpClient {
 }
 interface McpSdk {
   Client: new (info: { name: string; version: string }, options: { capabilities: Record<string, never> }) => McpClient
-  StreamableHTTPClientTransport: new (url: URL) => unknown
+  StreamableHTTPClientTransport: new (url: URL, options?: {requestInit: RequestInit}) => unknown
 }
 
 // The MCP SDK pinned by the official dsh-mcp-client peer; the plugin installs no second copy.
@@ -22,9 +23,13 @@ const sdk = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/d
 export class RobotWire {
   private constructor(private readonly client: McpClient, private readonly deadlineMs: number) {}
 
-  static async connect(url: string, deadlineMs: number): Promise<RobotWire> {
+  static async connect(url: string, deadlineMs: number, robotToken?: string): Promise<RobotWire> {
     const client = new sdk.Client({ name: 'pyrualean-interface-v3', version: '1' }, { capabilities: {} })
-    await client.connect(new sdk.StreamableHTTPClientTransport(new URL(url)))
+    const endpoint = new URL(url)
+    if (!['127.0.0.1', '[::1]'].includes(endpoint.hostname) || endpoint.protocol !== 'http:') throw new Error('RobotWire requires literal loopback HTTP')
+    await client.connect(new sdk.StreamableHTTPClientTransport(endpoint, robotToken === undefined ? undefined : {
+      requestInit: {headers: {Authorization: bearerAuthorization(robotToken)}, redirect:'error'},
+    }))
     return new RobotWire(client, deadlineMs)
   }
 

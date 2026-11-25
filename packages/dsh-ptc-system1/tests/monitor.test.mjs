@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import * as system1Plugin from '../lib/index.js'
 import { SubagentForkSystem1Evaluator, createPtcSystem1Service } from '../lib/index.js'
 
@@ -134,22 +135,25 @@ test('failClosed evaluator crash triggers fallback stop with actualJudgment=fals
   assert.match(summary.stopReason, /provider 503/)
 })
 
-test('SubagentForkSystem1Evaluator passes configurable model/provider/preset to 0.2.2-rc.1 startActivation and real Cordis plugin boots cleanly', async () => {
-  const capturedSpecs = []
+test('built-in evaluator uses configured raw route with no tools or child Agents and records genuine usage', async () => {
+  const captured = []
+  const session = Session.create(SessionId('read-only-evaluator'))
   const ctx = new Context()
   ctx.provide('tools', { register() {} })
   ctx.provide('attachments', { async admitPromptContent(parts) { return parts } })
   ctx.provide('agents', {})
-  ctx.provide('subagents', {
-    async startActivation(spec) {
-      capturedSpecs.push(spec)
-      return {
-        result: Promise.resolve({ stopReason: 'completed', structured: { stop: false, reason: 'Motion matches goal' } }),
-        async dispose() {},
-      }
+  ctx.provide('subagents', { startActivation() { assert.fail('A read-only evaluator must not create a tool-capable Agent') } })
+  ctx.provide('llm', {
+    async prepareCall(config) {
+      return { config, async *stream(options) {
+        captured.push(options)
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'Motion matches goal' }) }
+        yield { type: 'usage', usage: { inputTokens: 15, outputTokens: 7 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
     },
   })
-  const fiber = await ctx.plugin(system1Plugin, { provider: 'fast-provider', model: 'system1-vlm', agentPreset: 's1-vision' })
+  const fiber = await ctx.plugin(system1Plugin, { provider: 'fast-provider', model: 'system1-vlm' })
   const svc = ctx.get('ptcSystem1')
   assert.ok(svc)
   const evaluator = svc.getEvaluator()
@@ -159,14 +163,21 @@ test('SubagentForkSystem1Evaluator passes configurable model/provider/preset to 
     step: { stepIndex: 1, toolName: 'grasp', actionKind: 'grasp', owner: 'pyrualean', args: {}, resultText: 'ok', isError: false, completedAtMs: 1 },
     previousSteps: [],
     monitoredSpec: { owner: 'pyrualean', toolName: 'grasp' },
-    agent: { id: 'root' },
+    agent: { id: session.id, options: {}, model: { current: () => ({ provider: 'parent', model: 'large' }) }, session },
     signal: new AbortController().signal,
     policy: '',
   })
   assert.equal(verdict.stop, false)
-  assert.equal(capturedSpecs.length, 1)
-  assert.equal(capturedSpecs[0].request.agentOptions.provider, 'fast-provider')
-  assert.equal(capturedSpecs[0].request.agentOptions.model, 'system1-vlm')
-  assert.equal(capturedSpecs[0].request.agentPreset, 's1-vision')
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].provider, 'fast-provider')
+  assert.equal(captured[0].model, 'system1-vlm')
+  assert.deepEqual(captured[0].tools, [])
+  assert.equal(captured[0].purpose, 'system1-monitor')
+  const records = session.snapshotEvents()
+  assert.deepEqual(records.map(event => event.type), ['plugin:dsh-ptc-system1/inference-start', 'plugin:dsh-ptc-system1/inference-end'])
+  assert.ok(records.every(event => event.ignorable === true))
+  assert.deepEqual(records[1].data.usage, { inputTokens: 15, outputTokens: 7 })
+  assert.equal(records[1].data.status, 'completed')
+  assert.throws(() => createPtcSystem1Service(ctx, { agentPreset: 'unsafe-composition' }), /provider\/model/)
   await fiber.dispose()
 })

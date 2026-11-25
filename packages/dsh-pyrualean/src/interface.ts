@@ -6,6 +6,7 @@ import type { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import type { ToolBatchInput, ToolBatchResult, ToolDefinition, ToolExecutor, ToolModelInput, ToolPromptSection } from '@deepseek-ai/dsh-tools'
 import type { EpisodeGate, InterfaceTool, RobotReady } from './protocol.js'
 import { isRecord } from './type-guard.js'
+import { rememberActionSnapshot } from './lifecycle.js'
 import type { RobotWire } from './wire.js'
 
 /** Robot values are unconstrained JSON; the API reference documents their shapes. */
@@ -31,6 +32,7 @@ export function robotTool(tool: InterfaceTool, gate: EpisodeGate, wire: RobotWir
       const response = isRecord(result.structuredContent) ? result.structuredContent : undefined
       const declaration = gate.recordRobot(tool.kind, response)
       if (response === undefined) throw new Error('Robot host returned no structured result')
+      rememberActionSnapshot(exec, response)
       if (typeof response.error === 'string') throw new Error(response.error)
       if (tool.kind !== 'finish') return response.value ?? null
       if (declaration) exec.concludeTurn()

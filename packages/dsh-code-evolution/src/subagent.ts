@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AgentOptions } from '@deepseek-ai/dsh-agent'
-import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-subagent'
+import { runReadOnlyFork } from './fork.js'
+export { runReadOnlyFork } from './fork.js'
 import type {
   CodeEvolutionConfig,
   CodeEvolutionDispatcher,
@@ -21,6 +19,12 @@ export const MODULE_EDIT_SCHEMA: ObjectJsonSchema = {
   },
   required: ['source', 'summary'],
   additionalProperties: false,
+}
+
+function currentContext(input: ImplementTaskInput | ImproveTaskInput): string {
+  return [input.streamingContext && 'VISIBLE CURRENT TURN (context only):\n'+input.streamingContext,
+    ...((input.dependencyModules ?? []).map(m => `VALIDATED DEPENDENCY ${m.modulePath}@${m.digest}:\n${m.source}`)),
+    input.lastError && 'Previous validation failed. Correct this specific problem:\n'+input.lastError].filter(Boolean).join('\n\n')
 }
 
 function renderPrimitiveSection(contract: PrimitiveContract | null): string {
@@ -41,6 +45,7 @@ function buildImplementPrompt(input: ImplementTaskInput): string {
     'Reuse lower-layer or same-layer functions from the repository catalog whenever appropriate; NEVER import from higher layers or create circular imports.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE module file source (preserving any existing functions if the module already exists).',
     renderPrimitiveSection(input.primitiveContract),
+    currentContext(input),
     `EXISTING LAYERED REPOSITORY CATALOG:\n${input.catalogSummary}`,
     input.existingModuleSource !== null ? `CURRENT MODULE SOURCE (${input.modulePath}):\n${input.existingModuleSource}` : `NEW MODULE: ${input.modulePath}`,
     `REQUIRED FUNCTION DECLARATION:\n${JSON.stringify(input.declaration, null, 2)}`,
@@ -54,6 +59,8 @@ function buildImprovePrompt(input: ImproveTaskInput): string {
     'Preserve all other unrelated functions in the module unchanged. NEVER import from higher layers or create circular dependencies.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE updated module file source.',
     renderPrimitiveSection(input.primitiveContract),
+    currentContext(input),
+    input.request?.targetSignature ? `Required target signature: ${input.request.targetSignature}` : '',
     `EXISTING LAYERED REPOSITORY CATALOG:\n${input.catalogSummary}`,
     `CURRENT MODULE SOURCE (${input.record.modulePath}, digest=${input.record.digest}):\n${input.record.source}`,
     `IMPROVEMENT GUIDANCE FOR ${input.targetSymbol.id}:\n${input.guidance}`,
@@ -78,53 +85,9 @@ export class SubagentForkDispatcher implements CodeEvolutionDispatcher {
     promptText: string,
     input: { agent: ImplementTaskInput['agent']; signal: AbortSignal },
   ): Promise<SubagentWorkResult> {
-    const childId = `code-evo-${role}-${randomUUID()}`
-    const agentOptions: AgentOptions = {
-      ...(this.config.subagentProvider ? { provider: this.config.subagentProvider } : {}),
-      ...(this.config.subagentModel ? { model: this.config.subagentModel } : {}),
-      ...(this.config.subagentReasoning ? { reasoningEffort: this.config.subagentReasoning } : {}),
-    }
-    const hasOptions = Object.keys(agentOptions).length > 0
-    let activation: Awaited<ReturnType<typeof this.ctx.subagents.startActivation>> | undefined
-    let disposal: Promise<void> | undefined
-    const onAbort = (): void => {
-      if (!activation) return
-      const active = disposal ?? (disposal = activation.dispose())
-      void active.catch(() => {})
-    }
-    try {
-      activation = await this.ctx.subagents.startActivation({
-        provider: 'fork',
-        label,
-        childId: childId as never,
-        delivery: 'caller',
-        signal: input.signal,
-        request: {
-          parent: input.agent,
-          prompt: [{ type: 'text', text: promptText }] as never,
-          maxDepth: 1,
-          outputSchema: MODULE_EDIT_SCHEMA,
-          ...(hasOptions ? { agentOptions } : {}),
-          ...(this.config.subagentPreset ? { agentPreset: this.config.subagentPreset } : {}),
-        },
-      })
-      input.signal.addEventListener('abort', onAbort, { once: true })
-      if (input.signal.aborted) onAbort()
-      const result = await activation.result
-      input.signal.throwIfAborted()
-      if (result.stopReason !== 'completed' || result.structured === undefined) {
-        throw new Error(`Code evolution ${role} failed: ${result.stopReason}${result.diagnostic ? ': ' + result.diagnostic : ''}`)
-      }
-      if (validateJsonSchemaValue(MODULE_EDIT_SCHEMA, result.structured).length) {
-        throw new Error(`Malformed ${role} structured output`)
-      }
-      const out = result.structured as unknown as SubagentWorkResult
-      if (!out.source.trim()) throw new Error(`${role} returned empty module source`)
-      return { source: out.source, summary: out.summary.trim() || `${role} updated module` }
-    } finally {
-      input.signal.removeEventListener('abort', onAbort)
-      if (activation) await (disposal ?? activation.dispose())
-    }
+    const out = await runReadOnlyFork(this.ctx, this.config, {...input, role, label, prompt:promptText, schema:MODULE_EDIT_SCHEMA}) as SubagentWorkResult
+    if (!out.source.trim()) throw new Error(`${role} returned empty module source`)
+    return out
   }
 
   implement(input: ImplementTaskInput): Promise<SubagentWorkResult> {

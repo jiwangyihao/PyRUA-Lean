@@ -42,6 +42,7 @@ from .hosts.common import RpentBackend, stop_all
 from .mcp_server import ArmMcpServer
 from .prompt import _public_members, api_reference, knowledge_text, vla_hidden
 from .robots import ROBOTS, get_adapter
+from .snapshots import SnapshotCache, snapshot_request
 
 PROTOCOL = 'pyrualean-native-ptc-v1'
 READY_SCHEMA = 'pyrualean-robot-service-v1'
@@ -249,6 +250,7 @@ class RobotSurface:
         self.uncertain_effects = False
         self.errors: list[str] = []
         self.cleanup_errors: list[str] = []
+        self._snapshots = SnapshotCache(robo, json_value)
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -310,6 +312,15 @@ class RobotSurface:
                     'rate_limit_pause_started_at_ms': self._pause_started_epoch_ms,
                     'rate_limit_unresolved': self.rate_limit_unresolved}
 
+    def observe_snapshot(self, *, options: Any = None, program: int | None = None,
+                         sequence: int | None = None) -> dict[str, Any]:
+        '''Authenticated host-only cache read, never a Robot/MCP tool call.'''
+        result = self._snapshots.observe(episode_id=self.episode_id,
+                                         terminal=self.episode['terminal'], options=options,
+                                         program=program, sequence=sequence)
+        result['terminal'] = self.episode['terminal']
+        return result
+
     def expire_deadline(self) -> float | None:
         '''Recheck under the same lock as begin/end before committing a timeout.'''
         with self._state:
@@ -364,6 +375,7 @@ class RobotSurface:
         with self._serial:
             pass
         self._cancel_done.wait()
+        self._snapshots.close()
 
     def _backend_terminal(self) -> bool:
         if self.robo._truncated or ('done' in self.properties and self.robo._done):
@@ -454,6 +466,9 @@ class RobotSurface:
                 with self._state:
                     self._active = False
             payload['episode'] = self.episode
+            snapshot = self._snapshots.after_action(record_start, error=payload.get('error'))
+            if snapshot is not None:
+                payload['system1_snapshot'] = snapshot
             self.calls += 1
             if self.out_dir is not None:
                 try:
@@ -485,16 +500,22 @@ class _RateLimitServer(socketserver.ThreadingUnixStreamServer):
         super().__init__(self.address, _RateLimitHandler)
 
     def dispatch(self, peer_pid: int, request: Any) -> dict[str, Any]:
-        if (not isinstance(request, dict) or set(request) != {'episode_id', 'token', 'operation'}
+        if (not isinstance(request, dict)
+                or not {'episode_id', 'token', 'operation'} <= set(request)
                 or request['episode_id'] != self.surface.episode_id
                 or not isinstance(request['token'], str)
                 or not hmac.compare_digest(request['token'].encode(), self.secret.encode())):
             raise ValueError('Unauthorized')
+        if (request['operation'] != 'observe_snapshot'
+                and set(request) != {'episode_id', 'token', 'operation'}):
+            raise ValueError('Invalid control request')
         with self.claim_lock:
             if request['operation'] == 'claim' and self.owner_pid is None:
                 self.owner_pid = peer_pid
             if self.owner_pid != peer_pid:
                 raise ValueError('Unauthorized')
+        if request['operation'] == 'observe_snapshot':
+            return snapshot_request(self.surface, request)
         return self.surface.rate_limit_control(request['operation'])
 
 

@@ -4,15 +4,42 @@ import { interfaceTools } from './protocol.js'
 import type { RobotReady, SurfaceInterfaceName } from './protocol.js'
 import { INTERFACE_VARIANTS, isInterfaceVariant } from './variants.js'
 import type { SdkVariant } from './variants.js'
-import type { RobotWire } from './wire.js'
+import { actionSnapshot, completedProgram, hostControl, rememberActionSnapshot, snapshotOptions } from './lifecycle.js'
+import type { ObservationSnapshot, SnapshotIdentity, SnapshotOptions } from './lifecycle.js'
+import { isRecord } from './type-guard.js'
 
-/** Read-only robot inspection methods excluded from System 1 action monitoring by default. */
-export const READ_ONLY_ROBOT_METHODS: ReadonlySet<string> = new Set([
-  'state', 'get_state', 'observe', 'rgbd', 'rgb', 'depth', 'camera', 'cameras',
-  'point', 'points', 'detect', 'segment', 'task', 'info', 'status', 'screenshot', 'artifact',
-])
+interface CaptureContext {
+  exec: { token: symbol }
+  result: unknown
+  signal: AbortSignal
+}
+interface Observation {
+  state?: unknown
+  images?: ObservationSnapshot['images']
+  note?: string
+  captureError?: string
+  terminal?: boolean
+  program?: number
+  sequence?: number
+}
+
+function capturedAction({ exec, result }: Pick<CaptureContext, 'exec' | 'result'>): SnapshotIdentity | undefined {
+  if (actionSnapshot(exec)) return actionSnapshot(exec)
+  if (isRecord(result)) {
+    if (isRecord(result.value)) rememberActionSnapshot(exec, result.value.structuredContent)
+    if (!actionSnapshot(exec) && Array.isArray(result.content)) {
+      for (const block of result.content) {
+        if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue
+        try { rememberActionSnapshot(exec, JSON.parse(block.text)) } catch { /* Non-JSON tool text is not action evidence. */ }
+      }
+    }
+  }
+  return actionSnapshot(exec)
+}
 
 interface OptionalSystem1Service {
+  readonly config?: { observation?: SnapshotOptions; failClosed?: boolean; rootToolName?: string }
+  registerObservationProvider?(owner: string, capture: (signal: AbortSignal) => Promise<Observation>): () => void
   registerMonitoredActions(
     owner: string,
     specs: ReadonlyArray<{
@@ -20,7 +47,8 @@ interface OptionalSystem1Service {
       actionKind?: string
       description?: string
       match?: (args: Record<string, unknown>) => boolean
-      captureObservation?: (ctx: { signal: AbortSignal }) => Promise<{ state?: unknown } | undefined>
+      isAction?: (ctx: CaptureContext) => boolean
+      captureObservation?: (ctx: CaptureContext) => Promise<Observation | undefined>
     }>,
   ): () => void
 }
@@ -47,32 +75,83 @@ export function attachOptionalExtensions(
   ready: RobotReady,
   variant: SdkVariant | null,
   iface: SurfaceInterfaceName,
-  robotWire?: RobotWire,
+  options: { hostControlToken?: string } = {},
 ): () => void {
   const disposers: Array<() => void> = []
 
   const system1 = (ctx.get('ptcSystem1' as never) ?? scope.get('ptcSystem1' as never)) as OptionalSystem1Service | undefined
   if (system1 && typeof system1.registerMonitoredActions === 'function' && ready.mode === 'ptc') {
-    const captureObservation = robotWire
-      ? async ({ signal }: { signal: AbortSignal }) => {
-          try {
-            const reply = await robotWire.call('robot_call', { method: 'state', args: [], kwargs: {} }, signal)
-            const structured = reply.structuredContent as { value?: unknown } | undefined
-            return structured && 'value' in structured ? { state: structured.value } : undefined
-          } catch {
-            return undefined
-          }
+    const captureOptions = snapshotOptions(system1.config?.observation)
+    const rootTool = system1.config?.rootToolName ?? 'run_code'
+    const token = options.hostControlToken ?? ''
+    const requestSnapshot = (signal: AbortSignal, identity?: SnapshotIdentity) => hostControl(ready, token, 'observe_snapshot', {
+      signal, options: captureOptions, ...identity,
+    })
+    const capture = async (signal: AbortSignal, identity?: SnapshotIdentity, expectedProgram?: number): Promise<Observation> => {
+      try {
+        const snapshot = await requestSnapshot(signal, identity)
+        if (expectedProgram !== undefined && snapshot.program !== expectedProgram) {
+          throw new Error(`Final snapshot program ${snapshot.program} does not match completed program ${expectedProgram}`)
         }
-      : undefined
+        const missing = snapshot.state === undefined || snapshot.state === null || captureOptions.mode === 'vision'
+          && (!snapshot.images.length || snapshot.images.length !== snapshot.configured_cameras.length)
+        const diagnostic = snapshot.note || (missing ? 'System 1 snapshot is missing state or configured camera images' : undefined)
+        return {
+          ...(snapshot.state === undefined ? {} : { state: snapshot.state }),
+          images: snapshot.images, terminal: snapshot.terminal,
+          program: snapshot.program, sequence: snapshot.sequence,
+          ...(snapshot.note ? { note: snapshot.note } : {}),
+          ...(diagnostic ? { captureError: diagnostic, note: diagnostic } : {}),
+        }
+      } catch (error) {
+        const diagnostic = `System 1 observation capture failed: ${error instanceof Error ? error.message : String(error)}`
+        return { note: diagnostic, captureError: diagnostic }
+      }
+    }
+    const captureObservation = (context: CaptureContext): Promise<Observation> => {
+      const identity = capturedAction(context)
+      if (!identity) return Promise.resolve({ note: 'Missing host action snapshot identity', captureError: 'Missing host action snapshot identity' })
+      return capture(context.signal, identity)
+    }
+    const isAction = (context: CaptureContext): boolean => capturedAction(context) !== undefined
+    const diagnostics = new WeakMap<symbol, string>()
+    // Opt in before the first action. Pending initial frames are expected; transport/negotiation failures are not.
+    disposers.push(scope.on('tools/execute', async (exec, next) => {
+      if (exec.name === rootTool && exec.parent === undefined) {
+        try { await requestSnapshot(exec.signal) }
+        catch (error) {
+          const diagnostic = `System 1 snapshot initialization failed: ${error instanceof Error ? error.message : String(error)}`
+          diagnostics.set(exec.token, diagnostic)
+          if (system1.config?.failClosed !== false) throw new Error(diagnostic)
+        }
+      }
+      return next()
+    }))
+    disposers.push(scope.on('tools/post-execute', async (exec, result, next) => {
+      const decision = await next()
+      const diagnostic = diagnostics.get(exec.token)
+      if (!diagnostic || decision.kind !== 'accept') return decision
+      diagnostics.delete(exec.token)
+      return { kind: 'accept', content: [...(decision.content ?? result.content), { type: 'text', text: `[System 1 Observation]\n${diagnostic}` }],
+        ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}) }
+    }))
+    if (system1.registerObservationProvider) disposers.push(system1.registerObservationProvider('pyrualean-episode', signal => {
+      const expectedProgram = completedProgram(ready)
+      if (expectedProgram === undefined) {
+        const diagnostic = 'No completed host program is available for final observation'
+        return Promise.resolve({ note: diagnostic, captureError: diagnostic })
+      }
+      return capture(signal, undefined, expectedProgram)
+    }))
 
     if (iface === 'registered' || iface === 'injected') {
       const actionSpecs = interfaceTools(ready)
-        .filter(tool => tool.kind === 'method' && !READ_ONLY_ROBOT_METHODS.has(tool.name))
+        .filter(tool => tool.kind === 'method')
         .map(tool => ({
           toolName: tool.name,
           actionKind: 'robot_action',
           description: tool.description || tool.signature,
-          ...(captureObservation ? { captureObservation } : {}),
+          isAction, captureObservation,
         }))
       if (actionSpecs.length) {
         disposers.push(system1.registerMonitoredActions('pyrualean-episode', actionSpecs))
@@ -84,8 +163,8 @@ export function attachOptionalExtensions(
             toolName: 'mcp__pyrualean__robot_call',
             actionKind: 'robot_action',
             description: 'Robot primitive invocation via MCP robot_call',
-            match: args => typeof args.method === 'string' && !READ_ONLY_ROBOT_METHODS.has(args.method),
-            ...(captureObservation ? { captureObservation } : {}),
+            match: args => typeof args.method === 'string',
+            isAction, captureObservation,
           },
         ]),
       )
@@ -100,9 +179,14 @@ export function attachOptionalExtensions(
       : 'typescript'
     const tools = iface === 'registered' || iface === 'injected' ? interfaceTools(ready) : []
     const globalName = spec?.interface === 'injected' ? 'robo' : variant === 'adapter' ? 'robot' : 'tools'
-    const declarationText = spec?.interface === 'injected' && tools.length
-      ? injectedSdkText(tools)
-      : ready.surface_manifest.api_reference
+    const registered = spec?.interface === 'registered'
+    const declarationText = registered
+      ? [
+          'Call every registered member as await tools.<name>({...}) with exactly one JSON object of named parameters. Pass {} for no arguments, including property reads. Do not use positional arguments.',
+          'Registered members and argument schemas:',
+          ...tools.map(tool => JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.input_schema })),
+        ].join('\n')
+      : spec?.interface === 'injected' && tools.length ? injectedSdkText(tools) : ready.surface_manifest.api_reference
     const toolNames = tools.length
       ? tools.map(t => t.name)
       : ready.surface_manifest.tools.map(t => t.name)
@@ -112,7 +196,7 @@ export function attachOptionalExtensions(
         language,
         globalName,
         declarationText,
-        apiReference: ready.surface_manifest.api_reference,
+        ...(!registered && { apiReference: ready.surface_manifest.api_reference }),
         toolNames,
       }),
     )

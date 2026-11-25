@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { MAX_REASON_CHARS } from './types.js'
+import { withAbort } from './inference.js'
 import type {
   MonitoredActionSpec,
   PtcSystem1Service,
@@ -29,6 +30,12 @@ function extractResultText(result: Readonly<ToolExecutionResult>): string {
     .join('\n')
 }
 
+function contentKey(block: ContentBlock): string {
+  if (block.type === 'text') return `text:${block.text}`
+  if (block.type === 'image' && block.attachment?.attachmentId) return JSON.stringify(['image', block.attachment.attachmentId, block.attachment.name ?? ''])
+  return JSON.stringify(block)
+}
+
 /**
  * Owns async System 1 evaluations for a single root `run_code` invocation.
  * Step judgments run concurrently with subsequent program steps; the first
@@ -41,7 +48,8 @@ export class RunMonitorScope {
   readonly steps: System1ActionStep[] = []
   readonly verdicts: System1Verdict[] = []
   readonly errors: string[] = []
-  private readonly inFlight: Promise<void>[] = []
+  private readonly inFlight = new Set<Promise<void>>()
+  private readonly recordedCalls = new Set<symbol>()
   private readonly evalAbort = new AbortController()
   private settled = false
   stopLatched = false
@@ -67,16 +75,31 @@ export class RunMonitorScope {
     this.stopReason = verdict.reason
     this.stopActualJudgment = verdict.actualJudgment
     if (observation) this.latestStopObservation = observation
-    this.abortController.abort(new System1StopError(verdict))
+    this.service.cancelAdmission?.(this.agent.id, verdict.reason)
+    const reason = new System1StopError(verdict)
+    this.abortController.abort(reason)
+    this.evalAbort.abort(reason)
   }
 
-  recordStepAndEvaluate(
+  private fallbackStop(stepIndex: number, toolName: string, message: string, observation?: System1Observation, evaluator = 'observation-capture'): void {
+    if (!this.service.config.failClosed || this.stopLatched || this.parentSignal.aborted) return
+    const verdict: System1Verdict = {
+      stepIndex, toolName, stop: true, replan: true,
+      reason: `System 1 monitor fallback stop: ${message}`.slice(0, MAX_REASON_CHARS),
+      actualJudgment: false, evaluator,
+    }
+    this.verdicts.push(verdict)
+    this.latchStop(verdict, observation)
+  }
+
+  async recordStepAndEvaluate(
     spec: MonitoredActionSpec,
     exec: ToolRunContext,
     args: Record<string, unknown>,
     result: Readonly<ToolExecutionResult>,
-  ): void {
-    if (this.settled || this.stopLatched) return
+  ): Promise<void> {
+    if (this.settled || this.stopLatched || this.parentSignal.aborted || this.recordedCalls.has(exec.token)) return
+    this.recordedCalls.add(exec.token)
     const stepIndex = this.steps.length + 1
     const previousSteps = [...this.steps]
     const baseStep: System1ActionStep = {
@@ -96,21 +119,35 @@ export class RunMonitorScope {
       this.evalAbort.signal,
       AbortSignal.timeout(this.service.config.evaluateTimeoutMs),
     ])
-    const task = (async () => {
-      let observation: System1Observation | undefined
-      if (spec.captureObservation) {
-        try {
-          observation = await spec.captureObservation({ exec, toolName: exec.name, args, result, signal: evalSignal })
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error)
-          this.errors.push(`Observation capture failed at step ${stepIndex}: ${msg}`)
-        }
-      }
-      const stepWithObs: System1ActionStep = observation ? { ...baseStep, observation } : baseStep
-      this.steps[stepIndex - 1] = stepWithObs
-      const evaluator = this.service.getEvaluator()
+    let observation: System1Observation | undefined
+    if (spec.captureObservation) {
       try {
-        const raw = await evaluator.evaluate({
+        evalSignal.throwIfAborted()
+        observation = await withAbort(spec.captureObservation({ exec, toolName: exec.name, args, result, signal: evalSignal }), evalSignal)
+        if (!observation) observation = { note: 'Observation capture returned no evidence', captureError: 'Observation capture returned no evidence' }
+      } catch (error) {
+        if (this.parentSignal.aborted || this.evalAbort.signal.aborted) return
+        const diagnostic = error instanceof Error ? error.message : String(error)
+        observation = { note: diagnostic, captureError: diagnostic }
+      }
+    }
+    const stepWithObs: System1ActionStep = observation ? { ...baseStep, observation } : baseStep
+    this.steps[stepIndex - 1] = stepWithObs
+    if (observation?.captureError) {
+      this.errors.push(`Observation capture failed at step ${stepIndex}: ${observation.captureError}`)
+      this.fallbackStop(stepIndex, exec.name, observation.captureError, observation)
+    }
+    if (this.stopLatched || this.parentSignal.aborted || this.evalAbort.signal.aborted) return
+    // Capture is ordered with action completion; only inference overlaps the next primitive.
+    while (this.inFlight.size >= this.service.config.maxInFlight) {
+      await Promise.race(this.inFlight)
+      if (this.stopLatched || this.parentSignal.aborted || this.evalAbort.signal.aborted) return
+    }
+    const evaluator = this.service.getEvaluator()
+    const task = (async () => {
+      try {
+        evalSignal.throwIfAborted()
+        const raw = await withAbort(evaluator.evaluate({
           runId: this.runId,
           step: stepWithObs,
           previousSteps,
@@ -118,50 +155,32 @@ export class RunMonitorScope {
           agent: this.agent,
           signal: evalSignal,
           policy: this.service.config.policy,
-        })
-        const verdict: System1Verdict = {
-          ...raw,
-          stepIndex,
-          toolName: exec.name,
-          evaluator: evaluator.name,
-        }
+        }), evalSignal)
+        if (this.stopLatched || this.parentSignal.aborted || this.evalAbort.signal.aborted) return
+        const verdict: System1Verdict = { ...raw, stepIndex, toolName: exec.name, evaluator: evaluator.name }
         this.verdicts.push(verdict)
-        if (verdict.stop) {
-          this.latchStop(verdict, observation)
-        }
+        if (verdict.stop) this.latchStop(verdict, observation)
       } catch (error) {
-        if (this.parentSignal.aborted) return
+        if (this.parentSignal.aborted || this.evalAbort.signal.aborted) return
         const msg = error instanceof Error ? error.message : String(error)
         this.errors.push(`System 1 evaluation failed at step ${stepIndex} (${exec.name}): ${msg}`)
-        if (this.service.config.failClosed) {
-          const fallback: System1Verdict = {
-            stepIndex,
-            toolName: exec.name,
-            stop: true,
-            replan: true,
-            reason: `System 1 monitor fallback stop: ${msg}`.slice(0, MAX_REASON_CHARS),
-            actualJudgment: false,
-            evaluator: evaluator.name,
-          }
-          this.verdicts.push(fallback)
-          this.latchStop(fallback, observation)
-        }
+        this.fallbackStop(stepIndex, exec.name, msg, observation, evaluator.name)
       }
     })()
-    this.inFlight.push(task)
+    this.inFlight.add(task)
+    void task.finally(() => this.inFlight.delete(task))
   }
 
   async settle(): Promise<System1RunSummary> {
     if (!this.settled) {
       this.settled = true
-      for (let i = 0; i < this.inFlight.length; i++) {
-        await this.inFlight[i]
-      }
+      while (this.inFlight.size) await Promise.all(this.inFlight)
     }
     return this.summary()
   }
 
   cancelPending(): void {
+    this.service.cancelAdmission?.(this.agent.id, 'System 1 monitor scope disposed')
     this.evalAbort.abort(new Error('System 1 monitor scope disposed'))
   }
 
@@ -193,6 +212,8 @@ export class RunMonitorScope {
     if (this.latestStopObservation?.state !== undefined) {
       lines.push(`latest_observation: ${JSON.stringify(this.latestStopObservation.state)}`)
     }
+    if (this.latestStopObservation?.note) lines.push(`observation_note: ${this.latestStopObservation.note}`)
+    for (const error of this.errors) lines.push(`diagnostic: ${error}`)
     return lines.join('\n')
   }
 }
@@ -245,44 +266,59 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service):
 
   const offPostExecute = scope.on('tools/post-execute', async (exec, result, next) => {
     if (exec.parent !== undefined && exec.agent) {
+      const decision = await next()
       const run = activeRuns.get(exec.agent.id)
-      if (run && !run.stopLatched) {
+      if (decision.kind === 'accept' && run && !run.stopLatched) {
         const args = (exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
           ? exec.arguments
           : {}) as Record<string, unknown>
         const spec = service.matchAction(exec.name, args)
-        if (spec) {
-          run.recordStepAndEvaluate(spec, exec as unknown as ToolRunContext, args, result)
+        const context = { exec: exec as ToolRunContext, toolName: exec.name, args, result, signal: exec.signal }
+        if (spec && (!spec.isAction || spec.isAction(context))) {
+          await run.recordStepAndEvaluate(spec, exec as ToolRunContext, args, result)
         }
       }
-      return next()
+      return decision
     }
     if (exec.name !== rootTool || exec.parent !== undefined) return next()
     const decision = await next()
     const run = runsByToken.get(exec.token)
     if (!run || decision.kind !== 'accept') return decision
     runsByToken.delete(exec.token)
-    const blockText = run.formatFeedbackBlock()
-    if (!blockText) return decision
-    const extraBlocks: ContentBlock[] = [{ type: 'text', text: blockText }]
+    const extraBlocks: ContentBlock[] = []
     const stopImages = run.latestStopObservation?.images ?? []
     if (run.stopLatched && stopImages.length) {
-      const admitted = await scope.attachments.admitPromptContent(
-        stopImages.map(image => ({
-          type: 'image' as const,
-          data: image.data,
-          mediaType: image.mimeType,
-          ...(image.name ? { name: image.name } : {}),
-        })),
-      )
-      for (const part of admitted) {
-        if (part.type === 'image') extraBlocks.push(part as unknown as ContentBlock)
+      try {
+        const admitted = await scope.attachments.admitPromptContent(
+          stopImages.map(image => ({
+            type: 'image' as const,
+            data: image.data,
+            mediaType: image.mimeType,
+            ...(image.name ? { name: image.name } : {}),
+          })),
+        )
+        for (const part of admitted) {
+          if (part.type === 'image') extraBlocks.push(part as unknown as ContentBlock)
+        }
+      } catch (error) {
+        const diagnostic = `Stopped-step image delivery failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, MAX_REASON_CHARS)
+        run.errors.push(diagnostic)
+        if (exec.agent) service.recordRunSummary(exec.agent.id, run.summary())
       }
     }
+    const blockText = run.formatFeedbackBlock()
+    if (!blockText) return decision
+    extraBlocks.unshift({ type: 'text', text: blockText })
     const baseContent = decision.content ?? result.content
+    const seen = new Set(baseContent.map(contentKey))
     return {
       kind: 'accept',
-      content: [...baseContent, ...extraBlocks],
+      content: [...baseContent, ...extraBlocks.filter(block => {
+        const key = contentKey(block)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })],
       ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
     }
   })

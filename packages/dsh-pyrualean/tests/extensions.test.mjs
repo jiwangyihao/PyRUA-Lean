@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { attachOptionalExtensions } from '../lib/extensions.js'
+import { rememberActionSnapshot } from '../lib/lifecycle.js'
 
 const READY = {
   schema: 'pyrualean-dsh-ready-v2',
@@ -46,12 +47,13 @@ test('attachOptionalExtensions is a clean no-op when optional plugins are absent
   dispose()
 })
 
-test('attachOptionalExtensions declares mutating robot actions to ptcSystem1 and robo contract to codeEvolution', () => {
+test('attachOptionalExtensions declares host-marked robot actions and the robo contract', () => {
   const system1Calls = []
   const evoCalls = []
   let system1Disposed = false
   let evoDisposed = false
   const ctx = {
+    on() { return () => {} },
     get(key) {
       if (key === 'ptcSystem1') {
         return {
@@ -75,8 +77,14 @@ test('attachOptionalExtensions declares mutating robot actions to ptcSystem1 and
   const dispose = attachOptionalExtensions(ctx, ctx, READY, 'inj-ts', 'injected')
   assert.equal(system1Calls.length, 1)
   assert.equal(system1Calls[0].owner, 'pyrualean-episode')
-  // Only mutating action methods (`move_to`, `grasp`) are declared — `state` and `finish` excluded.
-  assert.deepEqual(system1Calls[0].specs.map(s => s.toolName), ['move_to', 'grasp'])
+  // Registration is broad; the host ledger marker, not method-name guesses, decides which calls acted.
+  assert.deepEqual(system1Calls[0].specs.map(s => s.toolName), ['move_to', 'grasp', 'state'])
+  const method = system1Calls[0].specs[0]
+  const exec = { token: Symbol('move') }
+  const context = { exec, result: { value: {} }, signal: new AbortController().signal }
+  assert.equal(method.isAction(context), false)
+  rememberActionSnapshot(exec, { system1_snapshot: { program: 1, sequence: 1 } })
+  assert.equal(method.isAction(context), true)
 
   assert.equal(evoCalls.length, 1)
   assert.equal(evoCalls[0].owner, 'pyrualean-episode')
@@ -88,4 +96,16 @@ test('attachOptionalExtensions declares mutating robot actions to ptcSystem1 and
   dispose()
   assert.equal(system1Disposed, true)
   assert.equal(evoDisposed, true)
+})
+
+for (const variant of ['reg-ts', 'reg-py-json']) test(`${variant} fork contract uses the registered schemas, not the positional robot API`, () => {
+  let contract
+  const ctx = { get: key => key === 'codeEvolution' ? { registerPrimitiveContract(c) { contract = c; return () => {} } } : undefined }
+  const ready = { ...READY, surface_manifest: { ...READY.surface_manifest, interface: { ...READY.surface_manifest.interface, name: 'registered' } } }
+  attachOptionalExtensions(ctx, ctx, ready, variant, 'registered')()
+  assert.equal(contract.globalName, 'tools')
+  assert.equal(contract.apiReference, undefined)
+  const entries = contract.declarationText.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+  for (const tool of ready.surface_manifest.interface.tools) assert.deepEqual(entries.find(entry => entry.name === tool.name)?.parameters, tool.input_schema)
+  assert.match(contract.declarationText, /one JSON object/)
 })

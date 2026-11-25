@@ -6,8 +6,16 @@ Model-agnostic **System 1** execution-time monitor and early-stop guard for offi
 
 - **Zero domain coupling**: `dsh-ptc-system1` hardcodes no robot primitives and adds zero model-visible tools.
 - **Declarative primitive registration**: Domain plugins (such as `dsh-pyrualean`) declare which PTC sub-calls should be monitored via `ctx.ptcSystem1.registerMonitoredActions(owner, specs)`, with optional `match(args)` filters and `captureObservation(...)` hooks.
-- **Model-agnostic System 1 backend**: Defaults to `SubagentForkSystem1Evaluator` (configurable `provider`, `model`, `reasoningEffort`, `agentPreset` — supports JEV or any fast System 1 model), or replace via `ctx.ptcSystem1.setEvaluator(...)`.
+- **Model selection**: the built-in evaluator uses the DSH LLM service with no tools. Choose its provider/model or install a custom evaluator with `setEvaluator`. The raw route rejects an explicit agent preset, which could compose executable tools.
 - **Non-blocking step evaluation + immediate early stop**:
   - Hooks `tools/execute` on `run_code` to fuse a run-local `AbortController` into `exec.signal`.
   - Hooks `tools/post-execute` on nested calls (`exec.parent !== undefined`) matching declared primitives to dispatch System 1 asynchronously.
   - On `stop: true` (or fail-closed error, recorded with `actualJudgment: false`), synchronously blocks further sub-calls in `tools/pre-execute`, hard-aborts the running PTC program, drains all started System 1 evaluations, and appends `[System 1 Monitor]` evidence (plus latest observation images when captured) to `run_code` feedback.
+
+## Observation and continuation admission
+
+`DSH_PTC_SYSTEM1_OBSERVATION=vision` enables private, PID/token-authenticated action snapshots on PTC hosts. Images are named, ordered, bounded, and tied to a completed action rather than whichever camera frame is latest. `text` mode retrieves state without reading cameras. Configure cameras, resolution, format, quality and capture timeout under `observation`; missing evidence yields a diagnostic and follows `failClosed`, never a fabricated image. Snapshots do not consume a robot action, drain `show()`, or appear as nested PTC images. Normal program-end feedback and stop feedback coexist.
+
+`DSH_PTC_SYSTEM1_ADMISSION=1` also enables read-only prewriting during eligible programs. The prewriter returns source and its assumptions, not an executable tool call. Only after normal program end, using actual post-state and images, can a separate positive verdict enqueue the candidate through the same serial executor. Stop, finish, failure, terminal state, stale identity, budget expiry or cancellation discards outstanding work. The default is one chained candidate. A physical effect already accepted by a backend cannot be rolled back; the host waits for the program-end drain. Disabling admission preserves the single-program schedule.
+
+Auxiliary records retain attribution, latency and reported provider usage. Missing usage or an unknown price is not zero. Accepted candidates are host-originated continuations with explicit records and normal program accounting, never fabricated assistant messages. The built-in evaluator and prewriter cannot call tools, access the workspace or publish pending functions.

@@ -1,12 +1,8 @@
-import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AgentOptions } from '@deepseek-ai/dsh-agent'
-import type { AdmittedPromptContentPart } from '@deepseek-ai/dsh-attachment'
-import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-subagent'
 import { MAX_REASON_CHARS } from './types.js'
-import type { System1Config, System1EvaluateInput, System1Evaluator, System1Verdict } from './types.js'
+import type { System1AdmissionInput, System1AdmissionVerdict, System1Config, System1EvaluateInput, System1Evaluator, System1Verdict } from './types.js'
+import { inferSystem1Json } from './inference.js'
 
 export const SYSTEM1_VERDICT_SCHEMA: ObjectJsonSchema = {
   type: 'object',
@@ -73,6 +69,7 @@ function buildSystem1Prompt(input: System1EvaluateInput): string {
     observationState: input.step.observation?.state,
     observationNote: input.step.observation?.note,
   }
+  const images = input.step.observation?.images ?? []
   return [
     'You are the asynchronous System 1 execution monitor.',
     `Inspect step #${input.step.stepIndex} (${input.step.toolName}${semantics}) executed inside a running PTC program.`,
@@ -81,81 +78,72 @@ function buildSystem1Prompt(input: System1EvaluateInput): string {
     policy,
     `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`,
     `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
+    images.length ? `Attached camera views (in order): ${images.map((image, index) => image.name ?? `unnamed camera ${index + 1}`).join(', ')}` : 'No camera images are attached.',
   ].filter(Boolean).join('\n\n')
 }
 
-/**
- * Model-agnostic System 1 evaluator using DSH's native fork subagent activation.
- * Supports JEV or any other configured provider/model/preset via config.
- */
+export const SYSTEM1_ADMISSION_SCHEMA: ObjectJsonSchema = {
+  type: 'object',
+  properties: {
+    admit: { type: 'boolean', description: 'Permit this exact candidate only if its assumptions agree with current evidence and it is safe to execute.' },
+    reason: { type: 'string', description: `Non-empty, evidence-grounded explanation of at most ${MAX_REASON_CHARS} characters.` },
+  },
+  required: ['admit', 'reason'],
+  additionalProperties: false,
+}
+
+export function normalizeAdmissionVerdict(raw: unknown, evaluator: string, latencyMs: number): System1AdmissionVerdict {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('System 1 admission must be a JSON object')
+  const value = raw as { admit?: unknown; reason?: unknown }
+  if (typeof value.admit !== 'boolean' || typeof value.reason !== 'string' || !value.reason.trim()
+    || value.reason.length > MAX_REASON_CHARS) throw new Error('Malformed System 1 admission verdict')
+  return { admit: value.admit, reason: value.reason.trim(), actualJudgment: true, evaluator, latencyMs }
+}
+
+/** The public evaluator uses one-shot inference, not a tool-capable child Agent. */
 export class SubagentForkSystem1Evaluator implements System1Evaluator {
-  readonly name = 'subagent-fork-system1'
+  readonly name = 'read-only-system1'
 
   constructor(
     private readonly ctx: Context,
     private readonly config: System1Config = {},
-  ) {}
+  ) {
+    if (config.agentPreset) throw new Error('Read-only System 1 inference cannot mount agentPreset; configure provider/model instead')
+  }
 
   async evaluate(input: System1EvaluateInput): Promise<Omit<System1Verdict, 'stepIndex' | 'toolName' | 'evaluator'>> {
-    const childId = `system1-${randomUUID()}`
-    const promptText = buildSystem1Prompt(input)
-    let imageParts: AdmittedPromptContentPart[] = []
-    const rawImages = input.step.observation?.images ?? []
-    if (rawImages.length) {
-      imageParts = await this.ctx.attachments.admitPromptContent(
-        rawImages.map(image => ({
-          type: 'image' as const,
-          data: image.data,
-          mediaType: image.mimeType,
-          ...(image.name ? { name: image.name } : {}),
-        })),
-      )
-    }
-    const prompt = [{ type: 'text' as const, text: promptText }, ...imageParts]
-    const agentOptions: AgentOptions = {
-      ...(this.config.provider ? { provider: this.config.provider } : {}),
-      ...(this.config.model ? { model: this.config.model } : {}),
-      ...(this.config.reasoningEffort ? { reasoningEffort: this.config.reasoningEffort } : {}),
-      ...(this.config.maxTokens !== undefined ? { maxTokens: this.config.maxTokens } : {}),
-    }
-    const hasAgentOptions = Object.keys(agentOptions).length > 0
-    let activation: Awaited<ReturnType<typeof this.ctx.subagents.startActivation>> | undefined
-    let disposal: Promise<void> | undefined
-    const onAbort = (): void => {
-      if (!activation) return
-      const active = disposal ?? (disposal = activation.dispose())
-      void active.catch(() => {})
-    }
-    try {
-      activation = await this.ctx.subagents.startActivation({
-        provider: 'fork',
-        label: `system1: step ${input.step.stepIndex} (${input.step.toolName})`,
-        childId: childId as never,
-        delivery: 'caller',
-        signal: input.signal,
-        request: {
-          parent: input.agent,
-          prompt: prompt as never,
-          maxDepth: 1,
-          outputSchema: SYSTEM1_VERDICT_SCHEMA,
-          ...(hasAgentOptions ? { agentOptions } : {}),
-          ...(this.config.agentPreset ? { agentPreset: this.config.agentPreset } : {}),
-        },
-      })
-      input.signal.addEventListener('abort', onAbort, { once: true })
-      if (input.signal.aborted) onAbort()
-      const result = await activation.result
-      input.signal.throwIfAborted()
-      if (result.stopReason !== 'completed' || result.structured === undefined) {
-        throw new Error(`System 1 evaluation ended with ${result.stopReason}${result.diagnostic ? ': ' + result.diagnostic : ''}`)
-      }
-      if (validateJsonSchemaValue(SYSTEM1_VERDICT_SCHEMA, result.structured).length) {
-        throw new Error('Malformed System 1 structured verdict')
-      }
-      return normalizeVerdict(result.structured, { actualJudgment: true, model: this.config.model })
-    } finally {
-      input.signal.removeEventListener('abort', onAbort)
-      if (activation) await (disposal ?? activation.dispose())
-    }
+    const raw = await inferSystem1Json(this.ctx, {
+      agent: input.agent, runId: input.runId, purpose: 'system1-monitor',
+      prompt: buildSystem1Prompt(input), images: input.step.observation?.images,
+      schema: SYSTEM1_VERDICT_SCHEMA,
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.evaluateTimeoutMs ?? 60_000)]),
+      options: this.config, pricing: this.config.pricing,
+    })
+    return normalizeVerdict(raw, { actualJudgment: true, model: this.config.model })
+  }
+
+  async evaluateAdmission(input: System1AdmissionInput): Promise<System1AdmissionVerdict> {
+    const started = performance.now()
+    const views = input.actualPostState.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
+    const prompt = [
+      'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
+      'Compare its explicit assumptions with the preceding program outcome and actual post-state, including every attached image.',
+      'Admit only if the exact code remains appropriate and safe. Reject missing, stale, contradictory or terminal evidence; explain how to replan.',
+      `OPERATOR POLICY:\n${input.policy}`,
+      `CANDIDATE CODE:\n${input.candidateCode}`,
+      `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
+      `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
+        stepIndex: step.stepIndex, toolName: step.toolName, isError: step.isError, resultText: step.resultText.slice(0, 2000),
+      })) })}`,
+      `ACTUAL POST STATE:\n${JSON.stringify({ ...input.actualPostState, images: undefined })}`,
+      views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
+    ].join('\n\n')
+    const raw = await inferSystem1Json(this.ctx, {
+      agent: input.agent, runId: input.runId, purpose: 'system1-admission', prompt,
+      images: input.actualPostState.images, schema: SYSTEM1_ADMISSION_SCHEMA,
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.admission?.evaluateTimeoutMs ?? 2000)]),
+      options: this.config, pricing: this.config.pricing,
+    })
+    return normalizeAdmissionVerdict(raw, this.name, performance.now() - started)
   }
 }

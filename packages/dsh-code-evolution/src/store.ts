@@ -1,20 +1,80 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, open, readdir, readFile, realpath, rename } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { indexModule, sha256, validateModuleSyntax } from './indexer.js'
+import { durableWrite, syncDirectory, withRepositoryLock } from './store-transaction.js'
 import { DEFAULT_LAYERS } from './types.js'
 import type { FunctionSymbol, ModuleRecord, RepoLanguage } from './types.js'
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 const AUDIT_DIR = '.evolution-audit'
+const JOURNAL = '.evolution-transaction.json'
 
 export interface WriteModuleOptions {
   readonly modulePath: string
   readonly source: string
   readonly expectedDigest: string | null
-  readonly operation: 'implement' | 'improve'
+  readonly operation: 'implement' | 'improve' | 'governance'
   readonly reason: string
   readonly actor?: string
+}
+
+export interface WriteBatchOptions {
+  readonly signal?: AbortSignal
+  readonly expectedDigests?: Readonly<Record<string, string | null>>
+}
+
+export interface WriteModuleResult {
+  readonly record: ModuleRecord
+  readonly previousDigest: string | null
+}
+
+/** Identifies the exact candidate that must be repaired, without parsing error text. */
+export class ModuleValidationError extends Error {
+  constructor(readonly modulePath: string, message: string) {
+    super(message)
+    this.name = 'ModuleValidationError'
+  }
+}
+
+interface Journal {
+  readonly version: 1
+  readonly files: readonly { path: string; source: string }[]
+}
+
+function resolveSnapshotImports(modules: readonly ModuleRecord[]): ModuleRecord[] {
+  const paths = new Set(modules.map(mod => mod.modulePath))
+  return modules.map(mod => {
+    if (!mod.importAlternatives?.length) return mod
+    const declaredImports = mod.declaredImports ?? mod.imports
+    const imports = new Set(declaredImports)
+    for (const reference of mod.importAlternatives) {
+      if (paths.has(reference.modulePath)) continue
+      imports.delete(reference.modulePath)
+      for (const alternative of reference.alternatives) imports.add(alternative)
+    }
+    return { ...mod, declaredImports, imports: [...imports].sort() }
+  })
+}
+
+export function orderModules(modules: readonly ModuleRecord[], targetModulePaths?: readonly string[]): ModuleRecord[] {
+  const byPath = new Map(resolveSnapshotImports(modules).map(mod => [mod.modulePath, mod]))
+  const ordered: ModuleRecord[] = []
+  const visited = new Set<string>()
+  const visiting = new Set<string>()
+  const visit = (path: string): void => {
+    if (visited.has(path)) return
+    if (visiting.has(path)) throw new ModuleValidationError(path, `Circular dependency detected in code repository: ${[...visiting, path].join(' -> ')}`)
+    const record = byPath.get(path)
+    if (!record) throw new ModuleValidationError(path, `Unresolved repository import: missing module ${path}`)
+    visiting.add(path)
+    for (const dependency of record.imports) visit(dependency)
+    visiting.delete(path)
+    visited.add(path)
+    ordered.push(record)
+  }
+  for (const path of targetModulePaths ?? modules.map(mod => mod.modulePath)) visit(path)
+  return ordered
 }
 
 /**
@@ -40,25 +100,53 @@ export class LayeredCodeStore {
     this.ext = language === 'python' ? '.py' : '.ts'
   }
 
-  async init(): Promise<void> {
-    await mkdir(this.rootDir, { recursive: true, mode: 0o700 })
-    const stat = await lstat(this.rootDir)
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new Error('Code evolution repoDir must be a real directory, not a symlink')
+  private async rootExists(): Promise<boolean> {
+    try {
+      const stat = await lstat(this.rootDir)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Code evolution repoDir must be a real directory, not a symlink')
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
     }
-    for (const layer of this.layers) {
-      const layerDir = join(this.rootDir, layer)
-      await mkdir(layerDir, { recursive: true, mode: 0o700 })
-      if (this.language === 'python') {
-        const initFile = join(layerDir, '__init__.py')
-        try {
-          await lstat(initFile)
-        } catch {
-          await this.atomicWrite(initFile, '')
-        }
+  }
+
+  private async createRoot(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    if (await this.rootExists()) return
+    signal?.throwIfAborted()
+    const created = await mkdir(this.rootDir, { recursive: true, mode: 0o700 })
+    await this.rootExists()
+    if (created) {
+      let current = this.rootDir
+      for (;;) {
+        await syncDirectory(current)
+        if (current === dirname(created)) break
+        current = dirname(current)
       }
     }
-    await mkdir(join(this.rootDir, AUDIT_DIR), { recursive: true, mode: 0o700 })
+  }
+
+  async init(): Promise<void> {
+    await this.createRoot()
+    await withRepositoryLock(this.rootDir, undefined, async () => {
+      await this.recoverTransaction()
+      for (const layer of this.layers) {
+        const layerDir = join(this.rootDir, layer)
+        await this.ensureNoSymlinks(join(layerDir, '__init__.py'))
+        await mkdir(layerDir, { recursive: true, mode: 0o700 })
+        if (this.language === 'python') {
+          const initFile = join(layerDir, '__init__.py')
+          try { await lstat(initFile) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+            await durableWrite(initFile, '')
+          }
+        }
+      }
+      await this.ensureNoSymlinks(join(this.rootDir, AUDIT_DIR, 'audit.json'))
+      await mkdir(join(this.rootDir, AUDIT_DIR), { recursive: true, mode: 0o700 })
+      await syncDirectory(this.rootDir)
+    })
   }
 
   validateModulePath(modulePath: string): { layer: string; modulePath: string; filePath: string } {
@@ -105,60 +193,139 @@ export class LayeredCodeStore {
     }
   }
 
-  private async atomicWrite(filePath: string, content: string): Promise<void> {
-    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    const tmp = `${filePath}.${randomUUID()}.tmp`
-    const handle = await open(tmp, 'wx', 0o600)
-    try {
-      await handle.writeFile(content, 'utf8')
-      await handle.sync()
-    } finally {
-      await handle.close()
+  private journalPath(path: string): string {
+    const parts = path.split('/')
+    if (parts.length < 2 || parts.some(part => !part || part === '.' || part === '..' || part.includes('\\'))) throw new Error('Invalid code evolution transaction path')
+    if (parts[0] === AUDIT_DIR) {
+      if (parts.length !== 2 || !/^[a-f0-9-]+\.json$/.test(parts[1]!)) throw new Error('Invalid transaction audit path')
+    } else {
+      const file = parts.at(-1)!
+      if (this.language === 'python' && file === '__init__.py') {
+        if (!this.layers.includes(parts[0]!) || parts.slice(0, -1).some(part => !IDENT.test(part))) throw new Error('Invalid transaction package path')
+      } else {
+        if (!path.endsWith(this.ext)) throw new Error('Invalid transaction module extension')
+        this.validateModulePath(path)
+      }
     }
-    await rename(tmp, filePath)
+    return join(this.rootDir, ...parts)
+  }
+
+  private async readTransactionJournal(): Promise<Journal | undefined> {
+    const path = join(this.rootDir, JOURNAL)
+    await this.ensureNoSymlinks(path)
+    let raw: string
+    try { raw = await readFile(path, 'utf8') } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    const journal = JSON.parse(raw) as Journal
+    if (journal.version !== 1 || !Array.isArray(journal.files) || journal.files.some(file => typeof file.path !== 'string' || typeof file.source !== 'string')) throw new Error('Invalid code evolution transaction journal')
+    // A durable journal is the commit decision. Readers validate and overlay its
+    // bytes in memory; only explicit initialization/publication replays it.
+    for (const file of journal.files) await this.ensureNoSymlinks(this.journalPath(file.path))
+    return journal
+  }
+
+  private async recoverTransaction(): Promise<void> {
+    const journal = await this.readTransactionJournal()
+    if (!journal) return
+    for (const file of journal.files) await durableWrite(this.journalPath(file.path), file.source)
+    await unlink(join(this.rootDir, JOURNAL))
+    await syncDirectory(this.rootDir)
+  }
+
+  /** Index and validate generated bytes without creating the repository or any files. */
+  prepareModule(modulePath: string, source: string): ModuleRecord {
+    const { layer, modulePath: canonical, filePath } = this.validateModulePath(modulePath)
+    try {
+      validateModuleSyntax(this.language, source, filePath)
+      const record = this.indexRecord(layer, canonical, filePath, source)
+      if (!record.functions.length) throw new Error(`Module ${canonical} must export/define at least one top-level function`)
+      return record
+    } catch (error) {
+      throw new ModuleValidationError(canonical, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  private indexRecord(layer: string, modulePath: string, filePath: string, source: string): ModuleRecord {
+    const digest = sha256(source)
+    const indexed = indexModule(this.language, layer, modulePath, source, this.layers)
+    return { layer, modulePath, filePath, language: this.language, source, digest, imports: indexed.imports,
+      ...(indexed.importAlternatives?.length ? { importAlternatives: indexed.importAlternatives, declaredImports: indexed.imports } : {}),
+      functions: indexed.functions.map(fn => ({ ...fn, filePath, digest })) }
+  }
+
+  private indexJournalModules(journal: Journal | undefined): Map<string, ModuleRecord> | undefined {
+    if (!journal) return undefined
+    const modules = new Map<string, ModuleRecord>()
+    for (const file of journal.files) {
+      if (!file.path.endsWith(this.ext) || file.path.endsWith('/__init__.py')) continue
+      const { layer, modulePath, filePath } = this.validateModulePath(file.path)
+      modules.set(modulePath, this.indexRecord(layer, modulePath, filePath, file.source))
+    }
+    return modules
+  }
+
+  private async readModuleUnlocked(modulePath: string): Promise<ModuleRecord> {
+    const { layer, modulePath: canonical, filePath } = this.validateModulePath(modulePath)
+    await this.ensureNoSymlinks(filePath)
+    return this.indexRecord(layer, canonical, filePath, await readFile(filePath, 'utf8'))
   }
 
   async readModule(modulePath: string): Promise<ModuleRecord> {
     const { layer, modulePath: canonical, filePath } = this.validateModulePath(modulePath)
-    await this.ensureNoSymlinks(filePath)
-    const source = await readFile(filePath, 'utf8')
-    const digest = sha256(source)
-    const indexed = indexModule(this.language, layer, canonical, source, this.layers)
-    return {
-      layer,
-      modulePath: canonical,
-      filePath,
-      language: this.language,
-      source,
-      digest,
-      imports: indexed.imports,
-      functions: indexed.functions.map(fn => ({ ...fn, filePath, digest })),
-    }
+    if (!await this.rootExists()) throw Object.assign(new Error(`Module ${modulePath} does not exist`), { code: 'ENOENT' })
+    return withRepositoryLock(this.rootDir, undefined, async () => {
+      const journal = await this.readTransactionJournal()
+      const replacement = journal?.files.findLast(file => file.path === `${canonical}${this.ext}`)
+      const record = replacement
+        ? this.indexRecord(layer, canonical, filePath, replacement.source)
+        : await this.readModuleUnlocked(canonical)
+      if (!record.importAlternatives?.length) return record
+      return (await this.listModulesUnlocked(this.indexJournalModules(journal))).find(candidate => candidate.modulePath === record.modulePath)!
+    })
   }
 
-  async listModules(): Promise<ModuleRecord[]> {
-    await this.init()
+  private async listModulesUnlocked(overlay?: ReadonlyMap<string, ModuleRecord>): Promise<ModuleRecord[]> {
     const records: ModuleRecord[] = []
+    const remaining = overlay ? new Map(overlay) : undefined
     const walk = async (layer: string, dir: string, prefix: string[]): Promise<void> => {
-      const entries = await readdir(dir, { withFileTypes: true })
+      await this.ensureNoSymlinks(join(dir, '__init__.py'))
+      let entries
+      try { entries = await readdir(dir, { withFileTypes: true }) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+        throw error
+      }
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-        if (entry.isSymbolicLink()) continue
+        if (entry.isSymbolicLink()) throw new Error(`Symlink forbidden inside code repository: ${join(dir, entry.name)}`)
         if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === '__init__.py') continue
-        const full = join(dir, entry.name)
         if (entry.isDirectory()) {
-          if (IDENT.test(entry.name)) await walk(layer, full, [...prefix, entry.name])
+          if (IDENT.test(entry.name)) await walk(layer, join(dir, entry.name), [...prefix, entry.name])
         } else if (entry.isFile() && entry.name.endsWith(this.ext)) {
           const stem = entry.name.slice(0, -this.ext.length)
-          if (!IDENT.test(stem)) continue
-          const modPath = [layer, ...prefix, stem].join('/')
-          records.push(await this.readModule(modPath))
+          if (IDENT.test(stem)) {
+            const modulePath = [layer, ...prefix, stem].join('/')
+            records.push(remaining?.get(modulePath) ?? await this.readModuleUnlocked(modulePath))
+            remaining?.delete(modulePath)
+          }
         }
       }
     }
-    for (const layer of this.layers) {
-      await walk(layer, join(this.rootDir, layer), [])
+    for (const layer of this.layers) await walk(layer, join(this.rootDir, layer), [])
+    if (remaining?.size) {
+      for (const record of remaining.values()) records.push(record)
+      records.sort((a, b) => this.layers.indexOf(a.layer) - this.layers.indexOf(b.layer) || a.modulePath.localeCompare(b.modulePath))
     }
-    return records
+    return resolveSnapshotImports(records)
+  }
+
+  /** Reads neither initialize repositories nor replay committed module/audit writes. */
+  async listModules(signal?: AbortSignal): Promise<ModuleRecord[]> {
+    signal?.throwIfAborted()
+    if (!await this.rootExists()) return []
+    return withRepositoryLock(this.rootDir, signal, async () => {
+      return this.listModulesUnlocked(this.indexJournalModules(await this.readTransactionJournal()))
+    })
   }
 
   async searchFunctions(query = '', limit = 20): Promise<FunctionSymbol[]> {
@@ -197,112 +364,94 @@ export class LayeredCodeStore {
     return undefined
   }
 
-  /** Verify layer ordering and global acyclic import graph before committing any write. */
-  private validateDependencyGraph(
-    candidatePath: string,
-    candidateLayer: string,
-    candidateImports: readonly string[],
-    existingModules: readonly ModuleRecord[],
-  ): void {
-    const layerRank = (l: string): number => this.layers.indexOf(l)
-    const rank = layerRank(candidateLayer)
-    for (const dep of candidateImports) {
-      const depLayer = dep.split('/')[0]!
-      if (layerRank(depLayer) > rank) {
-        throw new Error(`Layer violation: ${candidatePath} (layer ${candidateLayer}) cannot import higher layer ${dep} (${depLayer})`)
-      }
-      const exists = dep === candidatePath || existingModules.some(m => m.modulePath === dep)
-      if (!exists) {
-        throw new Error(`Unresolved repository import: ${candidatePath} imports missing module ${dep}`)
+  /** Validate the entire prospective snapshot, including unchanged dependents. */
+  validateSnapshot(modules: readonly ModuleRecord[]): void {
+    const resolved = resolveSnapshotImports(modules)
+    const byPath = new Map(resolved.map(mod => [mod.modulePath, mod]))
+    if (byPath.size !== resolved.length) throw new Error('Duplicate modules in repository snapshot')
+    for (const mod of resolved) {
+      for (const dependency of mod.imports) {
+        if (this.layers.indexOf(dependency.split('/')[0]!) > this.layers.indexOf(mod.layer)) {
+          throw new ModuleValidationError(mod.modulePath, `Layer violation: ${mod.modulePath} (layer ${mod.layer}) cannot import higher layer ${dependency}`)
+        }
+        if (!byPath.has(dependency)) throw new ModuleValidationError(mod.modulePath, `Unresolved repository import: ${mod.modulePath} imports missing module ${dependency}`)
       }
     }
-    // Cycle detection over full repo graph with candidate replaced.
-    const graph = new Map<string, readonly string[]>()
-    for (const mod of existingModules) graph.set(mod.modulePath, mod.imports)
-    graph.set(candidatePath, candidateImports)
-    const visiting = new Set<string>()
-    const visited = new Set<string>()
-    const dfs = (node: string, trail: string[]): void => {
-      if (visiting.has(node)) {
-        throw new Error(`Circular dependency detected in code repository: ${[...trail, node].join(' -> ')}`)
-      }
-      if (visited.has(node)) return
-      visiting.add(node)
-      for (const next of graph.get(node) ?? []) dfs(next, [...trail, node])
-      visiting.delete(node)
-      visited.add(node)
-    }
-    dfs(candidatePath, [])
+    orderModules(resolved)
   }
 
-  async writeModule(options: WriteModuleOptions): Promise<{ record: ModuleRecord; previousDigest: string | null }> {
-    await this.init()
-    const { layer, modulePath, filePath } = this.validateModulePath(options.modulePath)
-    await this.ensureNoSymlinks(filePath)
-    validateModuleSyntax(this.language, options.source, filePath)
-    const indexed = indexModule(this.language, layer, modulePath, options.source, this.layers)
-    if (!indexed.functions.length) {
-      throw new Error(`Module ${modulePath} must export/define at least one top-level function`)
-    }
-    const existingModules = await this.listModules()
-    const existing = existingModules.find(m => m.modulePath === modulePath) ?? null
-    if (existing === null) {
-      if (options.expectedDigest !== null) {
-        throw new Error(`CAS conflict: module ${modulePath} does not exist on disk`)
-      }
-    } else if (options.expectedDigest !== existing.digest) {
-      throw new Error(`CAS conflict on ${modulePath}: expected ${options.expectedDigest}, actual ${existing.digest}`)
-    }
-    this.validateDependencyGraph(modulePath, layer, indexed.imports, existingModules)
+  async writeModule(options: WriteModuleOptions): Promise<WriteModuleResult> {
+    return (await this.writeBatch([options]))[0]!
+  }
 
-    // Write Python __init__.py for any nested subpackages before publishing.
-    if (this.language === 'python') {
-      const parts = modulePath.split('/')
-      for (let depth = 1; depth < parts.length; depth++) {
-        const initFile = join(this.rootDir, ...parts.slice(0, depth), '__init__.py')
-        try { await lstat(initFile) } catch { await this.atomicWrite(initFile, '') }
+  /**
+   * One cross-process critical section covers read-set CAS, full DAG validation,
+   * the durable commit decision, module publication, and matching audit records.
+   * Readers take the same lock and overlay any committed journal in memory.
+   * Only initialization or a verified publication replays its durable writes.
+   */
+  async writeBatch(writes: readonly WriteModuleOptions[], options: WriteBatchOptions = {}): Promise<WriteModuleResult[]> {
+    options.signal?.throwIfAborted()
+    if (!writes.length && !options.expectedDigests) return []
+    const candidates = writes.map(write => this.prepareModule(write.modulePath, write.source))
+    if (new Set(candidates.map(record => record.modulePath)).size !== candidates.length) throw new Error('A transaction may write each module only once')
+    options.signal?.throwIfAborted()
+    await this.createRoot(options.signal)
+    return withRepositoryLock(this.rootDir, options.signal, async () => {
+      await this.recoverTransaction()
+      const existing = await this.listModulesUnlocked()
+      const byPath = new Map(existing.map(record => [record.modulePath, record]))
+      const checkDigest = (path: string, expected: string | null): void => {
+        const canonical = this.validateModulePath(path).modulePath
+        const actual = byPath.get(canonical)?.digest ?? null
+        if (actual !== expected) throw new ModuleValidationError(canonical, `CAS conflict on ${canonical}: expected ${expected}, actual ${actual}`)
       }
-    }
-    const nextDigest = sha256(options.source)
-    const auditRecord = {
-      txId: randomUUID(),
-      timestamp: new Date().toISOString(),
-      operation: options.operation,
-      actor: options.actor ?? 'code-evolution',
-      reason: options.reason,
-      modulePath,
-      layer,
-      previousDigest: existing?.digest ?? null,
-      nextDigest,
-      before: existing?.source ?? null,
-      after: options.source,
-    }
-    await this.atomicWrite(join(this.rootDir, AUDIT_DIR, `${auditRecord.txId}.json`), JSON.stringify(auditRecord, null, 2) + '\n')
-    await this.atomicWrite(filePath, options.source)
-    const record = await this.readModule(modulePath)
-    return { record, previousDigest: existing?.digest ?? null }
+      for (const [path, digest] of Object.entries(options.expectedDigests ?? {})) checkDigest(path, digest)
+      for (let i = 0; i < writes.length; i++) checkDigest(candidates[i]!.modulePath, writes[i]!.expectedDigest)
+      const next = new Map(byPath)
+      for (const record of candidates) next.set(record.modulePath, record)
+      this.validateSnapshot([...next.values()])
+      const resolved = new Map(resolveSnapshotImports([...next.values()]).map(record => [record.modulePath, record]))
+      const txId = randomUUID()
+      const files: { path: string; source: string }[] = []
+      const packages = new Set<string>()
+      const results = candidates.map((record, index) => {
+        const write = writes[index]!
+        const before = byPath.get(record.modulePath)
+        if (this.language === 'python') {
+          const parts = record.modulePath.split('/')
+          for (let depth = 1; depth < parts.length; depth++) packages.add(`${parts.slice(0, depth).join('/')}/__init__.py`)
+        }
+        files.push({ path: `${record.modulePath}${this.ext}`, source: record.source })
+        files.push({ path: `${AUDIT_DIR}/${txId}-${index}.json`, source: JSON.stringify({
+          txId, timestamp: new Date().toISOString(), operation: write.operation,
+          actor: write.actor ?? 'code-evolution', reason: write.reason,
+          modulePath: record.modulePath, layer: record.layer,
+          previousDigest: before?.digest ?? null, nextDigest: record.digest,
+          before: before?.source ?? null, after: record.source,
+        }, null, 2) + '\n' })
+        return { record: resolved.get(record.modulePath)!, previousDigest: before?.digest ?? null }
+      })
+      for (const path of packages) {
+        try { await lstat(this.journalPath(path)) } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          files.unshift({ path, source: '' })
+        }
+      }
+      for (const file of files) await this.ensureNoSymlinks(this.journalPath(file.path))
+      await this.ensureNoSymlinks(join(this.rootDir, JOURNAL))
+      options.signal?.throwIfAborted()
+      if (!files.length) return results
+      // Cancellation before this point leaves module/audit bytes untouched. Past
+      // the commit decision, finish the atomic transaction even if cancelled.
+      await durableWrite(join(this.rootDir, JOURNAL), JSON.stringify({ version: 1, files } satisfies Journal), options.signal)
+      await this.recoverTransaction()
+      return results
+    })
   }
 
   /** Return modules in topological dependency order (lower layers and dependencies first). */
   async topologicalModules(targetModulePaths?: readonly string[]): Promise<ModuleRecord[]> {
-    const all = await this.listModules()
-    const byPath = new Map(all.map(m => [m.modulePath, m]))
-    const roots = targetModulePaths ? [...targetModulePaths] : all.map(m => m.modulePath)
-    const ordered: ModuleRecord[] = []
-    const visited = new Set<string>()
-    const visiting = new Set<string>()
-    const visit = (modPath: string): void => {
-      if (visited.has(modPath)) return
-      if (visiting.has(modPath)) throw new Error(`Cycle while assembling module ${modPath}`)
-      const rec = byPath.get(modPath)
-      if (!rec) return
-      visiting.add(modPath)
-      for (const dep of rec.imports) visit(dep)
-      visiting.delete(modPath)
-      visited.add(modPath)
-      ordered.push(rec)
-    }
-    for (const r of roots) visit(r)
-    return ordered
+    return orderModules(await this.listModules(), targetModulePaths)
   }
 }
