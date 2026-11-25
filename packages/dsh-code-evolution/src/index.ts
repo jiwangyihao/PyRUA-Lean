@@ -42,6 +42,8 @@ export const Config: z<CodeEvolutionConfig> = z.object({
   legacyBatchScheduling: z.boolean().default(false),
   strictImproveContract: z.boolean().default(false),
   maxConcurrentSubagents: z.number().default(8),
+  maxCatalogPromptChars: z.number().default(4000),
+  maxPublicIntentChars: z.number().default(2000),
   rootToolName: z.string().default('run_code'),
 })
 
@@ -56,6 +58,11 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
   const layers = rawConfig.layers?.length ? [...rawConfig.layers] : [...DEFAULT_LAYERS]
   const rootToolName = rawConfig.rootToolName ?? 'run_code'
   const maxRepairAttempts = rawConfig.maxRepairAttempts ?? 2
+  const maxCatalogPromptChars = rawConfig.maxCatalogPromptChars ?? 4000
+  const maxPublicIntentChars = rawConfig.maxPublicIntentChars ?? 2000
+  for (const [name, value] of Object.entries({maxCatalogPromptChars, maxPublicIntentChars})) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a non-negative integer`)
+  }
   if (rawConfig.legacyBatchScheduling && rawConfig.streaming !== false) throw new Error('Legacy scheduling is a non-streaming ablation only')
   const store = new LayeredCodeStore(repoDir, language, layers)
   let dispatcher: CodeEvolutionDispatcher = new SubagentForkDispatcher(ctx, rawConfig)
@@ -65,11 +72,11 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     legacyBatchScheduling:rawConfig.legacyBatchScheduling,
     strictImproveContract:rawConfig.strictImproveContract, maxConcurrentSubagents:rawConfig.maxConcurrentSubagents})
   const streams = rawConfig.streaming === false ? undefined : new StreamingCodeEvolutionSession({
-    language,rootToolName,strictImproveContract:rawConfig.strictImproveContract,
+    language,rootToolName,strictImproveContract:rawConfig.strictImproveContract,maxContextChars:maxPublicIntentChars,
     createFlight:(agent,signal)=>new EvolutionFlight(options(agent,signal)),
   })
   const execution = new EvolutionExecution(rootToolName,store.rootDir,streams,(run,signal,flight,usageNonce) =>
-    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance)
+    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance,language)
 
   const service: CodeEvolutionService = {
     language,
@@ -126,7 +133,13 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     wrapExecutor: executor => execution.wrap(executor),
     attachScope(scope) {
       const detach = streams?.attachScope(scope)
-      return () => detach?.()
+      const detachCatalog = scope.on('system-prompt/assemble', async (_assembly, context, next) => {
+        const presentation = await next()
+        if (!maxCatalogPromptChars) return presentation
+        const catalog = formatCatalogSummary(await store.listModules(context.signal), store.layers, maxCatalogPromptChars)
+        return {...presentation, sections:[...presentation.sections, {name:'code-evolution:catalog',text:catalog,interpolate:false}]}
+      })
+      return () => { detach?.(); detachCatalog() }
     },
   }
   return service

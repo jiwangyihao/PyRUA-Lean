@@ -12,6 +12,7 @@ import { sha256 } from './indexer.js'
 import { validateFunctionContract } from './contract.js'
 import { inspectPythonSource, inspectTypeScriptFunctions, parseTypeScript } from './source-analysis.js'
 import { runReadOnlyFork } from './subagent.js'
+import type { RuntimeUsage } from './metering.js'
 
 const AUDIT_DIR = '.evolution-audit'
 const MAX_RECORD_BYTES = 16 * 1024 * 1024
@@ -23,16 +24,14 @@ const MAX_PLAN_MODULES = 20
 const MAX_PLAN_BYTES = 1024 * 1024
 const MAX_SIMILAR_PAIRS = 1_000
 
-export interface GovernanceUsageInput {
+export interface GovernanceUsageInput extends RuntimeUsage {
   readonly runId: string
   readonly outcome: 'succeeded' | 'failed' | 'aborted'
-  /** Actual runtime invocation counts, never static references or requested declarations. */
-  readonly counts: Readonly<Record<string, number>>
 }
 
 interface UsageRecord extends GovernanceUsageInput {
   readonly kind: 'runtime-usage'
-  readonly version: 1
+  readonly version: 2
   readonly timestamp: string
 }
 
@@ -47,11 +46,21 @@ export interface GovernanceAnalysis {
     readonly ignoredRecords: readonly string[]
   }
   readonly usage: {
+    readonly recordedRuns: number
     readonly measuredRuns: number
     readonly successfulRuns: number
     readonly failedRuns: number
+    readonly completeRuns: number
+    readonly partialRuns: number
+    readonly unknownRuns: number
+    readonly legacyRuns: number
+    readonly completionMeasuredRuns: number
+    readonly completionUnknownRuns: number
     readonly counts: Readonly<Record<string, number>>
-    readonly successfulCounts: Readonly<Record<string, number>>
+    /** Measured normal completions across all outcomes, or null if never measured.
+     * Partial coverage means these are lower bounds, not historical totals. */
+    readonly completedCounts: Readonly<Record<string, number>> | null
+    readonly completionCoverage: 'unknown' | 'partial' | 'measured-runs-only'
   }
   readonly unobservedFunctions: readonly string[]
   readonly usageCoverage: 'unknown' | 'measured-runs-only'
@@ -108,6 +117,23 @@ function validateUsage(input: GovernanceUsageInput, store: LayeredCodeStore): vo
     store.validateModulePath(id.slice(0, dot))
     if (!Number.isSafeInteger(count) || count < 0) throw new Error(`Invalid measured count for ${id}`)
   }
+  if (!['complete', 'partial', 'unknown'].includes(input.coverage)) throw new Error('Runtime usage coverage is invalid')
+  if (input.completedCounts !== null) {
+    if (!object(input.completedCounts)) throw new Error('Runtime completed counts are invalid')
+    for (const [id, count] of Object.entries(input.completedCounts)) {
+      if (!Object.hasOwn(input.counts, id) || !Number.isSafeInteger(count) || count < 0 || count > input.counts[id]!) throw new Error(`Invalid measured completed count for ${id}`)
+    }
+  }
+  if (input.coverage === 'complete' && (input.completedCounts === null || Object.keys(input.completedCounts).length !== Object.keys(input.counts).length)) throw new Error('Complete runtime coverage requires both counters for every measured function')
+  if (input.coverage === 'unknown' && (Object.keys(input.counts).length || input.completedCounts !== null)) throw new Error('Unknown runtime usage cannot invent counts')
+}
+
+/** V1 measured entries only. A successful enclosing program is not evidence
+ * that every entered function returned normally (it may catch failures). */
+function auditUsage(raw: Record<string, unknown>): GovernanceUsageInput {
+  if (raw.version === 1) return { runId: raw.runId as string, outcome: raw.outcome as GovernanceUsageInput['outcome'], counts: raw.counts as Record<string, number>, completedCounts: null, coverage: 'partial' }
+  if (raw.version !== 2) throw new Error('Unsupported runtime usage version')
+  return raw as unknown as UsageRecord
 }
 
 async function auditDirectory(store: LayeredCodeStore, create: boolean): Promise<string | undefined> {
@@ -135,9 +161,10 @@ async function readAuditRecord(path: string): Promise<unknown> {
 export async function recordGovernanceUsage(store: LayeredCodeStore, input: GovernanceUsageInput): Promise<boolean> {
   validateUsage(input, store)
   const counts = Object.fromEntries(Object.entries(input.counts).sort(([left], [right]) => left.localeCompare(right)))
+  const completedCounts = input.completedCounts === null ? null : Object.fromEntries(Object.entries(input.completedCounts).sort(([left], [right]) => left.localeCompare(right)))
   const directory = await auditDirectory(store, true)
   if (!directory) throw new Error('Runtime usage repository is missing')
-  const record: UsageRecord = { kind: 'runtime-usage', version: 1, timestamp: new Date().toISOString(), runId: input.runId, outcome: input.outcome, counts }
+  const record: UsageRecord = { kind: 'runtime-usage', version: 2, timestamp: new Date().toISOString(), runId: input.runId, outcome: input.outcome, coverage: input.coverage, counts, completedCounts }
   const path = join(directory, `usage-${sha256(input.runId)}.json`)
   const temp = join(directory, `.usage-${randomUUID()}.tmp`)
   const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
@@ -146,7 +173,9 @@ export async function recordGovernanceUsage(store: LayeredCodeStore, input: Gove
     try { await link(temp, path) } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
       const previous = await readAuditRecord(path)
-      if (!object(previous) || previous.runId !== input.runId || previous.outcome !== input.outcome || JSON.stringify(previous.counts) !== JSON.stringify(counts)) throw new Error(`Conflicting runtime usage record for ${input.runId}`)
+      if (!object(previous)) throw new Error(`Conflicting runtime usage record for ${input.runId}`)
+      const prior = auditUsage(previous)
+      if (prior.runId !== input.runId || prior.outcome !== input.outcome || prior.coverage !== input.coverage || JSON.stringify(prior.counts) !== JSON.stringify(counts) || JSON.stringify(prior.completedCounts) !== JSON.stringify(completedCounts)) throw new Error(`Conflicting runtime usage record for ${input.runId}`)
       return false
     }
     const dir = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
@@ -175,13 +204,14 @@ export async function analyzeGovernance(store: LayeredCodeStore, options: Govern
   const modules = (await store.listModules()).sort((a, b) => a.modulePath.localeCompare(b.modulePath))
   if (modules.length > MAX_MODULES || modules.reduce((sum, module) => sum + module.functions.length, 0) > MAX_FUNCTIONS || modules.reduce((sum, module) => sum + Buffer.byteLength(module.source), 0) > MAX_SOURCE_BYTES) throw new Error('Governance snapshot exceeds bounded analysis capacity')
   const counts: Record<string, number> = Object.create(null)
-  const successfulCounts: Record<string, number> = Object.create(null)
+  const completedCounts: Record<string, number> = Object.create(null)
   const changesByModule: Record<string, number> = Object.create(null)
   const ignoredRecords: string[] = []
   const usageIds = new Set<string>()
   const mutationIds = new Set<string>()
   const evidence: string[] = []
-  let measuredRuns = 0, successfulRuns = 0, failedRuns = 0, mutationCount = 0
+  let recordedRuns = 0, measuredRuns = 0, successfulRuns = 0, failedRuns = 0, mutationCount = 0
+  let completeRuns = 0, partialRuns = 0, unknownRuns = 0, legacyRuns = 0, completionMeasuredRuns = 0, completionUnknownRuns = 0
   const directory = await auditDirectory(store, false)
   if (directory) {
     const names = (await readdir(directory)).filter(name => name.endsWith('.json')).sort()
@@ -196,20 +226,26 @@ export async function analyzeGovernance(store: LayeredCodeStore, options: Govern
       }
       if (!object(raw)) { ignoredRecords.push(name); continue }
       if (raw.kind === 'runtime-usage') {
-        const input = raw as unknown as UsageRecord
+        let input: GovernanceUsageInput
         try {
+          input = auditUsage(raw)
           validateUsage(input, store)
-          if (input.version !== 1 || name !== `usage-${sha256(input.runId)}.json`) throw new Error('Invalid usage provenance')
+          if (name !== `usage-${sha256(input.runId)}.json`) throw new Error('Invalid usage provenance')
         } catch { ignoredRecords.push(name); continue }
         if (usageIds.has(input.runId)) continue
         usageIds.add(input.runId)
         evidence.push(`${name}:${sha256(JSON.stringify(raw))}`)
-        measuredRuns++
+        recordedRuns++
+        if (input.coverage === 'unknown') unknownRuns++
+        else { measuredRuns++; if (input.coverage === 'complete') completeRuns++; else partialRuns++ }
+        if (raw.version === 1) legacyRuns++
         if (input.outcome === 'succeeded') successfulRuns++; else failedRuns++
-        for (const [id, value] of Object.entries(input.counts)) {
-          addCount(counts, id, value)
-          if (input.outcome === 'succeeded') addCount(successfulCounts, id, value)
+        for (const [id, value] of Object.entries(input.counts)) addCount(counts, id, value)
+        if (input.completedCounts !== null) {
+          completionMeasuredRuns++
+          for (const [id, value] of Object.entries(input.completedCounts)) addCount(completedCounts, id, value)
         }
+        if (input.completedCounts === null || Object.keys(input.completedCounts).length !== Object.keys(input.counts).length) completionUnknownRuns++
       } else if (typeof raw.txId === 'string' && typeof raw.modulePath === 'string' && typeof raw.nextDigest === 'string' && typeof raw.after === 'string') {
         try { store.validateModulePath(raw.modulePath) } catch { ignoredRecords.push(name); continue }
         if (raw.nextDigest !== sha256(raw.after)) { ignoredRecords.push(name); continue }
@@ -245,9 +281,11 @@ export async function analyzeGovernance(store: LayeredCodeStore, options: Govern
   return {
     id, language: store.language, layers: [...store.layers], modules,
     audit: { mutationCount, changesByModule, ignoredRecords },
-    usage: { measuredRuns, successfulRuns, failedRuns, counts, successfulCounts },
+    usage: { recordedRuns, measuredRuns, successfulRuns, failedRuns, completeRuns, partialRuns, unknownRuns, legacyRuns, completionMeasuredRuns, completionUnknownRuns, counts,
+      completedCounts: completionMeasuredRuns ? completedCounts : null,
+      completionCoverage: !completionMeasuredRuns ? 'unknown' : completionUnknownRuns || partialRuns || unknownRuns ? 'partial' : 'measured-runs-only' },
     usageCoverage: measuredRuns ? 'measured-runs-only' : 'unknown',
-    unobservedFunctions: measuredRuns ? modules.flatMap(module => module.functions.filter(fn => !(counts[fn.id] ?? 0)).map(fn => fn.id)) : [],
+    unobservedFunctions: modules.flatMap(module => module.functions.filter(fn => Object.hasOwn(counts, fn.id) && counts[fn.id] === 0).map(fn => fn.id)),
     similarModules, abstractionCandidates,
   }
 }

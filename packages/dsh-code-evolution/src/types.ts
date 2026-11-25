@@ -38,6 +38,8 @@ export interface PrimitiveContract {
   readonly declarationText: string
   readonly apiReference?: string
   readonly toolNames: readonly string[]
+  /** Registered tools take exactly one positional object/dict of named arguments. */
+  readonly callConvention?: 'named-object' | 'positional' | 'any'
 }
 
 export interface DeclareFunctionRequest {
@@ -134,6 +136,10 @@ export interface CodeEvolutionConfig {
   readonly legacyBatchScheduling?: boolean
   readonly maxConcurrentSubagents?: number
   readonly strictImproveContract?: boolean
+  /** Maximum live catalog characters in each main-agent prompt; zero disables it. */
+  readonly maxCatalogPromptChars?: number
+  /** Maximum visible text/declaration intent characters supplied to streaming forks. */
+  readonly maxPublicIntentChars?: number
   readonly rootToolName?: string
 }
 

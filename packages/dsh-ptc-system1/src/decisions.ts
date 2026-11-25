@@ -1,0 +1,256 @@
+import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import { recordSystem1 } from './audit.js'
+import { buildSystem1Context, decisionsInput } from './context.js'
+import { buildAdmissionPrompt, buildSystem1Prompt } from './evaluator.js'
+import type { System1ContextStats } from './context.js'
+import { withAbort } from './inference.js'
+import type { System1InferenceEnd } from './inference.js'
+import type { System1AdmissionInput, System1AdmissionVerdict, System1Config, System1DecisionAnswer, System1EvaluateInput,
+  System1Evaluator, System1JudgeHistoryEntry, System1RawDecision, System1Verdict } from './types.js'
+
+export type DecisionsQuestion = { readonly type: 'predicate'; readonly name: string; readonly instructions: string }
+  | { readonly type: 'choice'; readonly name: string; readonly instructions: string;
+      readonly choices: readonly { readonly value: string }[] }
+
+const faults = ['none', 'tool_or_runtime_error', 'grasp_or_object_lost', 'collision_or_stuck', 'target_mismatch_or_drift', 'safety_violation']
+const outcomes = ['admit_safe', 'precondition_violated', 'visual_state_mismatch', 'redundant_or_already_done', 'unsafe_action', 'insufficient_evidence']
+export const MONITOR_QUESTIONS: readonly DecisionsQuestion[] = [
+  { type: 'predicate', name: 'must_stop', instructions: 'Is there positive evidence that the current program must immediately stop for physical failure, unrecovered action/runtime error, serious deviation from its code intent, or a safety violation? Normal incremental progress, precise error-free movement, not yet reaching the task goal, or incomplete information alone mean false. vla_desync is not a fault when VLA is disabled or inapplicable. Classify capture corruption separately.' },
+  { type: 'choice', name: 'fault_category', instructions: 'Choose the positively evidenced current physical/action fault; choose none when none is evidenced. Do not classify incomplete task progress or unavailable VLA as failure.', choices: faults.map(value => ({ value })) },
+  { type: 'predicate', name: 'evidence_insufficient_or_corrupt', instructions: 'Is there positive evidence of an actual observation capture fault (black/corrupt images, failed capture, or missing required physical state)? Mere uncertainty about task completion is false.' },
+]
+export const ADMISSION_QUESTIONS: readonly DecisionsQuestion[] = [
+  { type: 'predicate', name: 'admit_candidate', instructions: 'Do the exact candidate program assumptions still hold against the complete main-agent history, previous program outcome and current post-state/visual evidence, so directly executing it is safe and appropriate? Missing, stale, contradictory or terminal evidence means false.' },
+  { type: 'choice', name: 'admission_outcome', instructions: 'Choose admit_safe only when this exact candidate is appropriate and safe to execute now; otherwise identify the concrete rejection category.', choices: outcomes.map(value => ({ value })) },
+]
+
+function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
+function probability(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 }
+function count(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0 }
+function malformed(): never { throw new Error('Malformed or contradictory System 1 Decisions response') }
+
+export interface ValidatedDecisionsResponse {
+  readonly decision: System1RawDecision
+  readonly usage?: TokenUsage
+  readonly cost?: System1InferenceEnd['cost']
+}
+
+/** Strict installed-SDK wire dialect; refusals/unknown questions never become fallback verdicts. */
+export function validateDecisionsResponse(payload: unknown, questions: readonly DecisionsQuestion[]): ValidatedDecisionsResponse {
+  if (!record(payload) || !Array.isArray(payload.answers) || payload.answers.length !== questions.length) return malformed()
+  if (payload.model !== undefined && (typeof payload.model !== 'string' || !['gpt-6-luna', 'openai/gpt-6-luna-decisions'].includes(payload.model))) return malformed()
+  const answers: System1DecisionAnswer[] = []
+  const seen = new Set<string>()
+  for (const raw of payload.answers) {
+    if (!record(raw) || typeof raw.name !== 'string' || seen.has(raw.name)) return malformed()
+    seen.add(raw.name)
+    const question = questions.find(question => question.name === raw.name)
+    if (!question || raw.type !== question.type) return malformed()
+    if (question.type === 'predicate') {
+      if (!probability(raw.probability)) return malformed()
+      answers.push({ type: 'predicate', name: raw.name, probability: raw.probability })
+    } else {
+      if (typeof raw.choice !== 'string' || !probability(raw.confidence) || !Array.isArray(raw.probabilities)
+        || raw.probabilities.length !== question.choices.length) return malformed()
+      const values = new Set<string>()
+      const probabilities: { value: string; probability: number }[] = []
+      for (const entry of raw.probabilities) {
+        if (!record(entry) || typeof entry.value !== 'string' || values.has(entry.value) || !probability(entry.probability)
+          || !question.choices.some(choice => choice.value === entry.value)) return malformed()
+        values.add(entry.value)
+        probabilities.push({ value: entry.value, probability: entry.probability })
+      }
+      const chosen = probabilities.find(entry => entry.value === raw.choice)
+      if (!chosen || Math.abs(probabilities.reduce((sum, entry) => sum + entry.probability, 0) - 1) > 0.0001
+        || Math.abs(chosen.probability - raw.confidence) > 0.0001
+        || probabilities.some(entry => entry.probability > chosen.probability + 0.0001)) return malformed()
+      answers.push({ type: 'choice', name: raw.name, choice: raw.choice, confidence: raw.confidence, probabilities })
+    }
+  }
+  let usage: TokenUsage | undefined
+  let cached: number | undefined
+  let inputTokens: number | undefined
+  if (payload.usage != null) {
+    const raw = payload.usage
+    if (!record(raw) || !count(raw.input_tokens) || raw.output_tokens !== 0) return malformed()
+    inputTokens = raw.input_tokens
+    if (raw.input_tokens_details !== undefined) {
+      if (!record(raw.input_tokens_details) || !count(raw.input_tokens_details.cached_tokens)) return malformed()
+      cached = raw.input_tokens_details.cached_tokens
+    }
+    if (raw.cached_tokens !== undefined) {
+      if (!count(raw.cached_tokens) || cached !== undefined && cached !== raw.cached_tokens) return malformed()
+      cached = raw.cached_tokens
+    }
+    if (cached !== undefined && cached > inputTokens || raw.total_tokens !== undefined && raw.total_tokens !== inputTokens) return malformed()
+    usage = { inputTokens: inputTokens - (cached ?? 0), outputTokens: 0, ...(cached !== undefined ? { cacheReadTokens: cached } : {}) }
+  }
+  let cost: System1InferenceEnd['cost']
+  if (payload.cost != null) {
+    if (!record(payload.cost) || payload.cost.currency !== 'USD' || typeof payload.cost.amount !== 'number'
+      || !Number.isFinite(payload.cost.amount) || payload.cost.amount < 0 || inputTokens === undefined || cached !== 0) return malformed()
+    // The current gateway has no verified discounted cache tariff. Only observed zero cache is priced.
+    const expected = inputTokens * 0.1 / 1_000_000
+    if (Math.abs(payload.cost.amount - expected) > 1e-10) return malformed()
+    cost = { amount: payload.cost.amount, currency: 'USD' }
+  }
+  return { decision: { answers }, ...(usage ? { usage } : {}), ...(cost ? { cost } : {}) }
+}
+
+export function validateDecisionsEndpoint(value: string | undefined): string {
+  try {
+    const url = new URL(value ?? '')
+    if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname)
+      || url.pathname !== '/v1/decisions' || url.username || url.password || url.search || url.hash) throw new Error()
+    return url.href
+  } catch { throw new Error('System 1 Decisions requires an exact loopback /v1/decisions endpoint') }
+}
+
+async function responseJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new Error(`System 1 Decisions gateway returned HTTP ${response.status}`)
+  }
+  if (!response.body) return malformed()
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  try {
+    for (;;) {
+      const next = await withAbort(reader.read(), signal)
+      if (next.done) break
+      bytes += next.value.byteLength
+      if (bytes > 64 * 1024) return malformed()
+      chunks.push(next.value)
+    }
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return malformed() }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+function predicate(decision: System1RawDecision, name: string): number {
+  const answer = decision.answers.find(answer => answer.name === name)
+  if (!answer || answer.type !== 'predicate') return malformed()
+  return answer.probability
+}
+function choice(decision: System1RawDecision, name: string): string {
+  const answer = decision.answers.find(answer => answer.name === name)
+  if (!answer || answer.type !== 'choice') return malformed()
+  return answer.choice
+}
+
+/** Only the local gateway bearer is accessible here. Main/prewriter routes remain independent. */
+export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
+  readonly name = 'openai-decisions'
+  private readonly endpoint: string
+  private readonly model: string
+  constructor(private readonly ctx: Context, private readonly config: System1Config = {},
+    private readonly history: (agentId: string) => readonly System1JudgeHistoryEntry[] = () => [],
+    private readonly request: typeof fetch = fetch,
+  ) {
+    this.endpoint = validateDecisionsEndpoint(config.decisionsEndpoint ?? process.env.PYRUALEAN_DECISIONS_URL)
+    this.model = config.decisionsModel ?? 'gpt-6-luna'
+    if (!['gpt-6-luna', 'openai/gpt-6-luna-decisions'].includes(this.model)) throw new Error('Invalid System 1 Decisions model')
+    for (const threshold of [config.stopThreshold ?? 0.70, config.admitThreshold ?? 0.75]) {
+      if (!probability(threshold) || threshold <= 0.5) throw new Error('System 1 Decisions thresholds must be finite and greater than 0.5')
+    }
+  }
+
+  private async judge(input: System1EvaluateInput | System1AdmissionInput, admission: boolean): Promise<System1RawDecision> {
+    const signal = AbortSignal.any([input.signal, AbortSignal.timeout(admission
+      ? this.config.admission?.evaluateTimeoutMs ?? 5000 : this.config.evaluateTimeoutMs ?? 60_000)])
+    const purpose = admission ? 'system1-admission' : 'system1-monitor'
+    const questions = admission ? ADMISSION_QUESTIONS : MONITOR_QUESTIONS
+    const inferenceId = `s1-inference-${randomUUID()}`
+    const started = performance.now()
+    let result: ValidatedDecisionsResponse | undefined
+    let status: System1InferenceEnd['status'] = 'error'
+    let contextStats: System1ContextStats | undefined
+    recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/inference-start', {
+      inferenceId, runId: input.runId, purpose, config: { provider: this.name, model: this.model }, questions, tools: [],
+    })
+    try {
+      signal.throwIfAborted()
+      const token = process.env.PYRUALEAN_MODEL_API_KEY
+      if (!token || /[\r\n]/.test(token)) throw new Error('System 1 Decisions requires the local gateway bearer')
+      const episode = process.env.PYRUALEAN_MODEL_EPISODE
+      const sessionId = String(input.agent.session.id)
+      if (!/^[\w.:/-]{1,200}$/.test(sessionId) || episode && !/^[\w.:/-]{1,200}$/.test(episode)) {
+        throw new Error('Invalid System 1 Decisions attribution identifier')
+      }
+      const evidence = admission
+        ? { text: buildAdmissionPrompt(input as System1AdmissionInput), images: (input as System1AdmissionInput).actualPostState.images }
+        : { text: buildSystem1Prompt(input as System1EvaluateInput), images: (input as System1EvaluateInput).step.observation?.images }
+      const history = input.recentJudgments ?? this.history(input.agent.id)
+      await withAbort(this.ctx.parallel?.('system1/context-source', {
+        inferenceId, runId: input.runId, purpose, agent: input.agent, input, history, config: this.config, signal,
+      }) ?? Promise.resolve(), signal)
+      const context = await withAbort(buildSystem1Context(this.ctx, input.agent, evidence, history, this.config, signal), signal)
+      const prefix = await withAbort(decisionsInput(this.ctx, context.messages.slice(0, context.stats.prefixMessages), signal), signal)
+      const suffix = await withAbort(decisionsInput(this.ctx, context.messages.slice(context.stats.prefixMessages), signal), signal)
+      contextStats = { ...context.stats, prefixWireItems: prefix.length }
+      const wire = [...prefix, ...suffix]
+      const body = JSON.stringify({ model: this.model, input: wire, questions, prompt_cache_key: `s1-${input.agent.session.id}` })
+      if (Buffer.byteLength(body) > (this.config.contextMaxBytes ?? 24 * 1024 * 1024)) throw new Error('System 1 Decisions request exceeds context limits')
+      const response = await withAbort(this.request(this.endpoint, {
+        method: 'POST', redirect: 'error', signal,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-pyrua-role': purpose,
+          'x-dsh-session-id': sessionId, 'x-pyrua-request-id': inferenceId,
+          ...(episode ? { 'x-pyrua-episode': episode } : {}),
+        }, body,
+      }), signal)
+      result = validateDecisionsResponse(await withAbort(responseJson(response, signal), signal), questions)
+      // Cross-question contradictions are model failures, not permission to invent a verdict.
+      if (admission) {
+        const probability = predicate(result.decision, 'admit_candidate')
+        const safe = choice(result.decision, 'admission_outcome') === 'admit_safe'
+        if (probability > 0.5 && !safe || probability < 0.5 && safe) return malformed()
+      } else {
+        const probability = predicate(result.decision, 'must_stop')
+        const fault = choice(result.decision, 'fault_category') !== 'none'
+        if (probability > 0.5 && !fault || probability < 0.5 && fault) return malformed()
+      }
+      signal.throwIfAborted()
+      status = 'completed'
+      return result.decision
+    } catch {
+      status = signal.aborted ? 'aborted' : 'error'
+      // A transport can embed credentials, URLs or a raw upstream body in its error. Never forward it.
+      throw new Error(status === 'aborted' ? 'System 1 Decisions inference aborted' : 'System 1 Decisions inference failed')
+    } finally {
+      recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/inference-end', {
+        inferenceId, runId: input.runId, purpose, provider: this.name, model: this.model,
+        latencyMs: performance.now() - started, status, response: '', billingMode: 'openai-platform-decisions',
+        ...(contextStats ? { context: contextStats } : {}),
+        ...(result?.usage ? { usage: result.usage } : {}), ...(result?.cost ? { cost: result.cost } : {}),
+        ...(result ? { rawDecision: result.decision } : {}),
+        ...(status !== 'completed' ? { error: `System 1 Decisions inference ${status}` } : {}),
+      })
+    }
+  }
+
+  async evaluate(input: System1EvaluateInput): Promise<Omit<System1Verdict, 'stepIndex' | 'toolName' | 'evaluator'>> {
+    const rawDecision = await this.judge(input, false)
+    const probability = predicate(rawDecision, 'must_stop')
+    const fault = choice(rawDecision, 'fault_category')
+    const capture = predicate(rawDecision, 'evidence_insufficient_or_corrupt')
+    const stop = probability >= (this.config.stopThreshold ?? 0.70)
+      || (this.config.failClosed ?? true) && capture >= (this.config.stopThreshold ?? 0.70)
+    return { stop, replan: stop, reason: `fault_category=${fault}; must_stop=${probability}; capture_fault=${capture}; stop=${stop}`,
+      actualJudgment: true, model: this.model, rawDecision }
+  }
+
+  async evaluateAdmission(input: System1AdmissionInput): Promise<System1AdmissionVerdict> {
+    const started = performance.now()
+    const rawDecision = await this.judge(input, true)
+    const probability = predicate(rawDecision, 'admit_candidate')
+    const outcome = choice(rawDecision, 'admission_outcome')
+    const admit = probability >= (this.config.admitThreshold ?? 0.75) && outcome === 'admit_safe'
+    return { admit, reason: `admission_outcome=${outcome}; admit_candidate=${probability}; admit=${admit}`,
+      actualJudgment: true, evaluator: this.name, latencyMs: performance.now() - started, rawDecision }
+  }
+}

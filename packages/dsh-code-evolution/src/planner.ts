@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { original } from './identity.js'
 import { formatCatalogSummary } from './catalog.js'
-import { validateFunctionContract, validateImproveContract } from './contract.js'
+import { PrimitiveContractValidationError, validateFunctionContract, validateImproveContract, validatePrimitiveContract } from './contract.js'
 import { parseDeclarativeCodeBlock } from './parser.js'
 import { ModuleValidationError, orderModules } from './store.js'
 import type { LayeredCodeStore, WriteModuleOptions } from './store.js'
@@ -9,6 +12,33 @@ import type {
   FunctionSymbol, ImproveFunctionRequest, ModuleRecord, ParsedCodeBlock,
   PrimitiveContract, SubagentWorkResult,
 } from './types.js'
+
+export type EvolutionRepairCategory = 'dependency_changed' | 'primitive_contract' | 'signature' | 'cas_conflict' | 'source_validation' | 'unknown'
+
+export interface EvolutionTaskRepairEvent {
+  readonly flightId: string
+  readonly taskId: string
+  readonly symbolId: string
+  readonly modulePath: string
+  readonly operation: 'implement' | 'improve'
+  readonly label: string
+  readonly attempt: number
+  readonly decision: 'relaunch' | 'exhausted'
+  readonly category: EvolutionRepairCategory
+  readonly truncated: boolean
+}
+
+declare module '@deepseek-ai/dsh-session' {
+  interface PluginRecordMap {
+    'plugin:dsh-code-evolution/task-repair': EvolutionTaskRepairEvent
+  }
+}
+
+class CandidateValidationError extends ModuleValidationError {
+  constructor(modulePath: string, detail: string, readonly category: EvolutionRepairCategory) {
+    super(modulePath, detail)
+  }
+}
 
 export interface EvolutionFlightOptions {
   readonly store: LayeredCodeStore
@@ -49,11 +79,14 @@ interface TaskNode {
   readonly improvement?: ImproveFunctionRequest
   readonly reuse: boolean
   dependencies: Set<string>
+  /** Parsed imports and the source digest visible to the child when it was dispatched. */
+  sourceDependencies: Map<string, string | undefined>
   unresolved: string[]
   state: 'pending' | 'running' | 'complete'
   attempts: number
   version: number
   lastError: string | null
+  lastCategory: EvolutionRepairCategory | null
   controller?: AbortController
   output?: { record: ModuleRecord; summary: string; previousDigest: string | null }
 }
@@ -72,10 +105,6 @@ function improvementKey(request: ImproveFunctionRequest): string {
     typeof request.direction === 'string' ? [request.direction] : [...(request.direction ?? [])].sort(), [...(request.dependsOn ?? [])].sort()])
 }
 
-function mentions(text: string, name: string): boolean {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`).test(text)
-}
 
 function findFunction(modules: Iterable<ModuleRecord>, reference: string): { record: ModuleRecord; symbol: FunctionSymbol } | undefined {
   const matches: { record: ModuleRecord; symbol: FunctionSymbol }[] = []
@@ -95,6 +124,7 @@ function findFunction(modules: Iterable<ModuleRecord>, reference: string): { rec
  * the affected task and its descendants. Every activation consumes its repair budget.
  */
 export class EvolutionFlight {
+  private readonly flightId = randomUUID()
   private readonly controller = new AbortController()
   private readonly signal: AbortSignal
   private readonly concurrency: number
@@ -104,6 +134,7 @@ export class EvolutionFlight {
   private readonly nodes = new Map<string, TaskNode>()
   private readonly active = new Map<string, Promise<void>>()
   private readonly waiters = new Set<() => void>()
+  private readonly validatedPrimitiveSources = new Map<string, string>()
   private readonly ready: Promise<void>
   private base = new Map<string, ModuleRecord>()
   private initialized = false
@@ -248,11 +279,20 @@ export class EvolutionFlight {
         intent.node = duplicate
         continue
       }
+      let reuseError: string | null = null
+      let reuseCategory: EvolutionRepairCategory | null = null
+      if (found) {
+        try { this.validatePrimitiveModule(found.record.modulePath, found.record.source) } catch (error) {
+          reuseError = message(error)
+          reuseCategory = error instanceof CandidateValidationError ? error.category : 'unknown'
+        }
+      }
+      const reuse = Boolean(found) && reuseError === null
       const node: TaskNode = {
         id: `${intent.order}:implement:${symbolId}`, kind: 'implement', order: intent.order,
         layer: found?.record.layer ?? location.layer, modulePath, targetName: declaration.name, symbolId,
-        declaration, reuse: Boolean(found), dependencies: new Set(), unresolved: [],
-        state: found ? 'complete' : 'pending', attempts: 0, version: 0, lastError: null,
+        declaration, reuse, dependencies: new Set(), sourceDependencies: new Map(), unresolved: [],
+        state: reuse ? 'complete' : 'pending', attempts: 0, version: 0, lastError: reuseError, lastCategory: reuseCategory,
       }
       intent.node = node
       this.nodes.set(node.id, node)
@@ -269,8 +309,8 @@ export class EvolutionFlight {
       const node: TaskNode = {
         id: `${intent.order}:improve:${symbolId}`, kind: 'improve', order: intent.order,
         layer: found?.record.layer ?? planned[0]!.layer, modulePath, targetName, symbolId,
-        improvement, reuse: false, dependencies: new Set(), unresolved: [], state: 'pending',
-        attempts: 0, version: 0, lastError: null,
+        improvement, reuse: false, dependencies: new Set(), sourceDependencies: new Map(), unresolved: [], state: 'pending',
+        attempts: 0, version: 0, lastError: null, lastCategory: null,
       }
       intent.node = node
       this.nodes.set(node.id, node)
@@ -303,12 +343,6 @@ export class EvolutionFlight {
       }
       const request = node.declaration ?? node.improvement!
       const explicit = new Set(request.dependsOn ?? [])
-      const text = node.declaration?.spec ?? node.improvement?.guidance ?? ''
-      for (const candidate of nodes) {
-        if (candidate.symbolId === node.symbolId) continue
-        if (mentions(text, candidate.symbolId)) explicit.add(candidate.symbolId)
-        else if (mentions(text, candidate.targetName)) explicit.add(candidate.targetName)
-      }
       for (const reference of explicit) {
         const matches = this.resolveNodeReference(reference)
         const dependency = matches.filter(candidate => !candidate.reuse).at(-1) ?? matches.at(-1)
@@ -321,6 +355,17 @@ export class EvolutionFlight {
         else if (!stored) unresolved.push(reference)
       }
       if (!node.reuse && node.state !== 'pending' && [...dependencies].some(id => !node.dependencies.has(id))) invalid.add(node.id)
+      // Prose is not a dependency declaration (e.g. "Do not call helper"). Only
+      // explicit dependsOn and imports parsed from an actual candidate create edges.
+      for (const [reference, seenDigest] of node.sourceDependencies) {
+        const matches = this.resolveNodeReference(reference)
+        const dependency = matches.filter(candidate => !candidate.reuse).at(-1) ?? matches.at(-1)
+        if (!dependency) continue // Missing imports still fail snapshot validation and enter repair.
+        if (this.options.store.layers.indexOf(dependency.layer) > this.options.store.layers.indexOf(node.layer)) continue
+        dependencies.add(dependency.id)
+        const currentDigest = dependency.output?.record.digest ?? (dependency.reuse ? this.base.get(dependency.modulePath)?.digest : undefined)
+        if (!node.reuse && node.state !== 'pending' && (dependency.state !== 'complete' || currentDigest !== seenDigest)) invalid.add(node.id)
+      }
       node.dependencies = dependencies
       node.unresolved = unresolved
     }
@@ -351,7 +396,7 @@ export class EvolutionFlight {
         const node = this.nodes.get(id)!
         return `${node.symbolId} now waits for ${[...node.dependencies].map(dependency => this.nodes.get(dependency)!.symbolId).join(', ')}`
       })
-      this.invalidate(invalid, `Dependency graph changed after dispatch: ${edges.join('; ')}. Regenerate using those in-memory dependency results.`)
+      this.invalidate(invalid, `Dependency graph changed after dispatch: ${edges.join('; ')}. Regenerate using those in-memory dependency results.`, 'dependency_changed')
     }
     if (this.sealed) {
       const unknown = this.intents.find(intent => !intent.node)
@@ -361,7 +406,7 @@ export class EvolutionFlight {
     }
   }
 
-  private invalidate(seeds: Set<string>, error: string): void {
+  private invalidate(seeds: Set<string>, error: string, category: EvolutionRepairCategory): void {
     for (;;) {
       const before = seeds.size
       for (const node of this.nodes.values()) if ([...node.dependencies].some(id => seeds.has(id))) seeds.add(node.id)
@@ -374,8 +419,21 @@ export class EvolutionFlight {
       node.controller?.abort(new Error(error))
       node.output = undefined
       node.lastError = error
+      node.lastCategory = category
       node.state = 'pending'
     }
+  }
+
+  private recordRepair(node: TaskNode, decision: EvolutionTaskRepairEvent['decision']): void {
+    const session = this.options.agent.session
+    if (!session) return // Library-only callers can supply an agent without a persisted session.
+    const label = `${node.kind}: ${node.symbolId}`
+    appendPluginRecord(original(session), 'plugin:dsh-code-evolution/task-repair', {
+      flightId: this.flightId, taskId: node.id.slice(0, 1024), symbolId: node.symbolId.slice(0, 1024),
+      modulePath: node.modulePath.slice(0, 1024), operation: node.kind, label: label.slice(0, 1024),
+      attempt: node.attempts, decision, category: node.lastCategory ?? 'unknown',
+      truncated: [node.id, node.symbolId, node.modulePath, label].some(value => value.length > 1024),
+    })
   }
 
   private pump(): void {
@@ -393,9 +451,13 @@ export class EvolutionFlight {
       if (node.state !== 'pending' || this.active.has(node.id) || node.unresolved.length) continue
       if (phase !== undefined && this.legacyPhase(node) !== phase) continue
       if ([...node.dependencies].some(id => this.nodes.get(id)!.state !== 'complete')) continue
-      if (node.attempts > this.maxRepairs) throw new Error(`${node.symbolId} exhausted ${this.maxRepairs} repair attempts: ${node.lastError}`)
+      if (node.attempts > this.maxRepairs) {
+        this.recordRepair(node, 'exhausted')
+        throw new Error(`${node.symbolId} exhausted ${this.maxRepairs} repair attempts: ${node.lastError}`)
+      }
       node.state = 'running'
       node.attempts++
+      if (node.lastError !== null) this.recordRepair(node, 'relaunch')
       node.controller = new AbortController()
       const version = node.version
       const signal = AbortSignal.any([this.signal, node.controller.signal])
@@ -406,8 +468,11 @@ export class EvolutionFlight {
       }).catch(error => {
         if (version !== node.version || this.signal.aborted) return
         node.lastError = message(error)
-        if (node.attempts > this.maxRepairs) this.fail(error)
-        else node.state = 'pending'
+        node.lastCategory = error instanceof CandidateValidationError ? error.category : error instanceof ModuleValidationError ? 'source_validation' : 'unknown'
+        if (node.attempts > this.maxRepairs) {
+          this.recordRepair(node, 'exhausted')
+          this.fail(error)
+        } else node.state = 'pending'
       }).finally(() => {
         this.active.delete(node.id)
         this.pumpSafely()
@@ -437,6 +502,7 @@ export class EvolutionFlight {
       if (found) dependencyPaths.add(found.modulePath)
     }
     const dependencyModules = [...dependencyPaths].flatMap(path => snapshot.get(path) ? [snapshot.get(path)!] : [])
+    for (const dependency of dependencyModules) this.validatePrimitiveModule(dependency.modulePath, dependency.source)
     const common = {
       language: store.language, primitiveContract, agent, signal, streamingContext,
       dependencyModules, lastError: node.lastError,
@@ -456,12 +522,28 @@ export class EvolutionFlight {
       })
     }
     signal.throwIfAborted()
+    this.validatePrimitiveModule(node.modulePath, out.source)
     const record = store.prepareModule(node.modulePath, out.source)
     this.validateTarget(node, record)
-    for (const symbol of existing?.functions ?? []) {
-      if (symbol.name !== node.targetName) validateFunctionContract(store.language, record.source, { name: symbol.name, signature: symbol.signature, isAsync: symbol.isAsync })
+    try {
+      for (const symbol of existing?.functions ?? []) {
+        if (symbol.name !== node.targetName) validateFunctionContract(store.language, record.source, { name: symbol.name, signature: symbol.signature, isAsync: symbol.isAsync })
+      }
+    } catch (error) {
+      throw new CandidateValidationError(node.modulePath, message(error), 'signature')
     }
+    node.sourceDependencies = new Map(record.imports.map(path => [path, snapshot.get(path)?.digest]))
     return { record, summary: out.summary, previousDigest: existing?.digest ?? null }
+  }
+
+  private validatePrimitiveModule(modulePath: string, source: string): void {
+    if (this.options.primitiveContract?.callConvention !== 'named-object' || this.validatedPrimitiveSources.get(modulePath) === source) return
+    try {
+      validatePrimitiveContract(this.options.store.language, source, this.options.primitiveContract, modulePath)
+      this.validatedPrimitiveSources.set(modulePath, source)
+    } catch (error) {
+      throw new CandidateValidationError(modulePath, message(error), error instanceof PrimitiveContractValidationError ? 'primitive_contract' : 'source_validation')
+    }
   }
 
   private validateTarget(node: TaskNode, record: ModuleRecord): void {
@@ -471,7 +553,7 @@ export class EvolutionFlight {
         isAsync: node.declaration?.isAsync,
       })
     } catch (error) {
-      throw new ModuleValidationError(record.modulePath, message(error))
+      throw new CandidateValidationError(record.modulePath, message(error), 'signature')
     }
   }
 
@@ -493,7 +575,9 @@ export class EvolutionFlight {
     if (!(error instanceof ModuleValidationError)) throw error
     const reason = message(error)
     const affected = new Set<string>()
+    let category: EvolutionRepairCategory = error instanceof CandidateValidationError ? error.category : 'source_validation'
     if (reason.startsWith('CAS conflict')) {
+      category = 'cas_conflict'
       if (publicationAttempt >= this.maxRepairs) throw error
       const prior = new Map(orderModules([...this.snapshot().values()]).map(record => [record.modulePath, record]))
       const latest = new Map((await this.options.store.listModules(this.signal)).map(record => [record.modulePath, record]))
@@ -512,7 +596,7 @@ export class EvolutionFlight {
       if (!node) throw error
       affected.add(node.id)
     }
-    this.invalidate(affected, reason)
+    this.invalidate(affected, reason, category)
     this.schedule()
   }
 
@@ -580,6 +664,7 @@ export class EvolutionFlight {
           // symbol owns its final contract, including a parameterizing improvement.
           if (!lastBySymbol.has(node.symbolId) || lastBySymbol.get(node.symbolId) === node) this.validateTarget(node, record)
         }
+        for (const record of snapshot.values()) this.validatePrimitiveModule(record.modulePath, record.source)
         store.validateSnapshot([...snapshot.values()])
         const modules = orderModules([...snapshot.values()])
         const writes: WriteModuleOptions[] = modules.flatMap(record => {

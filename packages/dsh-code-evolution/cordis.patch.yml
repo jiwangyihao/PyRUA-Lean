@@ -18,6 +18,8 @@
         legacyBatchScheduling: !!js process.env.DSH_CODE_EVOLUTION_LEGACY_BARRIERS === '1' 
         strictImproveContract: !!js process.env.DSH_CODE_EVOLUTION_STRICT_IMPROVE === '1'
         maxConcurrentSubagents: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_CONCURRENT || 8)
+        maxCatalogPromptChars: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_CATALOG_PROMPT_CHARS ?? 4000)
+        maxPublicIntentChars: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_PUBLIC_INTENT_CHARS ?? 2000)
         subagentProvider: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER
         subagentModel: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_MODEL
         subagentPreset: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PRESET

@@ -66,7 +66,7 @@ for (const language of ['typescript','python']) test(`${language}: one usage rec
     logs.push(...execFileSync('python3',['-I','-B','-c',program],{encoding:'utf8'}).trimEnd().split('\n'))
   }
   assert.equal(logs.length,1);assert.match(logs[0],/^__code_evolution_usage_fixture:/)
-  assert.deepEqual(JSON.parse(logs[0].slice('__code_evolution_usage_fixture:'.length)),{'skills/calc.twice':1,'skills/calc.inc':2})
+  assert.deepEqual(JSON.parse(logs[0].slice('__code_evolution_usage_fixture:'.length)),{version:2,coverage:'complete',counts:{'skills/calc.twice':[1,1],'skills/calc.inc':[2,2]}})
 })
 
 for (const language of ['typescript', 'python']) test(`${language}: local names and property reads do not load ambiguous repository modules`, async t => {

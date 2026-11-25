@@ -5,6 +5,8 @@ import type {} from '@deepseek-ai/dsh-attachment'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
 import { SubagentForkSystem1Evaluator } from './evaluator.js'
+import { OpenAIDecisionsSystem1Evaluator } from './decisions.js'
+import { System1JudgeHistory } from './context.js'
 import { installSystem1Hooks } from './monitor.js'
 import { MonitoredActionRegistry } from './registry.js'
 import { System1AdmissionCoordinator } from './admission.js'
@@ -27,6 +29,17 @@ const TokenPricing = z.union([z.object({
 })])
 
 export const Config: z<System1Config> = z.object({
+  backend: z.union(['chat', 'openai-decisions']).default('chat'),
+  decisionsEndpoint: z.string(),
+  decisionsModel: z.union(['gpt-6-luna', 'openai/gpt-6-luna-decisions']).default('gpt-6-luna'),
+  stopThreshold: z.number().default(0.70),
+  admitThreshold: z.number().default(0.75),
+  recentJudgmentsWindow: z.number().default(3),
+  historyMaxBytes: z.number().default(8 * 1024 * 1024),
+  historyMaxImages: z.number().default(12),
+  contextMaxBytes: z.number().default(24 * 1024 * 1024),
+  contextMaxImages: z.number().default(128),
+  contextMaxPixels: z.number().default(64 * 1024 * 1024),
   provider: z.string(),
   model: z.string(),
   reasoningEffort: z.string() as z<System1Config['reasoningEffort']>,
@@ -51,8 +64,8 @@ export const Config: z<System1Config> = z.object({
   admission: z.object({
     enabled: z.boolean().default(false),
     prewriteTimeoutMs: z.number().default(15_000),
-    candidateWaitMs: z.number().default(200),
-    evaluateTimeoutMs: z.number().default(2000),
+    candidateWaitMs: z.number().default(2000),
+    evaluateTimeoutMs: z.number().default(5000),
     maxCandidateChars: z.number().default(16_384),
     maxContextChars: z.number().default(32_768),
     maxChainedPrograms: z.number().default(1),
@@ -65,6 +78,12 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
   if (rawConfig.agentPreset) throw new Error('Read-only System 1 inference cannot mount agentPreset; configure provider/model instead')
   for (const [key, value, maximum] of [
     ['maxInFlight', rawConfig.maxInFlight, 1024], ['evaluateTimeoutMs', rawConfig.evaluateTimeoutMs, 2_147_483_647],
+    ['recentJudgmentsWindow', rawConfig.recentJudgmentsWindow, 32],
+    ['historyMaxBytes', rawConfig.historyMaxBytes, 24 * 1024 * 1024],
+    ['historyMaxImages', rawConfig.historyMaxImages, 128],
+    ['contextMaxBytes', rawConfig.contextMaxBytes, 64 * 1024 * 1024],
+    ['contextMaxImages', rawConfig.contextMaxImages, 128],
+    ['contextMaxPixels', rawConfig.contextMaxPixels, 256 * 1024 * 1024],
     ['admission.prewriteTimeoutMs', rawConfig.admission?.prewriteTimeoutMs, 2_147_483_647],
     ['admission.candidateWaitMs', rawConfig.admission?.candidateWaitMs, 60_000],
     ['admission.evaluateTimeoutMs', rawConfig.admission?.evaluateTimeoutMs, 2_147_483_647],
@@ -78,6 +97,11 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
   ] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > maximum)) throw new Error(`Invalid System 1 ${key}`)
   }
+  for (const threshold of [rawConfig.stopThreshold, rawConfig.admitThreshold]) {
+    if (threshold !== undefined && (!Number.isFinite(threshold) || threshold <= 0.5 || threshold > 1)) throw new Error('Invalid System 1 probability threshold')
+  }
+  const backend = process.env.DSH_PTC_SYSTEM1_BACKEND ?? rawConfig.backend ?? 'chat'
+  if (backend !== 'chat' && backend !== 'openai-decisions') throw new Error('Invalid System 1 backend')
   for (const pricing of [rawConfig.pricing, rawConfig.admission?.pricing]) {
     if (!pricing) continue
     if (typeof pricing.currency !== 'string' || !pricing.currency.trim()) throw new Error('System 1 pricing requires a currency')
@@ -86,8 +110,9 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
       if (rate !== undefined && (!Number.isFinite(rate) || rate < 0)) throw new Error('Invalid System 1 token tariff')
     }
   }
-  const config = {
+  const config: PtcSystem1Service['config'] = {
     ...rawConfig,
+    backend,
     failClosed: rawConfig.failClosed ?? true,
     policy: rawConfig.policy ?? '',
     maxInFlight: rawConfig.maxInFlight ?? 8,
@@ -95,7 +120,11 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     rootToolName: rawConfig.rootToolName ?? 'run_code',
   }
   const registry = new MonitoredActionRegistry()
-  let evaluator: System1Evaluator = new SubagentForkSystem1Evaluator(ctx, config)
+  const history = new System1JudgeHistory(config)
+  const recent = (agentId: string) => history.recent(agentId)
+  let evaluator: System1Evaluator = backend === 'openai-decisions'
+    ? new OpenAIDecisionsSystem1Evaluator(ctx, config, recent)
+    : new SubagentForkSystem1Evaluator(ctx, config, recent)
   const summaries = new Map<string, System1RunSummary>()
   let observationProvider: { owner: string; capture: (signal: AbortSignal) => Promise<System1Observation | undefined> } | undefined
   let admission: System1AdmissionCoordinator
@@ -129,6 +158,12 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     recordRunSummary(agentId: string, summary: System1RunSummary) {
       summaries.set(agentId, summary)
     },
+    recentJudgments: recent,
+    recordJudgment(agentId, entry) {
+      history.record(agentId, entry)
+      if (entry.verdict.actualJudgment) ctx.emit?.('system1/judgment', { agentId, entry, retained: history.recent(agentId).includes(entry) })
+    },
+    clearAgentHistory(agentId) { history.clear(agentId); summaries.delete(agentId) },
     registerObservationProvider(owner, capture) {
       if (observationProvider) throw new Error(`System 1 observation provider is already registered by ${observationProvider.owner}`)
       const provider = { owner, capture }
@@ -142,7 +177,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     setPrewriter(prewriter) { admission.setPrewriter(prewriter) },
     wrapExecutor(executor, host) { return admission.wrapExecutor(executor, host) },
     cancelAdmission(agentId, reason) { admission.cancel(agentId, reason) },
-    disposeAdmissions() { admission.dispose() },
+    disposeAdmissions() { admission.dispose(); history.clearAll(); summaries.clear() },
   }
   admission = new System1AdmissionCoordinator(ctx, service)
   return service
@@ -167,6 +202,7 @@ export function apply(ctx: Context, config: System1Config = {}): void {
   })
   ctx.on('agent/disposed', ({ agent }) => {
     service.cancelAdmission(agent.id, 'Agent disposed')
+    service.clearAgentHistory(agent.id)
     const dispose = disposers.get(agent.id)
     if (dispose) {
       disposers.delete(agent.id)
@@ -182,6 +218,9 @@ export function apply(ctx: Context, config: System1Config = {}): void {
 
 export { MonitoredActionRegistry } from './registry.js'
 export { SYSTEM1_VERDICT_SCHEMA, SYSTEM1_ADMISSION_SCHEMA, SubagentForkSystem1Evaluator, normalizeVerdict, normalizeAdmissionVerdict } from './evaluator.js'
+export { OpenAIDecisionsSystem1Evaluator } from './decisions.js'
+export { System1JudgeHistory, buildSystem1Context, mainVisibleMessages, decisionsInput } from './context.js'
+export type { System1ContextStats } from './context.js'
 export { System1AdmissionCoordinator } from './admission.js'
 export { ReadOnlySystem1Prewriter, SYSTEM1_PREWRITE_SCHEMA } from './prewriter.js'
 export { inferSystem1Json, usageCost } from './inference.js'
@@ -208,5 +247,8 @@ export type {
   System1Image,
   System1Observation,
   System1RunSummary,
+  System1JudgeHistoryEntry,
+  System1RawDecision,
+  System1DecisionAnswer,
   System1Verdict,
 } from './types.js'

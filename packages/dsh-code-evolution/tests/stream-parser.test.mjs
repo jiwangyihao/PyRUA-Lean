@@ -156,3 +156,34 @@ test('declaration-like text in composition strings and comments is never dispatc
     assert.deepEqual(improvements, [], language)
   }
 })
+
+for (const language of ['python', 'typescript']) test(`${language}: baseline description/code JSON streams without structured fields or full-call fallback`, () => {
+  const code = language === 'python'
+    ? 'async def convert(value: float) -> float:\n    """Return meters with a documented tolerance."""\n    ...\n# === COMPOSITION ===\nresult = await convert(0.25)\n'
+    : '/** Return meters with a documented tolerance. */\ndeclare function convert(value: number): Promise<number>;\n// === COMPOSITION ===\nconst result = await convert(0.25);\n'
+  for (const args of [{ description: 'Read a value', code }, { code, description: 'Read a value' }]) {
+    const raw = JSON.stringify(args)
+    for (let split = 0; split <= raw.length; split++) {
+      const { decoder, output } = collectDecoder()
+      decoder.push(raw.slice(0, split))
+      decoder.push(raw.slice(split))
+      assert.deepEqual(decoder.finish(), args)
+      assert.equal(output.code, code)
+      assert.equal(output.ends, 1)
+      assert.deepEqual(output.declarations, [])
+      assert.deepEqual(output.improvements, [])
+    }
+    const { decoder, output } = collectDecoder()
+    for (const character of raw) decoder.push(character)
+    assert.ok(output.codePieces.length > 1, 'code emits incrementally before final-call decoding')
+    assert.deepEqual(decoder.finish(), args)
+    const { parser, declarations, improvements } = collectParser(language)
+    for (const part of output.codePieces) parser.push(part)
+    parser.finish()
+    const expected = parseDeclarativeCodeBlock(language, code)
+    assert.deepEqual(declarations, expected.declarations)
+    assert.deepEqual(improvements, expected.improvements)
+    assert.equal(declarations.length, 1)
+    assert.match(declarations[0].spec, /Return meters/)
+  }
+})

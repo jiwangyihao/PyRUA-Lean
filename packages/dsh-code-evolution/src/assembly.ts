@@ -2,7 +2,7 @@ import { posix } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import ts from 'typescript'
 import type { LayeredCodeStore } from './store.js'
-import { meteredTypeScript } from './metering.js'
+import { meteredTypeScript, meteredTypeScriptProgram, pythonMeteringRuntime, typeScriptMeteringRuntime } from './metering.js'
 import { sourceTypeChecker } from './source-analysis.js'
 import type { ModuleRecord, PrimitiveContract } from './types.js'
 
@@ -27,7 +27,7 @@ for n in ast.walk(tree):
  if isinstance(n,ast.Import): modules.update(a.name.replace('.', '/') for a in n.names)
  if isinstance(n,ast.ImportFrom) and n.module:
   p=n.module.replace('.', '/'); modules.add(p); modules.update(p+'/'+a.name for a in n.names)
-flush=ast.parse('print(__ce_prefix + __ce_json.dumps(__ce_counts))').body
+flush=ast.parse('__ce_flush()').body
 body=ast.Try(body=tree.body or [ast.Pass()],handlers=[],orelse=[],finalbody=flush)
 wrapped=ast.unparse(ast.fix_missing_locations(body)) if sys.argv[1]=='meter' else None
 print(json.dumps([sorted(names),sorted(modules),wrapped]))`
@@ -104,21 +104,7 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
       '    if "." in path: setattr(__ce_module(path.rpartition(".")[0], True), path.rpartition(".")[2], obj)',
       '    return obj',
     ]
-    if (prefix !== null) parts.push(
-      'import ast as __ce_ast',
-      'import json as __ce_json',
-      `__ce_prefix = ${quote(prefix)}`,
-      '__ce_counts = {}',
-      'def __ce_hit(key): __ce_counts[key] = __ce_counts.get(key, 0) + 1',
-      'def __ce_compile(text, filename, names):',
-      '    tree = __ce_ast.parse(text, filename)',
-      '    for node in tree.body:',
-      '        if not isinstance(node, (__ce_ast.FunctionDef, __ce_ast.AsyncFunctionDef)) or node.name not in names: continue',
-      '        call = __ce_ast.Expr(value=__ce_ast.Call(func=__ce_ast.Name(id="__ce_log",ctx=__ce_ast.Load()),args=[__ce_ast.Constant(names[node.name])],keywords=[]))',
-      '        doc = __ce_ast.get_docstring(node, clean=False) is not None',
-      '        node.body.insert(int(doc), __ce_ast.copy_location(call, node.body[0]))',
-      '    return compile(__ce_ast.fix_missing_locations(tree), filename, "exec")',
-    )
+    if (prefix !== null) parts.push(...pythonMeteringRuntime(prefix))
     for (const m of ordered) {
       const module = m.modulePath.replaceAll('/', '.')
       const filename=quote('<repo:'+m.modulePath+'@'+m.digest.slice(0,12)+'>')
@@ -126,7 +112,7 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
       if (prefix === null) parts.push(`exec(compile(${quote(m.source)}, ${filename}, "exec"), __ce_dict)`)
       else {
         const ids=Object.fromEntries(m.functions.map(fn=>[fn.name,fn.id]))
-        parts.push('__ce_dict["__ce_log"] = __ce_hit', `exec(__ce_compile(${quote(m.source)}, ${filename}, ${quote(ids)}), __ce_dict)`)
+        parts.push(`exec(__ce_compile(${quote(m.source)}, ${filename}, ${quote(ids)}, __ce_dict), __ce_dict)`)
       }
     }
     for (const [name,m] of aliases) parts.push(`${name} = __ce_modules[${quote(m.modulePath.replaceAll('/', '.'))}].${name}`)
@@ -136,18 +122,25 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
   // SourceFile offsets are used only to replace import declarations. Strings,
   // comments, local variables, default parameters and named aliases stay intact.
   const chunks = ['const __ce_modules = Object.create(null);']
-  if (prefix !== null) chunks.push('const __ce_counts = Object.create(null); const __ce_hit = id => { __ce_counts[id] = (__ce_counts[id] ?? 0) + 1 };')
+  if (prefix !== null) chunks.push(typeScriptMeteringRuntime(prefix))
   for (const mod of ordered) {
-    const compiled = ts.transpileModule(prefix === null ? mod.source : meteredTypeScript(mod), {compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.CommonJS}, fileName:mod.modulePath+'.ts'}).outputText
+    const metered = prefix === null ? undefined : meteredTypeScript(mod)
+    const compiled = ts.transpileModule(metered?.source ?? mod.source, {compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.CommonJS}, fileName:mod.modulePath+'.ts'}).outputText
+    if (metered) {
+      chunks.push(`__ce_register(${quote(metered.functionIds)});`)
+      if (mod.functions.some(fn => !metered.functionIds.includes(fn.id))) chunks.push('__ce_partial = true;')
+    }
     const mapping = Object.fromEntries(mod.imports.map(path => [path, path]))
     const tree = ts.createSourceFile('module.ts',mod.source,ts.ScriptTarget.Latest,true)
     for (const node of tree.statements) if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const raw=node.moduleSpecifier.text, path=resolveImport(mod.modulePath,raw)
       if (needed.has(path)) mapping[raw]=path
     }
+    if (metered) chunks.push(`{ const ${metered.helpers.enter} = __ce_enter, ${metered.helpers.complete} = __ce_complete, ${metered.helpers.leave} = __ce_leave;`)
     chunks.push(`{ const exports = __ce_modules[${quote(mod.modulePath)}] = Object.create(null);`,
       `const require = name => { const table = ${quote(mapping)}; if (!Object.hasOwn(table,name) || !Object.hasOwn(__ce_modules,table[name])) throw Error('Unresolved repository import: '+name); return __ce_modules[table[name]] };`, compiled)
     chunks.push('}')
+    if (metered) chunks.push('}')
   }
   const bindings: string[]=[]
   for (const node of [...tree.statements].reverse()) if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -160,6 +153,6 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
     source=source.slice(0,node.getStart(tree))+'\n'+source.slice(node.end)
   }
   for (const [name,mod] of aliases) bindings.push(`const ${name}=__ce_modules[${quote(mod.modulePath)}][${quote(name)}];`)
-  const body = prefix === null ? source : `try {\n${source}\n} finally { console.log(${quote(prefix)} + JSON.stringify(__ce_counts)) }`
+  const body = prefix === null ? source : meteredTypeScriptProgram(source)
   return [...chunks,...bindings,body].join('\n')
 }

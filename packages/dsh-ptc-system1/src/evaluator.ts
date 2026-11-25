@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { MAX_REASON_CHARS } from './types.js'
-import type { System1AdmissionInput, System1AdmissionVerdict, System1Config, System1EvaluateInput, System1Evaluator, System1Verdict } from './types.js'
+import type { System1AdmissionInput, System1AdmissionVerdict, System1Config, System1EvaluateInput, System1Evaluator, System1JudgeHistoryEntry, System1Verdict } from './types.js'
 import { inferSystem1Json } from './inference.js'
 
 export const SYSTEM1_VERDICT_SCHEMA: ObjectJsonSchema = {
@@ -48,7 +48,7 @@ export function normalizeVerdict(
   }
 }
 
-function buildSystem1Prompt(input: System1EvaluateInput): string {
+export function buildSystem1Prompt(input: System1EvaluateInput): string {
   const policy = input.policy.trim() ? `\nOPERATOR POLICY:\n${input.policy.trim()}` : ''
   const semantics = input.monitoredSpec.description ? ` (${input.monitoredSpec.description})` : ''
   const prior = input.previousSteps.map(s => ({
@@ -65,16 +65,21 @@ function buildSystem1Prompt(input: System1EvaluateInput): string {
     owner: input.step.owner,
     args: input.step.args,
     isError: input.step.isError,
-    result: input.step.resultText.slice(0, 2000),
+    result: input.step.resultText,
     observationState: input.step.observation?.state,
     observationNote: input.step.observation?.note,
+    captureError: input.step.observation?.captureError,
+    terminal: input.step.observation?.terminal,
+    program: input.step.observation?.program,
+    sequence: input.step.observation?.sequence,
   }
+  // Current evidence remains complete; only legacy prior-step summaries are abbreviated.
   const images = input.step.observation?.images ?? []
   return [
     'You are the asynchronous System 1 execution monitor.',
     `Inspect step #${input.step.stepIndex} (${input.step.toolName}${semantics}) executed inside a running PTC program.`,
     'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
-    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. If evidence is missing, contradictory, or shows an unrecovered error/misalignment, return stop: true with a concise reason.',
+    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
     policy,
     `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`,
     `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
@@ -100,6 +105,23 @@ export function normalizeAdmissionVerdict(raw: unknown, evaluator: string, laten
   return { admit: value.admit, reason: value.reason.trim(), actualJudgment: true, evaluator, latencyMs }
 }
 
+export function buildAdmissionPrompt(input: System1AdmissionInput): string {
+  const views = input.actualPostState.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
+  return [
+    'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
+    'Compare its explicit assumptions with the preceding program outcome and actual post-state, including every attached image.',
+    'Admit only if the exact code remains appropriate and safe. Reject missing, stale, contradictory or terminal evidence; explain how to replan.',
+    `OPERATOR POLICY:\n${input.policy}`,
+    `CANDIDATE CODE:\n${input.candidateCode}`,
+    `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
+    `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
+      ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
+    })) })}`,
+    `CURRENT STEP: ACTUAL POST STATE:\n${JSON.stringify({ ...input.actualPostState, images: undefined })}`,
+    views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
+  ].join('\n\n')
+}
+
 /** The public evaluator uses one-shot inference, not a tool-capable child Agent. */
 export class SubagentForkSystem1Evaluator implements System1Evaluator {
   readonly name = 'read-only-system1'
@@ -107,6 +129,7 @@ export class SubagentForkSystem1Evaluator implements System1Evaluator {
   constructor(
     private readonly ctx: Context,
     private readonly config: System1Config = {},
+    private readonly history: (agentId: string) => readonly System1JudgeHistoryEntry[] = () => [],
   ) {
     if (config.agentPreset) throw new Error('Read-only System 1 inference cannot mount agentPreset; configure provider/model instead')
   }
@@ -116,6 +139,7 @@ export class SubagentForkSystem1Evaluator implements System1Evaluator {
       agent: input.agent, runId: input.runId, purpose: 'system1-monitor',
       prompt: buildSystem1Prompt(input), images: input.step.observation?.images,
       schema: SYSTEM1_VERDICT_SCHEMA,
+      context: { config: this.config, history: input.recentJudgments ?? this.history(input.agent.id), sourceInput: input },
       signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.evaluateTimeoutMs ?? 60_000)]),
       options: this.config, pricing: this.config.pricing,
     })
@@ -124,24 +148,12 @@ export class SubagentForkSystem1Evaluator implements System1Evaluator {
 
   async evaluateAdmission(input: System1AdmissionInput): Promise<System1AdmissionVerdict> {
     const started = performance.now()
-    const views = input.actualPostState.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
-    const prompt = [
-      'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
-      'Compare its explicit assumptions with the preceding program outcome and actual post-state, including every attached image.',
-      'Admit only if the exact code remains appropriate and safe. Reject missing, stale, contradictory or terminal evidence; explain how to replan.',
-      `OPERATOR POLICY:\n${input.policy}`,
-      `CANDIDATE CODE:\n${input.candidateCode}`,
-      `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
-      `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
-        stepIndex: step.stepIndex, toolName: step.toolName, isError: step.isError, resultText: step.resultText.slice(0, 2000),
-      })) })}`,
-      `ACTUAL POST STATE:\n${JSON.stringify({ ...input.actualPostState, images: undefined })}`,
-      views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
-    ].join('\n\n')
+    const prompt = buildAdmissionPrompt(input)
     const raw = await inferSystem1Json(this.ctx, {
       agent: input.agent, runId: input.runId, purpose: 'system1-admission', prompt,
       images: input.actualPostState.images, schema: SYSTEM1_ADMISSION_SCHEMA,
-      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.admission?.evaluateTimeoutMs ?? 2000)]),
+      context: { config: this.config, history: input.recentJudgments ?? this.history(input.agent.id), sourceInput: input },
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.admission?.evaluateTimeoutMs ?? 5000)]),
       options: this.config, pricing: this.config.pricing,
     })
     return normalizeAdmissionVerdict(raw, this.name, performance.now() - started)

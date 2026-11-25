@@ -68,6 +68,7 @@ test('end-to-end (a)(b)(c)(d): declare new layered functions using host robo pri
       '    """Move above pose."""',
       '    ...',
       '# @layer skills',
+      '# @depends primitives/move_above.move_above',
       'def pick_object(pose, clearance=0.05):',
       '    """Pick object using move_above."""',
       '    ...',

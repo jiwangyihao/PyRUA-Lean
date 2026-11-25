@@ -67,6 +67,8 @@ export interface RobotReady {
   host_control_token_env: 'PYRUALEAN_HOST_CONTROL_TOKEN' | null
   max_turns: number
   max_executions: number
+  /** Explicit host configuration only; absence means unknown, never no-VLA. */
+  vla_enabled?: boolean
   out_dir: string
   workspace: string
 }
@@ -142,6 +144,7 @@ export function validateReady(value: unknown, now = Date.now()): RobotReady {
     required(value.host_control_socket === null && value.host_control_token_env === null, 'direct mode cannot have host control')
   }
   required(value.max_turns === 40 && value.max_executions === 40, 'both episode budgets must be 40')
+  required(value.vla_enabled === undefined || typeof value.vla_enabled === 'boolean', 'invalid VLA mode')
   required(nonempty(value.workspace) && isAbsolute(value.workspace) && !value.workspace.includes('\0'), 'workspace must be absolute')
   required(nonempty(value.out_dir) && isAbsolute(value.out_dir) && !value.out_dir.includes('\0'), 'out_dir must be absolute')
   outsideWorkspace(value.workspace, value.out_dir)
@@ -393,12 +396,122 @@ export function dispatchLogContent(content: ContentBlock[]): ContentBlock[] {
   })
 }
 
+const PHYSICAL_METHODS = new Set([
+  'move', 'move_to', 'move_delta', 'move_pose', 'move_both', 'move_base', 'move_waist',
+  'rotate_wrist', 'rotate_pitch', 'set_gripper', 'grasp', 'scripted_grasp', 'release',
+  'place', 'open', 'close', 'navigate_to', 'home', 'wait_for_check',
+  'rldx_skill', 'rldx_arm', 'pi0_pick', 'pi0_doubled', 'lingbot_act',
+])
+interface ProgramToken { value: string; literal: boolean }
+
+/** Lex only executable tokens. Unknown syntax opts out, never executes or evaluates source. */
+function programTokens(code: string, language: 'typescript' | 'python'): ProgramToken[] {
+  const tokens: ProgramToken[] = []
+  for (let i = 0; i < code.length;) {
+    const char = code[i]!
+    if (/\s/.test(char)) { i++; continue }
+    if (language === 'python' && char === '#' || language === 'typescript' && code.startsWith('//', i)) {
+      const end = code.indexOf('\n', i); i = end < 0 ? code.length : end + 1; continue
+    }
+    if (language === 'typescript' && code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2); if (end < 0) return []; i = end + 2; continue
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      const triple = language === 'python' && code.startsWith(char.repeat(3), i)
+      const quote = triple ? char.repeat(3) : char
+      i += quote.length
+      const start = i
+      let escaped = false
+      while (i < code.length && !code.startsWith(quote, i)) {
+        if (code[i] === '\\') { escaped = true; i += 2 } else i++
+      }
+      if (i >= code.length) return []
+      if (char === '`' && code.slice(start, i).includes('${')) return []
+      tokens.push({ value: escaped || triple || char === '`' ? '' : code.slice(start, i), literal: true })
+      i += quote.length; continue
+    }
+    // A JavaScript regexp can contain apparent calls. Conservatively skip opaque slash syntax.
+    if (language === 'typescript' && char === '/') return []
+    if (/[A-Za-z_$]/.test(char)) {
+      const start = i++
+      while (i < code.length && /[A-Za-z0-9_$]/.test(code[i]!)) i++
+      tokens.push({ value: code.slice(start, i), literal: false }); continue
+    }
+    tokens.push({ value: char, literal: false }); i++
+  }
+  return tokens
+}
+
+/** Positive evidence of an exposed action; observations, finish, comments and opaque calls opt out. */
+export function containsPhysicalAction(ready: RobotReady, code: string, language: 'typescript' | 'python'): boolean {
+  const tokens = programTokens(code, language)
+  const methods = interfaceTools(ready)
+  const exposed = new Set(methods.filter(tool => tool.kind === 'method').map(tool => tool.name))
+  const physical = (name: string): boolean => PHYSICAL_METHODS.has(name) && (!methods.length || exposed.has(name))
+  const aliases = new Map<string, string>([['tools', '@tools'], ['robo', '@robo']])
+  const value = (index: number): string | undefined => tokens[index]?.value
+  const reference = (index: number): { binding: string; end: number } | undefined => {
+    if (tokens[index]?.literal) return undefined
+    const binding = aliases.get(value(index) ?? '')
+    if (!binding) return undefined
+    if (binding !== '@tools' && binding !== '@robo') return { binding, end: index + 1 }
+    if (value(index + 1) === '.' && tokens[index + 2] && !tokens[index + 2]!.literal) {
+      return { binding: value(index + 2)!, end: index + 3 }
+    }
+    if (value(index + 1) === '[' && tokens[index + 2]?.literal && value(index + 3) === ']') {
+      return { binding: value(index + 2)!, end: index + 4 }
+    }
+    return { binding, end: index + 1 }
+  }
+  let action = false
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i]!.literal || value(i - 1) === '.') continue
+    // Plain aliases are followed in source order; reassignment invalidates the old binding.
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value(i)!) && value(i + 1) === '=' && value(i + 2) !== '='
+      && value(i - 1) !== '.' && value(i - 1) !== '=') {
+      const ref = reference(i + 2)
+      aliases.delete(value(i)!)
+      if (ref && value(ref.end) !== '(') aliases.set(value(i)!, ref.binding)
+    }
+    // Registered TypeScript object destructuring, including renamed methods.
+    if (value(i) === '{' && ['const', 'let', 'var'].includes(value(i - 1) ?? '')) {
+      const end = tokens.findIndex((token, index) => index > i && token.value === '}')
+      const root = end > i && value(end + 1) === '=' ? reference(end + 2) : undefined
+      if (root?.binding === '@tools' || root?.binding === '@robo') {
+        for (let j = i + 1; j < end; j++) {
+          const member = value(j)!
+          if (value(j - 1) !== '{' && value(j - 1) !== ',') continue
+          const alias = value(j + 1) === ':' ? value(j + 2) : member
+          if (alias) aliases.set(alias, member)
+        }
+      }
+    }
+    const ref = reference(i)
+    if (!ref || value(ref.end) !== '(') continue
+    if (ref.binding === 'finish' || ref.binding === 'mcp__pyrualean__finish') return false
+    if (physical(ref.binding)) action = true
+    if (ref.binding !== 'mcp__pyrualean__robot_call') continue
+    // The MCP call names its robot method in the first argument object, never in arbitrary strings.
+    if (value(ref.end + 1) !== '{') continue
+    let depth = 0
+    for (let j = ref.end + 1; j < tokens.length; j++) {
+      if (['{', '[', '('].includes(value(j)!)) depth++
+      if (['}', ']', ')'].includes(value(j)!)) { if (--depth === 0) break }
+      if (depth === 1 && value(j) === 'method' && value(j + 1) === ':' && tokens[j + 2]?.literal
+        && physical(value(j + 2)!)) action = true
+    }
+  }
+  return action
+}
+
 export class EpisodeGate {
   readonly embodied: { terminal: boolean; reason: string | null } = { terminal: false, reason: null }
   finish: Finish | null = null
   stopReason: string | null = null
   admittedGenerations = 0
   executions = 0
+  admittedSpeculativeExecutions = 0
+  private speculativeCall: string | undefined
   runCodeCalls = 0
   robotCalls = 0
   deadlineMs: number
@@ -435,6 +548,15 @@ export class EpisodeGate {
     if (this.admittedGenerations >= this.ready.max_turns) { this.close('generation_limit'); return false }
     this.admittedGenerations++
     return true
+  }
+  canExecuteSpeculative(now = Date.now()): boolean {
+    return !this.denial(now) && !this.embodied.terminal && this.executions < this.ready.max_executions
+  }
+  reserveSpeculative(callId: string): void { this.speculativeCall = callId }
+  takeSpeculative(callId: string): boolean {
+    const matched = this.speculativeCall !== undefined && this.speculativeCall === callId
+    if (matched) this.speculativeCall = undefined
+    return matched
   }
   admitTool(name: string, nested: boolean, now = Date.now()): string | undefined {
     const denied = this.denial(now)
@@ -500,6 +622,7 @@ export class EpisodeGate {
       effective_deadline_ms: this.effectiveDeadline(), absolute_deadline_ms: this.absoluteDeadlineMs,
       rate_limit_unresolved: this.rateLimitUnresolved,
       counts: { admitted_generations: this.admittedGenerations, executions: this.executions,
+        admitted_speculative_executions: this.admittedSpeculativeExecutions,
         run_code_calls: this.runCodeCalls, robot_calls: this.robotCalls },
     }
   }

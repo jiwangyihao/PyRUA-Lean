@@ -11,6 +11,7 @@ import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createPtcSystem1Service, inferSystem1Json, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
+import { deadlineScope } from '../lib/prewriter.js'
 
 const candidate = { candidateCode: 'await tools.act({ id: 3 })', assumedContextSummary: 'Actions one and two completed successfully.', description: 'Perform the next action' }
 const primaryCode = 'await Promise.all([tools.act({ id: 1 }), tools.act({ id: 2 })])'
@@ -31,7 +32,9 @@ async function fixture(options = {}) {
   ctx.provide('attachments', { async admitPromptContent(parts) {
     return parts.map(part => part.type === 'image' ? { type: 'image', attachment } : part)
   } })
-  ctx.provide('llm', { async prepareCall(config) {
+  ctx.provide('llm', { async resolveModelInfo() {
+    return { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }
+  }, async prepareCall(config) {
     return { config, async *stream(request) {
       requests.push(request)
       assert.deepEqual(request.tools, [])
@@ -110,7 +113,8 @@ async function fixture(options = {}) {
     return options.observation ? options.observation({ program, sequence }) : { state: { sequence }, program, sequence, images: [image] }
   })
   const canonical = new PtcExecutor(ctx, { maxParallelSubCalls: 1 }, () => 1)
-  const executor = service.wrapExecutor(canonical, { canExecute: () => open, prewriteContext: 'TypeScript function body; tools.act({id:number}) is the only action.', shouldPrewrite: options.shouldPrewrite })
+  const executor = service.wrapExecutor(canonical, { canExecute: () => open, prewriteContext: 'TypeScript function body; tools.act({id:number}) is the only action.',
+    shouldPrewrite: options.shouldPrewrite, beforeSpeculativeExecute: options.beforeSpeculativeExecute, remainingTimeMs: options.remainingTimeMs })
   const events = type => session.snapshotEvents().filter(event => event.type === type)
   return { ctx, service, session, agent, calls, roots, phases, requests, events, stamp,
     get maxActions() { return maxActions },
@@ -172,10 +176,11 @@ test('prewrite overlaps actual PTC actions; admit executes once through the cano
     assert.ok(time('program2:start') >= time('system1-admission:end'))
     assert.match(contextText(result), /Executed the following admitted program/)
     assert.equal(f.requests.find(request => request.purpose === 'system1-prewrite').provider, 'main-route')
+    assert.equal(f.requests.find(request => request.purpose === 'system1-prewrite').reasoningEffort, 'low')
     const judgment = f.requests.find(request => request.purpose === 'system1-admission')
     assert.equal(judgment.provider, 'judge-route')
-    assert.equal(judgment.messages[0].content[1].type, 'image')
-    assert.match(judgment.messages[0].content[0].text, /main-view/)
+    assert.ok(judgment.messages.some(message => message.content.some(block => block.type === 'image')))
+    assert.match(judgment.messages.flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n'), /main-view/)
   } finally { releaseAction.resolve(); await f.dispose() }
 })
 
@@ -208,7 +213,8 @@ test('missing optional admission evaluator and failClosed evaluator errors safel
       const result = await f.execute()
       assert.deepEqual(f.calls, [1, 2])
       assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.actualJudgment, false)
-      assert.match(contextText(result), /does not implement admission|judge unavailable|Invalid or non-model/)
+      assert.equal(contextText(result), '')
+      assert.ok(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.reason)
     } finally { await f.dispose() }
   }
 })
@@ -225,7 +231,8 @@ test('terminal, absent, failed and stale final evidence rejects even when monito
         const result = await f.execute()
         assert.deepEqual(f.calls, [1, 2])
         assert.equal(f.requests.some(request => request.purpose === 'system1-admission'), false)
-        assert.match(contextText(result), /terminal|stale|snapshot unavailable|No final state/)
+        assert.equal(contextText(result), '')
+        assert.match(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.reason, /terminal|stale|snapshot unavailable|No final state/)
       } finally { await f.dispose() }
     }
   }
@@ -276,8 +283,9 @@ test('prewrite and admission timeouts are bounded even when custom callbacks ign
       const result = await f.execute()
       assert.ok(performance.now() - start < 800)
       assert.deepEqual(f.calls, [1, 2])
-      assert.match(contextText(result), /timeout|aborted/i)
-      assert.ok(result.additionalContexts.flatMap(message => message.content).some(block => block.type === 'image'))
+      assert.equal(contextText(result), '')
+      assert.equal(result.additionalContexts.length, 0)
+      assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.actualJudgment, false)
     } finally { clearTimeout(keepAlive); await f.dispose() }
   }
 })
@@ -294,7 +302,8 @@ test('late canceled author result cannot execute and host closure during admissi
     release.resolve()
     const result = await work
     assert.deepEqual(f.calls, [1, 2])
-    assert.match(contextText(result), /Superseded/)
+    assert.equal(contextText(result), '')
+    assert.match(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.reason, /Superseded/)
   } finally { release.resolve(); await f.dispose() }
   const second = await fixture()
   second.service.setEvaluator({ name: 'closing-judge', evaluate: async () => ({ stop: false, replan: false, reason: 'ok', actualJudgment: true }),
@@ -312,7 +321,7 @@ test('tool-call model output cannot invoke tools, create Agents, or alter the ph
     const result = await f.execute()
     assert.deepEqual(f.calls, [1, 2])
     assert.equal(f.roots.length, 1)
-    assert.match(contextText(result), /attempted a tool call/)
+    assert.equal(contextText(result), '')
     const end = f.events('plugin:dsh-ptc-system1/inference-end').find(event => event.data.purpose === 'system1-prewrite')
     assert.equal(end.data.status, 'error')
     assert.equal(end.data.usage, undefined, 'unreported canceled usage must not be fabricated')
@@ -331,7 +340,7 @@ test('raw admission rejects malformed JSON and tool calls, accounts true usage a
       const end = f.events('plugin:dsh-ptc-system1/inference-end').at(-1).data
       assert.deepEqual(end.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 2 })
       assert.equal(end.status, 'error')
-      assert.equal(end.response, text)
+      assert.equal(end.response, '', 'unvalidated model bodies are not persisted')
       assert.deepEqual(f.calls, [])
     } finally { await f.dispose() }
   }
@@ -363,7 +372,10 @@ test('candidate bounds and disabled admission retain the ordinary canonical path
       assert.equal(f.events('tool/result').length, 1)
       assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
       if (admission.enabled === false) assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, 0)
-      else assert.match(contextText(result), /exceeds bounds/)
+      else {
+        assert.equal(contextText(result), '')
+        assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.actualJudgment, false)
+      }
     } finally { await f.dispose() }
   }
 })
@@ -435,4 +447,61 @@ test('persisted auxiliary plugin records reload through the official validator w
     delete unsafe.events.find(event => event.type.startsWith('plugin:dsh-ptc-system1/')).ignorable
     assert.throws(() => validateStoredEvents(unsafe.header, unsafe.events), /unknown|required|unsupported/i)
   } finally { await f.dispose(); await rm(directory, { recursive: true, force: true }) }
+})
+
+test('no candidate and host observation skips are silent but audited', async () => {
+  for (const mode of ['no-candidate', 'host-skip']) {
+    const f = await fixture({ shouldPrewrite: mode === 'host-skip' ? () => false : undefined })
+    f.service.setPrewriter({ async prewrite() { return undefined } })
+    try {
+      const result = await f.execute()
+      assert.equal(result.additionalContexts.length, 0)
+      assert.deepEqual(f.calls, [1, 2])
+      assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, mode === 'host-skip' ? 0 : 1)
+      assert.equal(f.events('plugin:dsh-ptc-system1/admission').at(-1).data.verdict.actualJudgment, false)
+    } finally { await f.dispose() }
+  }
+})
+
+test('post-judgment host rejection never publishes an approval or executes a candidate', async () => {
+  for (const fail of ['denied', 'refresh-error']) {
+    let refreshes = 0
+    const f = await fixture({ async beforeSpeculativeExecute() {
+      refreshes++
+      if (fail === 'refresh-error') throw new Error('private transport response must not be published')
+      return false
+    } })
+    try {
+      const result = await f.execute()
+      assert.equal(refreshes, 1)
+      assert.deepEqual(f.calls, [1, 2])
+      assert.equal(result.additionalContexts.length, 0)
+      const events = f.events('plugin:dsh-ptc-system1/admission')
+      assert.equal(events[0].data.verdict.actualJudgment, true)
+      assert.equal(events[0].data.verdict.admit, true)
+      assert.equal(events.at(-1).data.verdict.actualJudgment, false)
+      assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    } finally { await f.dispose() }
+  }
+})
+
+test('auxiliary deadline scopes release timers and abort listeners on success and cancellation', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const parent = new AbortController()
+  const completed = deadlineScope(parent.signal, 100)
+  completed.dispose()
+  t.mock.timers.tick(100)
+  assert.equal(completed.signal.aborted, false)
+  parent.abort(new Error('parent canceled after settlement'))
+  assert.equal(completed.signal.aborted, false, 'settlement removes the parent listener')
+  const activeParent = new AbortController()
+  const canceled = deadlineScope(activeParent.signal, 100)
+  activeParent.abort(new Error('parent canceled'))
+  assert.equal(canceled.signal.aborted, true)
+  assert.equal(canceled.signal.reason.message, 'parent canceled')
+  canceled.dispose()
+  const expired = deadlineScope(new AbortController().signal, 0)
+  assert.equal(expired.signal.aborted, true)
+  assert.equal(expired.signal.reason.name, 'TimeoutError')
+  expired.dispose()
 })

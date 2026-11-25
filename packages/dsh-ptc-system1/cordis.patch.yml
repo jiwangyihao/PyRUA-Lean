@@ -3,6 +3,12 @@
       name: './lib/index.js'
       disabled: !!js process.env.DSH_PTC_SYSTEM1_DISABLED === '1'
       config:
+        backend: !!js process.env.DSH_PTC_SYSTEM1_BACKEND || 'chat'
+        decisionsEndpoint: !!js process.env.PYRUALEAN_DECISIONS_URL
+        decisionsModel: !!js process.env.DSH_PTC_SYSTEM1_DECISIONS_MODEL || 'gpt-6-luna'
+        recentJudgmentsWindow: 3
+        stopThreshold: 0.70
+        admitThreshold: 0.75
         provider: !!js process.env.DSH_PTC_SYSTEM1_PROVIDER
         model: !!js process.env.DSH_PTC_SYSTEM1_MODEL
         reasoningEffort: !!js process.env.DSH_PTC_SYSTEM1_REASONING
@@ -15,3 +21,5 @@
           format: !!js process.env.DSH_PTC_SYSTEM1_FORMAT || 'image/png'
         admission:
           enabled: !!js process.env.DSH_PTC_SYSTEM1_ADMISSION === '1' 
+          candidateWaitMs: 2000
+          evaluateTimeoutMs: 5000

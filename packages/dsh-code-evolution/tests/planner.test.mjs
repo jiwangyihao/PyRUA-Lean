@@ -227,11 +227,11 @@ test('repair exhaustion leaves no modules, audit, or initialization files', { ti
   await assert.rejects(lstat(store.rootDir), { code: 'ENOENT' })
 })
 
-test('late doc references invalidate only the dependent candidate and use the newly discovered source', { timeout: 10000 }, async t => {
+test('late parsed imports invalidate only the dependent candidate and use the newly discovered source', { timeout: 10000 }, async t => {
   const store = await fixture(t)
   const calls = []
   const low = declaration('lower', 'primitives')
-  const high = declaration('higher', 'skills', { spec: 'Compute the result using lower.' })
+  const high = declaration('higher', 'skills', { spec: 'Compute the result from a repository import.' })
   const current = flight(t, store, {
     name: 'late-edge-fixture',
     async implement(input) {

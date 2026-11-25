@@ -12,9 +12,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
-import { assertSurface, dispatchLogContent, EpisodeGate, feedbackText, interfaceTools, pngBytes, readReady, successfulFinish, surfaceInterface } from './protocol.js'
+import { assertSurface, containsPhysicalAction, dispatchLogContent, EpisodeGate, feedbackText, interfaceTools, pngBytes, readReady, successfulFinish, surfaceInterface } from './protocol.js'
 import type { RobotReady } from './protocol.js'
-import { disposeMcpFiber, errorRecord, hostControl, outsideWorkspace, PolicyClock, rememberCompletedProgram, writeControl } from './lifecycle.js'
+import { disposeMcpFiber, errorRecord, forgetCompletedProgram, hostControl, outsideWorkspace, PolicyClock, rememberCompletedProgram, writeControl } from './lifecycle.js'
 import type { ErrorRecord } from './lifecycle.js'
 import type { HostOperation, HostResponses, ProgramEnd } from './lifecycle.js'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -85,6 +85,8 @@ export function installExecutionHooks(
   const programs = new WeakMap<symbol, { cell: number; started: number; elapsed: number; end?: ProgramEnd }>()
   scope.on('tools/execute', async (exec, next) => {
     if (gate.ready.mode === 'ptc' && exec.name === 'run_code' && exec.parent === undefined) {
+      const speculative = gate.takeSpeculative(exec.callId)
+      forgetCompletedProgram(gate.ready)
       let begin
       try { begin = await control('program_begin') }
       catch (error) { fail('host_control_failed'); throw error }
@@ -93,6 +95,7 @@ export function installExecutionHooks(
       try {
         if (begin.program !== record.cell) { fail('host_control_failed'); throw new Error('Host program index disagrees with run_code index') }
         gate.executions = begin.executions_used
+        if (speculative && (begin.budget_exhausted || !gate.canExecuteSpeculative())) throw new Error('Speculative execution gate closed before program dispatch')
         persist()
         return await next()
       } finally {
@@ -102,6 +105,7 @@ export function installExecutionHooks(
           if (record.end.program !== begin.program) throw new Error('Host program end identity mismatch')
           rememberCompletedProgram(gate.ready, record.end)
           gate.executions = record.end.executions_used
+          if (speculative && record.end.counted) gate.admittedSpeculativeExecutions++
           persist()
         } catch (error) { fail('host_control_failed'); throw error }
       }
@@ -163,6 +167,40 @@ export function installExecutionHooks(
   })
   if (gate.ready.mode === 'ptc') {
     scope.on('tools/ptc-dispatch-log', async (_dispatch, next) => dispatchLogContent(await next()))
+  }
+}
+
+/** Shared by installed registered/injected/MCP hosts and their local integration fixtures. */
+export function admissionHost(
+  gate: EpisodeGate, clock: Pick<PolicyClock, 'refreshFresh'>, verifySurface: () => void,
+  persist: () => void, language: 'typescript' | 'python',
+) {
+  const isActionProgram = (code: string): boolean => containsPhysicalAction(gate.ready, code, language)
+  return {
+    canExecute: () => gate.canExecuteSpeculative(),
+    remainingTimeMs: () => Math.max(0, gate.effectiveDeadline() - Date.now()),
+    isActionProgram,
+    shouldPrewrite: (_input: unknown, code: string) => gate.canExecuteSpeculative()
+      // Reserve a program for the candidate and leave a useful minimum overlap window.
+      && gate.executions + 1 < gate.ready.max_executions && gate.effectiveDeadline() - Date.now() >= 2000
+      && isActionProgram(code),
+    async beforeSpeculativeExecute(signal: AbortSignal, callId: string): Promise<boolean> {
+      signal.throwIfAborted()
+      try {
+        gate.updateClock(await clock.refreshFresh(signal))
+        signal.throwIfAborted()
+        verifySurface()
+      } catch {
+        // Missing clock/surface evidence must never inherit a previous approval.
+        persist()
+        return false
+      }
+      persist()
+      if (signal.aborted || !gate.canExecuteSpeculative()) return false
+      gate.reserveSpeculative(callId)
+      return true
+    },
+    prewriteContext: gate.ready.prompt + '\n' + gate.ready.surface_manifest.api_reference,
   }
 }
 
@@ -250,10 +288,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }
         const robotExecutor = spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor
         const compiler = evolution?.wrapExecutor(robotExecutor, scope) ?? robotExecutor
-        scope.tools.setExecutor(system1?.wrapExecutor(compiler, {
-          canExecute: () => !gate.denial() && !gate.embodied.terminal && gate.executions < ready.max_executions && gate.admittedGenerations < ready.max_turns,
-          prewriteContext: ready.prompt + '\n' + ready.surface_manifest.api_reference,
-        }) ?? compiler)
+        scope.tools.setExecutor(system1?.wrapExecutor(compiler,
+          admissionHost(gate, clock, () => verifySurface(), persist, spec?.language ?? 'typescript')) ?? compiler)
       } else if (variant === 'native') {
         runtimeReport = { ...DIRECT_INTERFACE_REPORT, tools: ['finish', 'python'] }
       }

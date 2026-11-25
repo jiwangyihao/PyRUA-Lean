@@ -213,3 +213,35 @@ test('MCP Fiber cleanup preserves rejection and does not infer disposal from a f
   await assert.rejects(disposeMcpFiber({ ...fiber, dispose: async () => { throw failure } }), error => error === failure)
   await assert.rejects(disposeMcpFiber(fiber), /did not settle after disposal/)
 })
+
+test('speculative clock refresh waits for the watcher then obtains new authoritative evidence', async () => {
+  const descriptor = ready()
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let reads = 0
+  const expired = { schema: 'atomic-rate-limit-clock-v1', deadline_ms: Date.now() - 1,
+    absolute_deadline_ms: descriptor.absolute_deadline_ms, rate_limit_unresolved: false }
+  const clock = new PolicyClock(descriptor, 'fixture-capability', async () => {
+    if (++reads === 1) { started.resolve(); return pending.promise }
+    return { ok: true, json: async () => expired }
+  })
+  const watcher = clock.refresh()
+  await started.promise
+  const dispatch = clock.refreshFresh(new AbortController().signal)
+  assert.equal(reads, 1)
+  pending.resolve({ ok: true, json: async () => ({ ...expired, deadline_ms: descriptor.deadline_ms }) })
+  await watcher
+  assert.equal((await dispatch).deadline_ms, expired.deadline_ms)
+  assert.equal(reads, 2, 'dispatch must not reuse a preexisting in-flight clock read')
+})
+
+test('speculative clock refresh rejects missing, malformed and aborted clock evidence', async () => {
+  for (const response of [{ ok: false }, { ok: true, json: async () => ({}) }]) {
+    const clock = new PolicyClock(ready(), 'fixture-capability', async () => response)
+    await assert.rejects(clock.refreshFresh(new AbortController().signal), /Authoritative policy clock unavailable/)
+  }
+  const controller = new AbortController()
+  controller.abort(new Error('caller canceled'))
+  const clock = new PolicyClock(ready(), 'fixture-capability', async () => assert.fail('aborted refresh must not fetch'))
+  await assert.rejects(clock.refreshFresh(controller.signal), /caller canceled/)
+})

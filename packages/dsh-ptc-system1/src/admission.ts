@@ -7,7 +7,7 @@ import type { ToolBatchInput, ToolBatchResult, ToolExecutor } from '@deepseek-ai
 import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import { recordSystem1 } from './audit.js'
 import { withAbort } from './inference.js'
-import { ReadOnlySystem1Prewriter, validateCandidate } from './prewriter.js'
+import { deadlineScope, ReadOnlySystem1Prewriter, validateCandidate } from './prewriter.js'
 import { MAX_REASON_CHARS } from './types.js'
 import type { PtcSystem1Service, System1AdmissionHost, System1AdmissionVerdict, System1Candidate, System1Observation, System1Prewriter, System1RunSummary } from './types.js'
 
@@ -43,7 +43,8 @@ interface AdmissionDecision {
 }
 
 function reasonText(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, MAX_REASON_CHARS)
+  // Transport failures may contain raw API bodies or credentials; keep only their class.
+  return error instanceof Error && /^[A-Za-z][A-Za-z0-9]*$/.test(error.name) ? error.name : 'AuxiliaryError'
 }
 
 function codeOf(input: ToolBatchInput, root: string): string | undefined {
@@ -80,6 +81,11 @@ function verdictValid(verdict: System1AdmissionVerdict): boolean {
     && typeof verdict.evaluator === 'string' && !!verdict.evaluator
     && Number.isFinite(verdict.latencyMs) && verdict.latencyMs >= 0
     && (!verdict.admit || verdict.actualJudgment)
+}
+
+function remainingTimeout(host: System1AdmissionHost, configured: number): number {
+  const remaining = host.remainingTimeMs?.() ?? configured
+  return Number.isFinite(remaining) ? Math.max(0, Math.min(configured, remaining)) : 0
 }
 
 /** Owns at most one speculation per Agent; never races cancellation against physical execution. */
@@ -122,8 +128,9 @@ export class System1AdmissionCoordinator {
     const signal = AbortSignal.any([input.signal, controller.signal])
     const runId = `s1-prefetch-${randomUUID()}`
     const started = performance.now()
-    const authorSignal = AbortSignal.any([signal, AbortSignal.timeout(this.service.config.admission?.prewriteTimeoutMs ?? 15_000)])
     recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-start', { runId, precedingCallId: input.calls[0]!.id, currentCode: code })
+    const author = deadlineScope(signal, remainingTimeout(host, this.service.config.admission?.prewriteTimeoutMs ?? 15_000))
+    const authorSignal = author.signal
     // Store before invoking the author; cancellation hooks can fire synchronously during inference preparation.
     const deferred = Promise.withResolvers<System1Candidate | undefined>()
     const pending: PendingAdmission = { runId, agent, controller, signal, candidate: deferred.promise }
@@ -143,6 +150,8 @@ export class System1AdmissionCoordinator {
         pending.reason ??= reasonText(error)
         recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-end', { runId, reason: pending.reason, latencyMs: performance.now() - started })
         deferred.resolve(undefined)
+      } finally {
+        author.dispose()
       }
     })()
     // A session append failure is not an inference failure and must reach the owning batch.
@@ -158,11 +167,13 @@ export class System1AdmissionCoordinator {
   private async notice(pending: PendingAdmission, reason: string, observation?: System1Observation): Promise<UserMessage> {
     let parts: ContentBlock[] = []
     if (observation?.images?.length) {
+      const scope = deadlineScope(pending.signal, this.service.config.observation?.captureTimeoutMs ?? 2000)
       try {
         parts = await withAbort(this.ctx.attachments.admitPromptContent(observation.images.map(image => ({
           type: 'image' as const, data: image.data, mediaType: image.mimeType, ...(image.name ? { name: image.name } : {}),
-        }))), AbortSignal.timeout(this.service.config.observation?.captureTimeoutMs ?? 2000))
-      } catch (error) { reason += `\nPost-state image delivery failed: ${reasonText(error)}` }
+        }))), scope.signal)
+      } catch { /* Preserve the useful judgment without adding host delivery noise. */ }
+      finally { scope.dispose() }
     }
     return createUserMessage({
       source: { kind: 'system1-admission', runId: pending.runId, form: 'notice', summary: reason.slice(0, 120) },
@@ -179,10 +190,12 @@ export class System1AdmissionCoordinator {
     })
     try {
       if (!this.active(pending, host)) return reject(pending.reason ?? 'Host execution is no longer active')
-      const captureSignal = AbortSignal.any([pending.signal, AbortSignal.timeout(this.service.config.observation?.captureTimeoutMs ?? 2000)])
-      const observationWork = withAbort(this.service.capturePostObservation(captureSignal), captureSignal)
-      const waitSignal = AbortSignal.any([pending.signal, AbortSignal.timeout(this.service.config.admission?.candidateWaitMs ?? 200)])
-      const [candidateResult, observationResult] = await Promise.allSettled([withAbort(pending.candidate, waitSignal), observationWork])
+      const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
+      const wait = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.candidateWaitMs ?? 2000))
+      const [candidateResult, observationResult] = await Promise.allSettled([
+        withAbort(pending.candidate, wait.signal),
+        withAbort(Promise.resolve().then(() => this.service.capturePostObservation(capture.signal)), capture.signal),
+      ]).finally(() => { capture.dispose(); wait.dispose() })
       if (observationResult.status === 'fulfilled') observation = observationResult.value
       else throw observationResult.reason
       if (candidateResult.status === 'rejected') throw candidateResult.reason
@@ -198,12 +211,15 @@ export class System1AdmissionCoordinator {
       }
       const evaluator = this.service.getEvaluator()
       if (!evaluator.evaluateAdmission) return reject('Configured System 1 evaluator does not implement admission')
-      const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(this.service.config.admission?.evaluateTimeoutMs ?? this.service.config.evaluateTimeoutMs)])
-      const verdict = await withAbort(evaluator.evaluateAdmission({ candidateCode: candidate.candidateCode,
-        assumedContextSummary: candidate.assumedContextSummary, actualPostState: observation, previousRunSummary: summary,
-        policy: this.service.config.policy, signal, agent: pending.agent, runId: pending.runId,
-      }), signal)
-      if (!this.active(pending, host)) return reject(pending.reason ?? 'Stale or canceled admission')
+      const scope = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 5000))
+      let verdict: System1AdmissionVerdict
+      try {
+        verdict = await withAbort(evaluator.evaluateAdmission({ candidateCode: candidate.candidateCode,
+          assumedContextSummary: candidate.assumedContextSummary, actualPostState: observation, previousRunSummary: summary,
+          policy: this.service.config.policy, signal: scope.signal, agent: pending.agent, runId: pending.runId,
+          recentJudgments: this.service.recentJudgments(pending.agent.id),
+        }), scope.signal)
+      } finally { scope.dispose() }
       if (!verdictValid(verdict)) throw new Error('Invalid or non-model admission verdict')
       return { candidate, observation, verdict }
     } catch (error) {
@@ -215,9 +231,15 @@ export class System1AdmissionCoordinator {
     const config = this.service.config.admission
     const code = codeOf(input, this.service.config.rootToolName)
     if (input.agent) this.cancel(input.agent.id, 'Superseded by a newer root execution')
-    if (!config?.enabled || this.disposed || !input.agent || !input.log || code === undefined || input.signal.aborted
-      || code.length > (config.maxContextChars ?? 32_768) || !host.canExecute()
-      || host.shouldPrewrite?.(input, code) === false) return executor.execute(input)
+    if (!config?.enabled || this.disposed || !input.agent || !input.log || code === undefined || input.signal.aborted) return executor.execute(input)
+    const auditSkip = (reason: string, runId = `s1-skip-${randomUUID()}`): void => {
+      recordSystem1(input.agent!.session, 'plugin:dsh-ptc-system1/admission', { runId,
+        verdict: { admit: false, actualJudgment: false, evaluator: 'host-admission', reason, latencyMs: 0 } })
+    }
+    if (code.length > (config.maxContextChars ?? 32_768) || !host.canExecute() || host.shouldPrewrite?.(input, code) === false) {
+      auditSkip('Host skipped speculation: no eligible action or insufficient execution/time budget')
+      return executor.execute(input)
+    }
     const contexts: UserMessage[] = []
     let currentInput = input
     let currentCode = code
@@ -227,7 +249,8 @@ export class System1AdmissionCoordinator {
     try {
       for (let count = 0; ; count++) {
         const priorSummary = this.service.lastRunSummary(input.agent.id)
-        pending = count < (config.maxChainedPrograms ?? 1) ? this.start(currentInput, currentCode, host) : undefined
+        pending = count < (config.maxChainedPrograms ?? 1) && host.canExecute()
+          && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host) : undefined
         let result: ToolBatchResult
         try { result = await executor.execute(currentInput) }
         catch (error) {
@@ -266,27 +289,34 @@ export class System1AdmissionCoordinator {
         const { observation, verdict, candidate } = decision
         const { images: _images, ...state } = observation ?? {}
         recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/admission', { runId: pending.runId, verdict, ...(observation ? { observation: state } : {}) })
-        if (!verdict.admit || !candidate || !this.active(pending, host)) {
-          contexts.push(await this.notice(pending, verdict.admit ? 'Admission expired before dispatch; replan from current observations.' : verdict.reason, observation))
-          break
-        }
-        contexts.push(await this.notice(pending, `Admitted: ${verdict.reason}`))
-        // Attachment admission or listeners may yield; revalidate the exact live identity at the dispatch edge.
-        if (!this.active(pending, host)) {
-          contexts.push(await this.notice(pending, 'Admission expired before dispatch; no speculative program executed.', observation))
+        if (!verdict.admit || !candidate) {
+          if (verdict.actualJudgment && !verdict.admit) contexts.push(await this.notice(pending, verdict.reason, observation))
           break
         }
         const callId = ToolCallId(pending.runId)
         const argumentsJson = JSON.stringify({ code: candidate.candidateCode, description: candidate.description })
+        const candidateInput: ToolBatchInput = { calls: [{ type: 'tool-call', id: callId, name: this.service.config.rootToolName, arguments: argumentsJson }],
+          agent: input.agent, signal: input.signal, ...(input.toolSet ? { toolSet: input.toolSet } : {}), maxParallelToolCalls: 1 }
+        if (host.isActionProgram?.(candidate.candidateCode) === false) {
+          auditSkip('Host skipped a non-action candidate', pending.runId)
+          break
+        }
+        let allowed = false
+        const dispatch = deadlineScope(pending.signal, remainingTimeout(host, 5000))
+        try {
+          allowed = this.active(pending, host) && (!host.beforeSpeculativeExecute
+            || await withAbort(Promise.resolve(host.beforeSpeculativeExecute(dispatch.signal, callId)), dispatch.signal))
+            && this.active(pending, host)
+        } catch { /* Host refresh errors fail closed and remain audit-only. */ }
+        finally { dispatch.dispose() }
+        if (!allowed) { auditSkip('Host denied speculative dispatch after refreshing execution gates', pending.runId); break }
         recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/execution-start', { runId: pending.runId, precedingCallId: currentInput.calls[0]!.id,
           callId, name: this.service.config.rootToolName, arguments: argumentsJson,
         })
         pending.controller.abort(new Error('Candidate consumed'))
         this.pending.delete(input.agent.id)
         // The SDK explicitly supports agent-owned batches outside model responses. Deliberately omit log.
-        currentInput = { calls: [{ type: 'tool-call', id: callId, name: this.service.config.rootToolName, arguments: argumentsJson }],
-          agent: input.agent, signal: input.signal, ...(input.toolSet ? { toolSet: input.toolSet } : {}), maxParallelToolCalls: 1,
-        }
+        currentInput = candidateInput
         currentCode = candidate.candidateCode
       }
       return { ...original!, concluded, additionalContexts: [...original!.additionalContexts, ...contexts] }

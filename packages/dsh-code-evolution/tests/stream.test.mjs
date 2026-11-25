@@ -297,3 +297,78 @@ test('Cordis Agent and Session projections share handoff and cancellation identi
   detach()
   await manager.drain()
 })
+
+for (const language of ['python', 'typescript']) test(`${language}: reasoning-only deltas are unread and empty visible text falls back to bounded public declaration intent`, async () => {
+  const { manager, flights } = harness({ language, maxContextChars: 384 })
+  const s = stream(manager)
+  let privateReads = 0
+  s.frame({ type: 'block-start', index: 0, blockType: 'reasoning' })
+  s.frame({ type: 'reasoning-delta', index: 0, get text() { privateReads++; throw new Error('private payload read') } })
+  s.frame({ type: 'block-end', index: 0, block: { type: 'reasoning', get text() { privateReads++; throw new Error('private block read') } } })
+  assert.equal(flights.length, 0, 'reasoning alone cannot trigger a compiler fork')
+  assert.equal(privateReads, 0)
+  s.frame({ type: 'text-delta', index: 1, text: ' \n\t ' })
+  const publicCode = language === 'python'
+    ? 'async def measure(value: float) -> float:\n    """Return meters; reject negative values."""\n    ...\n# === COMPOSITION ===\nresult = await measure(0.25)\n'
+    : '/** Return meters; reject negative values. */\ndeclare function measure(value: number): Promise<number>;\n// === COMPOSITION ===\nconst result = await measure(0.25);\n'
+  const args = { description: 'Measure a public value', code: publicCode }
+  for (const character of JSON.stringify(args)) s.delta(character)
+  assert.equal(flights.length, 1)
+  assert.match(flights[0].contexts[0], /No visible text; use the declarations/)
+  assert.match(flights[0].contexts[0], /Return meters; reject negative values/)
+  assert.match(flights[0].contexts[0], /measure/)
+  s.commit([call('provisional', args)])
+  const lease = manager.take(s.agent, 'provisional', args, new AbortController().signal)
+  assert.ok(lease, 'pure code streaming remains eligible for the committed handoff')
+  assert.ok(flights[0].contexts.every(context => context.length <= 384))
+  assert.equal(flights[0].declarations.length, 1, 'handoff does not redeclare the helper')
+  assert.equal(flights[0].aborts.length, 0)
+  assert.equal(privateReads, 0)
+  lease.release()
+  manager.dispose()
+  await manager.drain()
+})
+
+test('public intent bounds cover visible text, current specs, labels, zero and tiny budgets', async () => {
+  for (const maxContextChars of [0, 1, 64, 256, 2000]) {
+    const { manager, flights } = harness({ maxContextChars })
+    const s = stream(manager)
+    s.frame({ type: 'text-delta', index: 1, text: 'old-visible-prefix ' + 'x'.repeat(8000) + ' current-public-tail' })
+    s.delta(JSON.stringify({ code }))
+    s.commit([call('provisional', { code })])
+    const lease = manager.take(s.agent, 'provisional', { code }, new AbortController().signal)
+    assert.ok(lease)
+    assert.ok(flights[0].contexts.every(context => context.length <= maxContextChars))
+    assert.ok(flights[0].contexts.every(context => !context.includes('old-visible-prefix')))
+    if (maxContextChars === 0) assert.ok(flights[0].contexts.every(context => context === ''))
+    if (maxContextChars >= 256) {
+      assert.match(flights[0].contexts[0], /current-public-tail/)
+      assert.match(flights[0].contexts[0], /Accept a value/)
+    }
+    lease.release()
+    manager.dispose()
+    await manager.drain()
+  }
+  for (const maxContextChars of [-1, 0.5, NaN, Infinity]) assert.throws(() => harness({ maxContextChars }), /non-negative integer/)
+})
+
+for (const language of ['python', 'typescript']) test(`${language}: no-text improvement forks receive only their public target and guidance`, async () => {
+  const { manager, flights } = harness({ language, maxContextChars: 512 })
+  const s = stream(manager)
+  s.frame({ type: 'reasoning-delta', index: 0, text: 'SYNTHETIC_PRIVATE_SENTINEL' })
+  const code = language === 'python'
+    ? '# @improve skills/one.one [generalize] -> def one(x): Accept finite numeric inputs.\n# === COMPOSITION ===\nresult = one(1)\n'
+    : '// @improve skills/one.one [generalize] -> function one(x: number): number -- Accept finite numeric inputs.\n// === COMPOSITION ===\nconst result = one(1);\n'
+  s.delta(JSON.stringify({ code }))
+  s.commit([call('provisional', { code })])
+  const lease = manager.take(s.agent, 'provisional', { code }, new AbortController().signal)
+  assert.ok(lease)
+  assert.equal(flights[0].declarations.length, 0)
+  assert.equal(flights[0].improvements.length, 1)
+  assert.ok(flights[0].contexts.every(context => context.length <= 512 && !context.includes('SYNTHETIC_PRIVATE_SENTINEL')))
+  assert.match(flights[0].contexts[0], /skills\/one\.one/)
+  assert.match(flights[0].contexts[0], /Accept finite numeric inputs/)
+  lease.release()
+  manager.dispose()
+  await manager.drain()
+})

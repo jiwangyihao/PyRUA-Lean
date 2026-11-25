@@ -61,6 +61,7 @@ interface OptionalCodeEvolutionService {
     declarationText: string
     apiReference?: string
     toolNames: readonly string[]
+    callConvention?: 'named-object' | 'positional' | 'any'
   }): () => void
 }
 
@@ -96,8 +97,15 @@ export function attachOptionalExtensions(
         const missing = snapshot.state === undefined || snapshot.state === null || captureOptions.mode === 'vision'
           && (!snapshot.images.length || snapshot.images.length !== snapshot.configured_cameras.length)
         const diagnostic = snapshot.note || (missing ? 'System 1 snapshot is missing state or configured camera images' : undefined)
+        let state = snapshot.state
+        if (ready.vla_enabled === false && isRecord(state)) {
+          // Only explicit host configuration makes this one VLA-specific flag inapplicable.
+          // Keep every physical fault, terminal bit and capture error unchanged.
+          const { vla_desync: _inapplicable, ...physicalState } = state
+          state = { ...physicalState, vla_enabled: false }
+        }
         return {
-          ...(snapshot.state === undefined ? {} : { state: snapshot.state }),
+          ...(state === undefined ? {} : { state }),
           images: snapshot.images, terminal: snapshot.terminal,
           program: snapshot.program, sequence: snapshot.sequence,
           ...(snapshot.note ? { note: snapshot.note } : {}),
@@ -198,6 +206,7 @@ export function attachOptionalExtensions(
         declarationText,
         ...(!registered && { apiReference: ready.surface_manifest.api_reference }),
         toolNames,
+        ...(registered && { callConvention: 'named-object' as const }),
       }),
     )
   }

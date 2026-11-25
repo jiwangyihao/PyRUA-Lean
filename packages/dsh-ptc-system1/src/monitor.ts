@@ -132,7 +132,9 @@ export class RunMonitorScope {
       }
     }
     const stepWithObs: System1ActionStep = observation ? { ...baseStep, observation } : baseStep
-    this.steps[stepIndex - 1] = stepWithObs
+    // The run summary/prior-step list is metadata only. Images belong to active inference,
+    // the bounded episode history, or the one latched stop observation.
+    this.steps[stepIndex - 1] = observation ? { ...baseStep, observation: { ...observation, images: undefined } } : baseStep
     if (observation?.captureError) {
       this.errors.push(`Observation capture failed at step ${stepIndex}: ${observation.captureError}`)
       this.fallbackStop(stepIndex, exec.name, observation.captureError, observation)
@@ -155,10 +157,12 @@ export class RunMonitorScope {
           agent: this.agent,
           signal: evalSignal,
           policy: this.service.config.policy,
+          recentJudgments: this.service.recentJudgments?.(this.agent.id) ?? [],
         }), evalSignal)
         if (this.stopLatched || this.parentSignal.aborted || this.evalAbort.signal.aborted) return
         const verdict: System1Verdict = { ...raw, stepIndex, toolName: exec.name, evaluator: evaluator.name }
         this.verdicts.push(verdict)
+        this.service.recordJudgment?.(this.agent.id, { ...stepWithObs, runId: this.runId, verdict, rawDecision: verdict.rawDecision })
         if (verdict.stop) this.latchStop(verdict, observation)
       } catch (error) {
         if (this.parentSignal.aborted || this.evalAbort.signal.aborted) return

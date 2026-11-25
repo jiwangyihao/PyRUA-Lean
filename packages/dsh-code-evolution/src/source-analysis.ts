@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { basename, dirname, resolve } from 'node:path'
 import ts from 'typescript'
+import type { PrimitiveContract, RepoLanguage } from './types.js'
 
 export interface SourceFunction {
   readonly name: string
@@ -261,6 +262,215 @@ export function pythonHeaderEnd(source: string): number | undefined {
     else if (ch === ':' && depth === 0) return i
   }
   return undefined
+}
+
+export interface PrimitiveCallViolation {
+  readonly line: number
+  readonly column: number
+  readonly member: string | null
+  readonly reason: string
+}
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression
+  return node
+}
+
+function inspectTypeScriptPrimitiveCalls(source: string, contract: PrimitiveContract): PrimitiveCallViolation[] {
+  const file = parseTypeScript(source)
+  const syntax = typeScriptSyntaxErrors(file)[0]
+  if (syntax) throw new Error(`TypeScript source cannot be parsed: ${ts.flattenDiagnosticMessageText(syntax.messageText, '\n')}`)
+  const checker = sourceTypeChecker(file, false)
+  const names = new Set(contract.toolNames)
+  const violations: PrimitiveCallViolation[] = []
+  const isLocal = (node: ts.Identifier): boolean => {
+    const symbol = checker.getSymbolAtLocation(node)
+    return !!symbol && !!(symbol.flags & (ts.SymbolFlags.Value | ts.SymbolFlags.Alias)) &&
+      !!symbol.declarations?.some(declaration => {
+        if (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient) return false
+        if (ts.isImportSpecifier(declaration)) return !declaration.isTypeOnly && !declaration.parent.parent.isTypeOnly
+        if (ts.isImportClause(declaration) || ts.isImportEqualsDeclaration(declaration)) return !declaration.isTypeOnly
+        if (ts.isNamespaceImport(declaration)) return !declaration.parent.isTypeOnly
+        return true
+      })
+  }
+  const wrongLiteral = (input: ts.Expression): boolean => {
+    const node = unwrapExpression(input)
+    return ts.isLiteralExpression(node) || ts.isTemplateExpression(node) || ts.isArrayLiteralExpression(node) ||
+      ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isClassExpression(node) ||
+      node.kind === ts.SyntaxKind.NullKeyword || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword ||
+      ts.isVoidExpression(node) || ts.isTypeOfExpression(node) ||
+      (ts.isIdentifier(node) && node.text === 'undefined' && !isLocal(node)) ||
+      (ts.isPrefixUnaryExpression(node) && wrongLiteral(node.operand))
+  }
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const target = unwrapExpression(node.expression)
+      if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+        const receiver = unwrapExpression(target.expression)
+        if (ts.isIdentifier(receiver) && receiver.text === contract.globalName && !isLocal(receiver)) {
+          const key = ts.isElementAccessExpression(target) && target.argumentExpression ? unwrapExpression(target.argumentExpression) : undefined
+          const member = ts.isPropertyAccessExpression(target) ? target.name.text :
+            key && (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) ? key.text : null
+          const { line, character } = file.getLineAndCharacterOfPosition(node.getStart(file))
+          const add = (reason: string): void => { violations.push({ line: line + 1, column: character + 1, member, reason }) }
+          if (member !== null && !names.has(member)) add('Member is not registered in this host contract; use a listed primitive.')
+          if (node.arguments.length !== 1 || node.arguments.some(ts.isSpreadElement)) {
+            add('Pass exactly one positional object of named arguments ({} for no parameters); do not spread call arguments.')
+          } else if (wrongLiteral(node.arguments[0]!)) {
+            add('Argument has a known non-object value; pass an object of named arguments ({} for no parameters).')
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return violations
+}
+
+// This host script only parses ASTs. Candidate imports, decorators and bodies are never executed.
+const PYTHON_PRIMITIVE_CALLS = String.raw`
+import ast, json, sys
+tree = ast.parse(sys.stdin.read())
+contract = json.loads(sys.argv[1])
+global_name = contract['globalName']
+tool_names = set(contract['toolNames'])
+
+def defaults(node):
+    return [*node.args.defaults, *(v for v in node.args.kw_defaults if v is not None)]
+
+class Bindings(ast.NodeVisitor):
+    def __init__(self):
+        self.names, self.globals, self.nonlocals = set(), set(), set()
+    def visit_Name(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)): self.names.add(node.id)
+    def visit_Global(self, node): self.globals.update(node.names)
+    def visit_Nonlocal(self, node): self.nonlocals.update(node.names)
+    def visit_Import(self, node):
+        self.names.update(alias.asname or alias.name.split('.')[0] for alias in node.names)
+    def visit_ImportFrom(self, node):
+        self.names.update(alias.asname or alias.name for alias in node.names if alias.name != '*')
+    def visit_FunctionDef(self, node):
+        self.names.add(node.name)
+        for value in [*node.decorator_list, *defaults(node)]: self.visit(value)
+    visit_AsyncFunctionDef = visit_FunctionDef
+    def visit_ClassDef(self, node):
+        self.names.add(node.name)
+        for value in [*node.decorator_list, *node.bases, *(v.value for v in node.keywords)]: self.visit(value)
+    def visit_Lambda(self, node):
+        for value in defaults(node): self.visit(value)
+    def visit_ExceptHandler(self, node):
+        if node.name: self.names.add(node.name)
+        self.generic_visit(node)
+    def visit_MatchAs(self, node):
+        if node.name: self.names.add(node.name)
+        self.generic_visit(node)
+    def visit_MatchStar(self, node):
+        if node.name: self.names.add(node.name)
+    def visit_MatchMapping(self, node):
+        if node.rest: self.names.add(node.rest)
+        self.generic_visit(node)
+    def visit_ListComp(self, node):
+        # Targets stay in the comprehension; walrus targets belong to its enclosing scope.
+        def walrus(value):
+            if isinstance(value, ast.Lambda): return
+            if isinstance(value, ast.NamedExpr): self.visit(value.target)
+            for child in ast.iter_child_nodes(value): walrus(child)
+        walrus(node)
+    visit_SetComp = visit_GeneratorExp = visit_DictComp = visit_ListComp
+
+class Scope:
+    def __init__(self, nodes, kind, parent=None, args=None):
+        bindings = Bindings()
+        for node in nodes: bindings.visit(node)
+        if args:
+            bindings.names.update(arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs])
+            if args.vararg: bindings.names.add(args.vararg.arg)
+            if args.kwarg: bindings.names.add(args.kwarg.arg)
+        self.names = bindings.names - bindings.globals - bindings.nonlocals
+        self.globals, self.kind, self.parent = bindings.globals, kind, parent
+
+class Calls(ast.NodeVisitor):
+    def __init__(self):
+        self.module = self.scope = Scope(tree.body, 'module')
+        self.violations = []
+    def is_host(self):
+        scope = self.scope
+        while scope is not None:
+            if global_name in scope.globals: return global_name not in self.module.names
+            if global_name in scope.names: return False
+            scope = scope.parent
+        return True
+    def nested(self, body, kind, args=None, targets=()):
+        outer = self.scope
+        # Class namespaces are not lexical closures for functions, lambdas or nested classes.
+        parent = outer.parent if outer.kind == 'class' else outer
+        self.scope = Scope([*body, *targets], kind, parent, args)
+        for item in body: self.visit(item)
+        self.scope = outer
+    def visit_FunctionDef(self, node):
+        for value in [*node.decorator_list, *defaults(node)]: self.visit(value)
+        for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg]:
+            if arg is not None and arg.annotation is not None: self.visit(arg.annotation)
+        if node.returns is not None: self.visit(node.returns)
+        self.nested(node.body, 'function', node.args)
+    visit_AsyncFunctionDef = visit_FunctionDef
+    def visit_Lambda(self, node):
+        for value in defaults(node): self.visit(value)
+        self.nested([node.body], 'function', node.args)
+    def visit_ClassDef(self, node):
+        for value in [*node.decorator_list, *node.bases, *(v.value for v in node.keywords)]: self.visit(value)
+        self.nested(node.body, 'class')
+    def visit_ListComp(self, node):
+        self.visit(node.generators[0].iter)
+        body = []
+        for index, generator in enumerate(node.generators):
+            if index: body.append(generator.iter)
+            body.extend(generator.ifs)
+        body.extend([node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt])
+        self.nested(body, 'comprehension', targets=[g.target for g in node.generators])
+    visit_SetComp = visit_GeneratorExp = visit_DictComp = visit_ListComp
+    def visit_Call(self, node):
+        target, member = node.func, None
+        if isinstance(target, ast.Attribute):
+            receiver, member = target.value, target.attr
+        elif isinstance(target, ast.Subscript):
+            receiver = target.value
+            if isinstance(target.slice, ast.Constant): member = str(target.slice.value)
+        else:
+            receiver = None
+        if isinstance(receiver, ast.Name) and receiver.id == global_name and self.is_host():
+            def add(reason):
+                self.violations.append(dict(line=node.lineno, column=node.col_offset + 1, member=member, reason=reason))
+            if member is not None and member not in tool_names:
+                add('Member is not registered in this host contract; use a listed primitive.')
+            if len(node.args) != 1 or node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
+                add('Pass exactly one positional dict of named arguments ({} for no parameters); do not use keywords or spread call arguments.')
+            else:
+                arg = node.args[0]
+                while isinstance(arg, ast.UnaryOp): arg = arg.operand
+                if isinstance(arg, (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.JoinedStr, ast.Lambda, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                    add('Argument has a known non-dict value; pass a dict of named arguments ({} for no parameters).')
+        self.generic_visit(node)
+
+calls = Calls()
+calls.visit(tree)
+print(json.dumps(calls.violations))
+`
+
+/** Check only statically known calls to the unshadowed host global, never dynamic values. */
+export function inspectPrimitiveCalls(language: RepoLanguage, source: string, contract: PrimitiveContract): PrimitiveCallViolation[] {
+  if (language === 'typescript') return inspectTypeScriptPrimitiveCalls(source, contract)
+  try {
+    return JSON.parse(execFileSync('python3', ['-c', PYTHON_PRIMITIVE_CALLS, JSON.stringify({ globalName: contract.globalName, toolNames: contract.toolNames })], {
+      input: source, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 10_000,
+      maxBuffer: Math.max(1024 * 1024, Buffer.byteLength(source) * 16),
+    })) as PrimitiveCallViolation[]
+  } catch (error) {
+    const detail = (error as { stderr?: string }).stderr?.trim() || String(error)
+    throw new Error(`Python primitive calls cannot be parsed: ${detail}`)
+  }
 }
 
 export { ts }

@@ -1,6 +1,6 @@
-import type { ImproveFunctionRequest, RepoLanguage } from './types.js'
-import { inspectPythonSource, inspectTypeScriptFunctions, parseTypeScript, pythonHeaderEnd, ts, typeScriptSyntaxErrors } from './source-analysis.js'
-import type { SourceFunction } from './source-analysis.js'
+import type { ImproveFunctionRequest, PrimitiveContract, RepoLanguage } from './types.js'
+import { inspectPrimitiveCalls, inspectPythonSource, inspectTypeScriptFunctions, parseTypeScript, pythonHeaderEnd, ts, typeScriptSyntaxErrors } from './source-analysis.js'
+import type { PrimitiveCallViolation, SourceFunction } from './source-analysis.js'
 
 export interface FunctionContract {
   readonly name: string
@@ -83,4 +83,23 @@ export function validateFunctionContract(language: RepoLanguage, source: string,
   compared.sort((a, b) => a.diff.length - b.diff.length)
   const closest = compared[0]!
   throw new Error(`Function contract mismatch for ${contract.name}\n- expected: ${expected.signature}\n+ actual: ${closest.fn.signature}\n${closest.diff.join('\n')}`)
+}
+
+export class PrimitiveContractValidationError extends Error {
+  constructor(
+    readonly sourceName: string,
+    readonly violations: readonly PrimitiveCallViolation[],
+    globalName: string,
+  ) {
+    super(`Registered primitive call contract mismatch:\n${violations.map(item => `${sourceName}:${item.line}:${item.column}: ${globalName}.${item.member ?? '[dynamic member]'}: ${item.reason}`).join('\n')}`)
+    this.name = 'PrimitiveContractValidationError'
+  }
+}
+
+/** Opt-in registered surfaces only; positional and legacy primitive contracts are unchanged. */
+export function validatePrimitiveContract(language: RepoLanguage, source: string, contract: PrimitiveContract | null, sourceName = 'candidate'): void {
+  if (contract?.callConvention !== 'named-object') return
+  if (contract.language !== language) throw new Error(`Primitive contract language ${contract.language} does not match candidate language ${language}`)
+  const violations = inspectPrimitiveCalls(language, source, contract)
+  if (violations.length) throw new PrimitiveContractValidationError(sourceName, violations, contract.globalName)
 }

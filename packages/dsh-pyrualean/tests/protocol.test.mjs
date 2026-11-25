@@ -4,8 +4,9 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { assertSurface, canonicalJson, digestManifest, dispatchLogContent, EpisodeGate, feedbackText, initialContent, readReady, robotResponse, successfulFinish, trimFeedback, validateReady } from '../lib/protocol.js'
+import { assertSurface, canonicalJson, containsPhysicalAction, digestManifest, dispatchLogContent, EpisodeGate, feedbackText, initialContent, readReady, robotResponse, successfulFinish, trimFeedback, validateReady } from '../lib/protocol.js'
 import { ready, png, response, finished } from './fixtures.mjs'
+import { admissionHost } from '../lib/index.js'
 
 test('ready v2 accepts exactly the two mode surfaces', () => {
   for (const mode of ['ptc', 'direct']) {
@@ -106,7 +107,7 @@ test('generation budget counts admitted steps only and admits forty, not forty-o
     for (let n = 0; n !== 40; n++) assert.equal(gate.admitStep(), true)
     assert.equal(gate.admitStep(), false)
     assert.equal(gate.stopReason, 'generation_limit')
-    assert.deepEqual(gate.snapshot().counts, { admitted_generations: 40, executions: 0, run_code_calls: 0, robot_calls: 0 })
+    assert.deepEqual(gate.snapshot().counts, { admitted_generations: 40, executions: 0, admitted_speculative_executions: 0, run_code_calls: 0, robot_calls: 0 })
     assert.equal(gate.beginProviderAttempt, undefined)
   }
 })
@@ -208,4 +209,70 @@ test('direct truncated feedback and ordinary native tool errors remain recoverab
   assert.equal(gate.admitStep(), true)
   gate.observe('mcp__pyrualean__finish', finished('direct'))
   assert.equal(gate.admitStep(), false)
+})
+
+test('prewrite action filtering uses executable calls, aliases and SDK variants, not quoted text', () => {
+  const descriptor = ready()
+  for (const [language, programs] of [
+    ['typescript', [
+      'await tools.state({})', 'await tools.camera({})', 'await tools.code_repo_read({})', 'await tools.finish({})',
+      '/* await tools.move_to({}) */ await tools.state({})',
+      'const example = "await tools.move_to({})"; await tools.state({})',
+      'const example = `tools.move_to({})`; // tools.release({})',
+      'const example = /tools.move_to({})/; await tools.state({})',
+      'await other.move_to({})', 'const go = tools.move_to; go = tools.state; await go({})',
+      'await other.tools.move_to({})', 'const example = `text ${`tools.move_to({})`}`;',
+      'await tools.move_to({}); await tools.finish({})',
+    ]],
+    ['python', [
+      'await tools.state({})', 'await tools.camera({})', 'robo.state()', 'await tools.finish({})',
+      '# robo.move_to(1, 2, 3)\nrobo.state()',
+      'example = """robo.move_to(1, 2, 3)\nawait tools.release({})"""\nrobo.state()',
+      'example = "tools.move_to({})"\nawait tools.state({})',
+      'go = tools.move_to\ngo = tools.state\nawait go({})',
+    ]],
+  ]) for (const code of programs) assert.equal(containsPhysicalAction(descriptor, code, language), false, `${language}: ${code}`)
+  for (const [language, programs] of [
+    ['typescript', [
+      'await tools.move_to({})', 'await robo.move_to(1, 2, 3)', 'await tools["move_to"]({})',
+      'const r = tools; await r.move_to({})', 'const go = tools.move_to; await go({})',
+      'const { move_to: go } = tools; await go({})',
+      'await tools.mcp__pyrualean__robot_call({method: "move_to", args: [], kwargs: {}})',
+    ]],
+    ['python', [
+      'await tools.move_to({})', 'robo.move_to(1, 2, 3)', 'await tools["move_to"]({})',
+      'r = tools\nawait r.move_to({})', 'go = robo.move_to\ngo(1, 2, 3)',
+      'await tools.mcp__pyrualean__robot_call({"method": "move_to", "args": [], "kwargs": {}})',
+    ]],
+  ]) for (const code of programs) assert.equal(containsPhysicalAction(descriptor, code, language), true, `${language}: ${code}`)
+  descriptor.surface_manifest.interface = { name: 'registered', data_mode: 'json', tools: [
+    { name: 'state', kind: 'method' }, { name: 'move_to', kind: 'method' },
+  ] }
+  assert.equal(containsPhysicalAction(descriptor, 'await tools.move_to({})', 'typescript'), true)
+  assert.equal(containsPhysicalAction(descriptor, 'await tools.release({})', 'typescript'), false, 'unexposed methods are not action evidence')
+})
+
+test('prewrite reserves a candidate execution and requires useful remaining episode time', () => {
+  const gate = new EpisodeGate(ready())
+  const host = admissionHost(gate, { refreshFresh: async () => assert.fail('not needed for eligibility') }, () => {}, () => {}, 'typescript')
+  const code = 'await tools.move_to({})'
+  assert.equal(host.shouldPrewrite({}, code), true)
+  gate.admittedGenerations = gate.ready.max_turns
+  assert.equal(host.shouldPrewrite({}, code), true, 'speculation does not spend an additional main-model turn')
+  gate.executions = gate.ready.max_executions - 1
+  assert.equal(host.shouldPrewrite({}, code), false)
+  assert.equal(host.canExecute(), true, 'the existing candidate can still spend the last execution slot')
+  assert.equal(host.isActionProgram(code), true, 'candidate action eligibility must not reserve yet another program')
+  gate.executions = 0
+  gate.deadlineMs = Date.now() + 1000
+  assert.equal(host.shouldPrewrite({}, code), false)
+  gate.deadlineMs = Date.now() + 60000
+  gate.embodied.terminal = true
+  assert.equal(host.shouldPrewrite({}, code), false)
+})
+
+test('ready VLA metadata is optional but must be an explicit boolean', () => {
+  for (const vla_enabled of [true, false]) assert.equal(validateReady({ ...ready(), vla_enabled }).vla_enabled, vla_enabled)
+  assert.equal(validateReady(ready()).vla_enabled, undefined)
+  for (const vla_enabled of ['false', 0, null]) assert.throws(() => validateReady({ ...ready(), vla_enabled }), /invalid VLA mode/)
 })

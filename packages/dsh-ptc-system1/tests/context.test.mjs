@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createPtcSystem1Service, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
+import { buildSystem1Context, decisionsInput, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
+import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
+
+for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'monitor'} shares exact public main prefix, history and current images`, async () => {
+  const f = contextFixture(), requests = []
+  f.ctx.llm = { async prepareCall(config) { return { config, async *stream(request) {
+    requests.push(request)
+    yield { type: 'reasoning-delta', index: 0, text: 'PRIVATE_OUTPUT_REASONING' }
+    yield { type: 'text-delta', index: 1, text: JSON.stringify(admission ? { admit: true, reason: 'Current assumptions hold.' } : { stop: false, reason: 'Precise normal motion.' }) }
+    yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 12 } }
+    yield { type: 'finish', reason: { kind: 'stop' }, replayState: { private: 'PRIVATE_OUTPUT_REPLAY' } }
+  } } } }
+  const history = [judgment('old-run', 1), judgment('old-run', 2), judgment('current-run', 3)]
+  const evaluator = new SubagentForkSystem1Evaluator(f.ctx, {}, () => history)
+  const verdict = await (admission ? evaluator.evaluateAdmission(admissionInput(f.agent)) : evaluator.evaluate(monitorInput(f.agent)))
+  assert.equal(verdict.actualJudgment, true)
+  const request = requests[0], prefix = mainVisibleMessages(f.agent)
+  assert.deepEqual(request.messages.slice(0, prefix.length), prefix)
+  assert.equal(request.system, '', 'must not prepend a replacement system prompt ahead of the main prefix')
+  assert.deepEqual(request.tools, [])
+  assert.equal(request.provider, 'main-chat')
+  assert.equal(request.messages.length, prefix.length + 4)
+  const appended = request.messages.slice(prefix.length)
+  assert.deepEqual(appended.slice(0, -1).map(message => message.content[1].attachment.name), ['old-run-step-1-front', 'old-run-step-2-front', 'current-run-step-3-front'])
+  assert.match(appended.at(-1).content[0].text, /CURRENT STEP/)
+  assert.deepEqual(appended.at(-1).content.filter(block => block.type === 'image').map(block => block.attachment.name), admission ? ['post-front'] : ['current-front', 'current-wrist'])
+  const serialized = JSON.stringify(request)
+  const open = prefix.flatMap(message => message.content).find(block => block.text?.startsWith('CURRENT COMMITTED TOOL CALL'))
+  assert.equal(JSON.parse(open.text.split('\n').slice(1).join('\n')).arguments, currentArguments)
+  assert.doesNotMatch(serialized, /PRIVATE_|fake.*result|still running.*toolCallId/)
+  assert.equal(request.messages.filter(message => message.role === 'tool').length, 1)
+  const events = f.session.snapshotEvents().filter(event => event.type.startsWith('plugin:dsh-ptc-system1/'))
+  const audit = JSON.stringify(events)
+  assert.doesNotMatch(audit, /PRIVATE_|data:image|base64|authorization|Put the cup/)
+  assert.ok(!audit.includes(png))
+  const end = events.at(-1).data
+  assert.equal(end.status, 'completed')
+  assert.equal(end.context.prefixMessages, prefix.length)
+  assert.equal(end.context.prefixImages, 2)
+  assert.equal(end.context.historyImages, 3)
+  assert.equal(end.context.currentImages, admission ? 1 : 2)
+  assert.match(end.context.prefixSha256, /^[0-9a-f]{64}$/)
+})
+
+test('native wire keeps closed calls and exact current call context, without a synthetic result', async () => {
+  const f = contextFixture()
+  const prefix = mainVisibleMessages(f.agent)
+  const wire = await decisionsInput(f.ctx, prefix, signal())
+  assert.deepEqual(wire.slice(0, 2).map(item => item.role), ['system', 'developer'])
+  assert.equal(wire.filter(item => item.type === 'function_call').length, 1)
+  assert.equal(wire.find(item => item.type === 'function_call').call_id, 'closed-call')
+  assert.equal(wire.find(item => item.type === 'function_call').arguments, '{"code":"return await tools.state({});"}')
+  assert.equal(wire.filter(item => item.type === 'function_call_output').length, 1)
+  assert.equal(wire.find(item => item.type === 'function_call_output').call_id, 'closed-call')
+  const current = wire.at(-1).content.find(part => part.text?.startsWith('CURRENT COMMITTED TOOL CALL'))
+  assert.deepEqual(JSON.parse(current.text.split('\n').slice(1).join('\n')), { id: 'open-call', name: 'run_code', arguments: currentArguments })
+  assert.equal(f.reads.length, 2)
+  assert.doesNotMatch(JSON.stringify(wire), /PRIVATE_/)
+})
+
+test('reasoning/replay getters are not consumed and offloaded images are not resurrected', async () => {
+  const f = contextFixture()
+  const hidden = { type: 'reasoning', get text() { assert.fail('private reasoning must not be read') } }
+  const agent = { session: { deriveMessages: () => [
+    { role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm', get replayState() { assert.fail('private replay must not be read') } }, content: [hidden, { type: 'text', text: 'Visible public intent.' }] },
+    { role: 'user', content: [{ type: 'image', attachment: f.ref('offloaded'), offloaded: true }] },
+  ] } }
+  const messages = mainVisibleMessages(agent)
+  const wire = await decisionsInput(f.ctx, messages, signal())
+  assert.equal(f.reads.length, 0)
+  assert.equal(messages[0].content.length, 1)
+  assert.ok(!('replayState' in messages[0].source))
+  assert.match(JSON.stringify(wire), /Visible public intent/)
+  assert.equal(wire.flatMap(item => item.content ?? []).filter(part => part.type === 'input_image').length, 0)
+})
+
+test('empty completed tool results remain closed protocol pairs', async () => {
+  const f = contextFixture()
+  const messages = mainVisibleMessages({ session: { deriveMessages: () => [
+    { role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'tool-call', name: 'empty', id: 'done', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'done', content: [] },
+  ] } })
+  const wire = await decisionsInput(f.ctx, messages, signal())
+  assert.deepEqual(wire[1], { type: 'function_call_output', call_id: 'done', output: '' })
+})
+
+test('episode history is ordered by actions despite out-of-order judgments, bounded across runs, and isolated', () => {
+  const history = new System1JudgeHistory({ recentJudgmentsWindow: 3 })
+  history.record('episode', judgment('run1', 2, 1))
+  history.record('episode', judgment('run1', 1, 1))
+  history.record('episode', judgment('run2', 1, 1))
+  assert.deepEqual(history.recent('episode').map(entry => [entry.runId, entry.stepIndex]), [['run1', 1], ['run1', 2], ['run2', 1]])
+  history.record('episode', judgment('run2', 2, 2))
+  assert.deepEqual(history.recent('episode').map(entry => [entry.runId, entry.stepIndex]), [['run1', 2], ['run2', 1], ['run2', 2]])
+  history.record('other-episode', judgment('other', 1))
+  assert.equal(history.recent('other-episode').length, 1)
+  const fallback = judgment('fallback', 1, 3)
+  history.record('episode', { ...fallback, verdict: { ...fallback.verdict, actualJudgment: false } })
+  assert.equal(history.recent('episode').at(-1).runId, 'run2')
+  history.clear('episode')
+  assert.deepEqual(history.recent('episode'), [])
+  assert.equal(history.recent('other-episode').length, 1)
+})
+
+test('history releases oversized entries and obeys both byte and image budgets', () => {
+  const history = new System1JudgeHistory({ historyMaxImages: 1, historyMaxBytes: 2000 })
+  history.record('agent', judgment('r', 1))
+  history.record('agent', judgment('r', 2))
+  assert.deepEqual(history.recent('agent').map(entry => entry.stepIndex), [2])
+  history.record('agent', { ...judgment('r', 3), resultText: 'too large'.repeat(1000) })
+  assert.deepEqual(history.recent('agent'), [])
+})
+
+test('request windows keep mandatory prefix/current images, select newest complete judgments, and reject overflow', async () => {
+  const f = contextFixture()
+  const history = [judgment('r', 1), judgment('r', 2), judgment('r', 3)]
+  const current = { text: 'CURRENT STEP: latest evidence.', images: [image('current')] }
+  const context = await buildSystem1Context(f.ctx, f.agent, current, history, { contextMaxImages: 4 }, signal())
+  assert.equal(context.stats.prefixImages, 2)
+  assert.equal(context.stats.recentJudgments, 1)
+  assert.equal(context.stats.images, 4)
+  assert.equal(context.messages.at(-2).content[1].attachment.name, 'r-step-3-front')
+  assert.equal(context.messages.at(-1).content[1].attachment.name, 'current')
+  await assert.rejects(buildSystem1Context(f.ctx, f.agent, current, history, { contextMaxImages: 2 }, signal()), /prefix and current evidence/)
+  await assert.rejects(buildSystem1Context(f.ctx, f.agent, current, history, { contextMaxBytes: 20 }, signal()), /context limits/)
+  await assert.rejects(buildSystem1Context(f.ctx, f.agent, current, history, { contextMaxPixels: 2 }, signal()), /context limits/)
+})
+
+test('real monitor scopes share judged records across runs and retain no unbounded summary image copies', async () => {
+  const f = contextFixture(), inputs = [], pending = new Map()
+  const service = createPtcSystem1Service(f.ctx)
+  service.setEvaluator({ name: 'ordered-fixture', evaluate(input) {
+    inputs.push(input)
+    const deferred = Promise.withResolvers()
+    pending.set(`${input.runId}:${input.step.stepIndex}`, deferred)
+    return deferred.promise
+  } })
+  const spec = { owner: 'robot', toolName: 'move', async captureObservation() { return { state: { moved: true }, images: [image('frame')] } } }
+  const step = async run => run.recordStepAndEvaluate(spec, { name: 'move', token: Symbol(), signal: signal() }, {}, { content: [{ type: 'text', text: 'ok' }] })
+  const verdict = { stop: false, replan: false, reason: 'normal', actualJudgment: true }
+  const first = new RunMonitorScope(service, f.agent, signal())
+  await step(first); await step(first)
+  pending.get(`${first.runId}:2`).resolve(verdict)
+  await Promise.resolve(); await Promise.resolve()
+  pending.get(`${first.runId}:1`).resolve(verdict)
+  const summary = await first.settle()
+  assert.deepEqual(service.recentJudgments(f.agent.id).map(entry => entry.stepIndex), [1, 2])
+  assert.ok(summary.steps.every(entry => entry.observation.images === undefined))
+  const second = new RunMonitorScope(service, f.agent, signal())
+  await step(second)
+  assert.deepEqual(inputs.at(-1).recentJudgments.map(entry => entry.stepIndex), [1, 2])
+  pending.get(`${second.runId}:1`).resolve(verdict)
+  await second.settle()
+  assert.equal(service.recentJudgments(f.agent.id).length, 3)
+  service.clearAgentHistory(f.agent.id)
+  assert.deepEqual(service.recentJudgments(f.agent.id), [])
+})
+
+for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'monitor'} emits the independent context-source hook without wire contents`, async () => {
+  const f = contextFixture(), history = [judgment('prior', 1)]
+  let source, observed = false
+  f.ctx.parallel = async (event, value) => {
+    assert.equal(event, 'system1/context-source')
+    assert.equal(f.admissions.length, 0)
+    source = value
+    await Promise.resolve()
+    observed = true
+  }
+  f.ctx.llm = { async prepareCall(config) {
+    assert.equal(observed, true)
+    return { config, async *stream() {
+      yield { type: 'text-delta', index: 0, text: JSON.stringify(admission ? { admit: true, reason: 'safe' } : { stop: false, reason: 'normal' }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } }
+  } }
+  const evaluator = new SubagentForkSystem1Evaluator(f.ctx, {}, () => history)
+  const input = admission ? admissionInput(f.agent) : monitorInput(f.agent)
+  await (admission ? evaluator.evaluateAdmission(input) : evaluator.evaluate(input))
+  assert.equal(source.input, input)
+  assert.equal(source.history, history)
+  assert.equal(source.agent, f.agent)
+  assert.ok(!('wire' in source) && !('messages' in source))
+  assert.equal(source.inferenceId, f.session.snapshotEvents().at(-1).data.inferenceId)
+})
+
+test('judgment observers see every actual attempt, including oversized entries that clear history', () => {
+  const f = contextFixture(), accepted = []
+  f.ctx.emit = (event, value) => {
+    assert.equal(event, 'system1/judgment')
+    accepted.push(value)
+  }
+  const service = createPtcSystem1Service(f.ctx, { historyMaxBytes: 2000 })
+  const entry = judgment('run', 1)
+  service.recordJudgment(f.agent.id, entry)
+  assert.deepEqual(accepted, [{ agentId: f.agent.id, entry, retained: true }])
+  service.recordJudgment(f.agent.id, { ...entry, stepIndex: 2, verdict: { ...entry.verdict, actualJudgment: false } })
+  service.recordJudgment(f.agent.id, { ...judgment('run', 3), resultText: 'oversized'.repeat(1000) })
+  assert.equal(accepted.length, 2, 'host fallback judgments are excluded, oversized actual judgments remain observable')
+  assert.equal(accepted[1].entry.stepIndex, 3)
+  assert.equal(accepted[1].retained, false)
+  assert.deepEqual(service.recentJudgments(f.agent.id), [])
+})

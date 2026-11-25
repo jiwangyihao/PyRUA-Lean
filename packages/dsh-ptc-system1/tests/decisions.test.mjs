@@ -1,0 +1,280 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createPtcSystem1Service, OpenAIDecisionsSystem1Evaluator, RunMonitorScope } from '../lib/index.js'
+import { ADMISSION_QUESTIONS, MONITOR_QUESTIONS, validateDecisionsEndpoint, validateDecisionsResponse } from '../lib/decisions.js'
+import { admissionInput, contextFixture, currentArguments, judgment, monitorInput, png, signal } from './context-fixture.mjs'
+
+const savedEnvironments = new WeakMap()
+function environment(t, values) {
+  let previous = savedEnvironments.get(t)
+  if (!previous) {
+    previous = new Map()
+    savedEnvironments.set(t, previous)
+    t.after(() => { for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value })
+  }
+  for (const key of Object.keys(values)) if (!previous.has(key)) previous.set(key, process.env[key])
+  for (const [key, value] of Object.entries(values)) value === undefined ? delete process.env[key] : process.env[key] = value
+}
+
+function payload(questions = MONITOR_QUESTIONS, overrides = {}) {
+  return {
+    model: 'gpt-6-luna', answers: questions.map(question => question.type === 'predicate'
+      ? { type: 'predicate', name: question.name, probability: overrides[question.name] ?? (question.name === 'admit_candidate' ? 0.95 : 0.01) }
+      : { type: 'choice', name: question.name, choice: overrides[question.name] ?? question.choices[0].value, confidence: 0.9,
+          probabilities: question.choices.map(choice => ({ value: choice.value,
+            probability: choice.value === (overrides[question.name] ?? question.choices[0].value) ? 0.9 : 0.1 / (question.choices.length - 1) })) }),
+    usage: { input_tokens: 1000, output_tokens: 0, input_tokens_details: { cached_tokens: 200 }, total_tokens: 1000 },
+    cost: null, billing_mode: 'openai-platform-decisions',
+  }
+}
+
+function evaluatorFixture(t, options = {}) {
+  environment(t, { PYRUALEAN_MODEL_API_KEY: 'LOCAL_TEST_BEARER', PYRUALEAN_DECISIONS_URL: 'http://127.0.0.1:19321/v1/decisions',
+    PYRUALEAN_MODEL_EPISODE: options.episode ?? 'fixture-episode' })
+  const f = contextFixture(), calls = []
+  const request = async (url, init) => {
+    calls.push({ url, init, body: JSON.parse(init.body) })
+    return options.response ? options.response(calls.at(-1)) : Response.json(payload(calls.at(-1).body.questions, options.answers))
+  }
+  f.ctx.llm = { prepareCall() { assert.fail('Decisions must not fall back to chat') } }
+  return { ...f, calls, evaluator: new OpenAIDecisionsSystem1Evaluator(f.ctx, options.config ?? {}, () => options.history ?? [], request) }
+}
+
+for (const admission of [false, true]) test(`Decisions ${admission ? 'admission' : 'monitor'} sends native multimodal history and audits only safe probabilities/usage/cost`, async t => {
+  const f = evaluatorFixture(t, { history: [judgment('old-run', 1), judgment('old-run', 2)] })
+  const result = await (admission ? f.evaluator.evaluateAdmission(admissionInput(f.agent)) : f.evaluator.evaluate(monitorInput(f.agent)))
+  assert.equal(result.actualJudgment, true)
+  assert.equal(admission ? result.admit : result.stop, admission)
+  assert.equal(f.calls.length, 1)
+  const { body, init, url } = f.calls[0]
+  assert.equal(url, 'http://127.0.0.1:19321/v1/decisions')
+  assert.equal(init.headers.authorization, 'Bearer LOCAL_TEST_BEARER')
+  assert.equal(init.headers['x-pyrua-role'], admission ? 'system1-admission' : 'system1-monitor')
+  assert.equal(init.headers['x-dsh-session-id'], f.session.id)
+  assert.equal(init.headers['x-pyrua-episode'], 'fixture-episode')
+  assert.equal(init.redirect, 'error')
+  assert.equal(body.model, 'gpt-6-luna')
+  assert.equal(body.prompt_cache_key, `s1-${f.session.id}`)
+  assert.deepEqual(body.questions, admission ? ADMISSION_QUESTIONS : MONITOR_QUESTIONS)
+  assert.deepEqual(body.input.slice(0, 3).map(item => item.role), ['system', 'developer', 'user'])
+  assert.match(body.input[0].content[0].text, /Exact assembled system prompt/)
+  assert.match(body.input[1].content[0].text, /Explicit operator consent/)
+  assert.equal(body.input.filter(item => item.type === 'function_call_output').length, 1)
+  const open = body.input.flatMap(item => item.content ?? []).find(part => part.text?.startsWith('CURRENT COMMITTED TOOL CALL'))
+  assert.equal(JSON.parse(open.text.split('\n').slice(1).join('\n')).arguments, currentArguments)
+  assert.ok(!body.input.some(item => item.call_id === 'open-call'))
+  const contents = body.input.flatMap(item => item.content ?? item.output ?? [])
+  assert.equal(contents.filter(part => part.type === 'input_image').length, admission ? 5 : 6)
+  assert.match(body.input.at(-3).content[0].text, /"stepIndex":1/)
+  assert.match(body.input.at(-2).content[0].text, /"stepIndex":2/)
+  assert.match(body.input.at(-1).content[0].text, /CURRENT STEP/)
+  assert.doesNotMatch(init.body, /PRIVATE_|LOCAL_TEST_BEARER/)
+  const events = f.session.snapshotEvents().filter(event => event.type.startsWith('plugin:dsh-ptc-system1/'))
+  assert.equal(events.length, 2)
+  const end = events[1].data
+  assert.equal(init.headers['x-pyrua-request-id'], end.inferenceId)
+  assert.equal(init.headers['x-pyrua-request-id'], events[0].data.inferenceId)
+  assert.equal(end.provider, 'openai-decisions')
+  assert.equal(end.model, 'gpt-6-luna')
+  assert.equal(end.status, 'completed')
+  assert.equal(end.billingMode, 'openai-platform-decisions')
+  assert.ok(Number.isFinite(end.latencyMs) && end.latencyMs >= 0)
+  assert.deepEqual(end.usage, { inputTokens: 800, outputTokens: 0, cacheReadTokens: 200 })
+  assert.equal(end.cost, undefined, 'observed cache without a verified tariff must remain unpriced')
+  assert.deepEqual(end.rawDecision, result.rawDecision)
+  assert.equal(end.context.prefixImages, 2)
+  assert.equal(end.context.historyImages, 2)
+  assert.equal(end.context.currentImages, admission ? 1 : 2)
+  assert.match(end.context.prefixSha256, /^[0-9a-f]{64}$/)
+  const audit = JSON.stringify(events)
+  assert.doesNotMatch(audit, /PRIVATE_|LOCAL_TEST_BEARER|127\.0\.0\.1|data:image|base64|candidateCode|authorization/)
+  assert.ok(!audit.includes(png))
+})
+
+test('Decisions maps calibrated positive evidence, not incomplete progress or disabled VLA, to stop', async t => {
+  const cases = [
+    [{}, {}, false],
+    [{ must_stop: 0.69, fault_category: 'collision_or_stuck' }, {}, false],
+    [{ must_stop: 0.70, fault_category: 'collision_or_stuck' }, {}, true],
+    [{ evidence_insufficient_or_corrupt: 0.95 }, { failClosed: true }, true],
+    [{ evidence_insufficient_or_corrupt: 0.95 }, { failClosed: false }, false],
+  ]
+  for (const [answers, config, expected] of cases) {
+    const f = evaluatorFixture(t, { answers, config })
+    const result = await f.evaluator.evaluate(monitorInput(f.agent))
+    assert.equal(result.stop, expected)
+    assert.equal(result.replan, expected)
+    assert.match(f.calls[0].body.questions[0].instructions, /positive evidence/)
+    assert.match(f.calls[0].body.questions[0].instructions, /incomplete information alone mean false/)
+    assert.match(f.calls[0].body.questions[0].instructions, /VLA is disabled or inapplicable/)
+  }
+})
+
+test('admission requires calibrated probability and safe outcome without weakening denials', async t => {
+  for (const [probability, outcome, expected] of [[0.75, 'admit_safe', true], [0.74, 'admit_safe', false], [0.1, 'unsafe_action', false], [0.1, 'insufficient_evidence', false]]) {
+    const f = evaluatorFixture(t, { answers: { admit_candidate: probability, admission_outcome: outcome } })
+    const result = await f.evaluator.evaluateAdmission(admissionInput(f.agent))
+    assert.equal(result.admit, expected)
+    assert.equal(result.actualJudgment, true)
+  }
+})
+
+test('wire validator rejects nonfinite, duplicate, incomplete, refused and contradictory distributions and accounting', () => {
+  const mutations = [
+    value => { value.answers[0].probability = NaN },
+    value => { value.answers[0].probability = Infinity },
+    value => { value.answers[0].probability = -0.1 },
+    value => { value.answers[0].probability = 1.01 },
+    value => { value.answers.pop() },
+    value => { value.answers[2] = value.answers[0] },
+    value => { value.answers[0] = { type: 'refusal', name: 'must_stop' } },
+    value => { value.answers[1].choice = 'unknown' },
+    value => { value.answers[1].confidence = NaN },
+    value => { value.answers[1].probabilities[0].probability = 0.1 },
+    value => { value.answers[1].probabilities[1].value = 'none' },
+    value => { value.answers[1].confidence = 0.2 },
+    value => { value.usage.input_tokens = Infinity },
+    value => { value.usage.output_tokens = 1 },
+    value => { value.usage.input_tokens_details.cached_tokens = 1001 },
+    value => { value.usage.cached_tokens = 3 },
+    value => { value.usage.total_tokens = 1001 },
+    value => { value.cost = { amount: NaN, currency: 'USD' } },
+    value => { value.cost = { amount: 1, currency: 'USD' } },
+    value => { value.cost = { amount: 0.00008, currency: 'USD' } },
+    value => { delete value.usage.input_tokens_details; value.cost = { amount: 0.0001, currency: 'USD' } },
+    value => { value.model = 'chat-route' },
+  ]
+  for (const mutate of mutations) {
+    const value = payload(); mutate(value)
+    assert.throws(() => validateDecisionsResponse(value, MONITOR_QUESTIONS), /Malformed or contradictory/)
+  }
+  const unknown = payload(); unknown.usage = null; unknown.cost = null
+  assert.deepEqual(validateDecisionsResponse(unknown, MONITOR_QUESTIONS), { decision: { answers: unknown.answers } })
+  const noCache = payload(); delete noCache.usage.input_tokens_details; noCache.cost = null
+  const decoded = validateDecisionsResponse(noCache, MONITOR_QUESTIONS)
+  assert.deepEqual(decoded.usage, { inputTokens: 1000, outputTokens: 0 })
+  assert.equal(decoded.cost, undefined, 'unknown cache is not zero-cost cache evidence')
+})
+
+test('contradictory cross-question answers reject rather than silently falling back to chat or safe verdicts', async t => {
+  for (const [admission, answers] of [
+    [false, { must_stop: 0.95, fault_category: 'none' }],
+    [false, { must_stop: 0.01, fault_category: 'safety_violation' }],
+    [true, { admit_candidate: 0.99, admission_outcome: 'unsafe_action' }],
+    [true, { admit_candidate: 0.01, admission_outcome: 'admit_safe' }],
+  ]) {
+    const f = evaluatorFixture(t, { answers })
+    await assert.rejects(admission ? f.evaluator.evaluateAdmission(admissionInput(f.agent)) : f.evaluator.evaluate(monitorInput(f.agent)), /Decisions inference failed/)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.session.snapshotEvents().at(-1).data.status, 'error')
+  }
+})
+
+test('transport failures do not consume raw error bodies or expose bearer/connection details', async t => {
+  let bodyRead = false, bodyCanceled = false
+  const f = evaluatorFixture(t, { response: () => ({ ok: false, status: 403, body: { async cancel() { bodyCanceled = true } },
+    text() { bodyRead = true; assert.fail('must not read raw upstream errors') } }) })
+  await assert.rejects(f.evaluator.evaluate(monitorInput(f.agent)), /^Error: System 1 Decisions inference failed$/)
+  assert.equal(bodyRead, false); assert.equal(bodyCanceled, true)
+  const audit = JSON.stringify(f.session.snapshotEvents().filter(event => event.type.startsWith('plugin:')))
+  assert.doesNotMatch(audit, /LOCAL_TEST_BEARER|127\.0\.0\.1|raw upstream/)
+  const malicious = evaluatorFixture(t, { response() { throw new Error('PRIVATE_RAW_API_BODY LOCAL_TEST_BEARER http://private-host') } })
+  await assert.rejects(malicious.evaluator.evaluate(monitorInput(malicious.agent)), /^Error: System 1 Decisions inference failed$/)
+  assert.doesNotMatch(JSON.stringify(malicious.session.snapshotEvents().filter(event => event.type.startsWith('plugin:'))), /PRIVATE_|LOCAL_TEST_BEARER|private-host/)
+})
+
+test('Decisions accepts only loopback endpoint, bounds replies, and refuses missing local bearer', async t => {
+  for (const url of [undefined, 'https://api.openai.com/v1/decisions', 'http://localhost:1/v1/decisions', 'http://127.0.0.1:1/v1/chat/completions',
+    'http://user:secret@127.0.0.1/v1/decisions', 'http://127.0.0.1/v1/decisions?token=x', 'http://127.0.0.1/v1/decisions#x']) {
+    assert.throws(() => validateDecisionsEndpoint(url), /exact loopback/)
+  }
+  assert.equal(validateDecisionsEndpoint('http://[::1]:19321/v1/decisions'), 'http://[::1]:19321/v1/decisions')
+  const huge = evaluatorFixture(t, { response: () => new Response(' '.repeat(65 * 1024)) })
+  await assert.rejects(huge.evaluator.evaluate(monitorInput(huge.agent)), /inference failed/)
+  const missing = evaluatorFixture(t)
+  delete process.env.PYRUALEAN_MODEL_API_KEY
+  await assert.rejects(missing.evaluator.evaluate(monitorInput(missing.agent)), /inference failed/)
+  assert.equal(missing.calls.length, 0)
+})
+
+test('actual capture faults preserve configured monitor fail-closed behavior without becoming model judgments', async t => {
+  for (const failClosed of [true, false]) {
+    const f = evaluatorFixture(t)
+    const service = createPtcSystem1Service(f.ctx, { failClosed })
+    service.setEvaluator(f.evaluator)
+    const run = new RunMonitorScope(service, f.agent, signal())
+    await run.recordStepAndEvaluate({ owner: 'robot', toolName: 'move', async captureObservation() { throw new Error('camera unavailable') } },
+      { name: 'move', token: Symbol(), signal: signal() }, {}, { content: [{ type: 'text', text: 'normal motion' }] })
+    const summary = await run.settle()
+    assert.equal(summary.stoppedEarly, failClosed)
+    assert.equal(summary.actualJudgment, false)
+    assert.equal(f.calls.length, failClosed ? 0 : 1)
+  }
+})
+
+test('environment selects Decisions without rerouting main/prewriter chat or persisting the bearer', t => {
+  environment(t, { DSH_PTC_SYSTEM1_BACKEND: 'openai-decisions', PYRUALEAN_DECISIONS_URL: 'http://127.0.0.1:19321/v1/decisions', PYRUALEAN_MODEL_API_KEY: 'LOCAL_TEST_BEARER' })
+  const f = contextFixture()
+  const service = createPtcSystem1Service(f.ctx, { provider: 'judge-chat', model: 'chat-compat' })
+  assert.ok(service.getEvaluator() instanceof OpenAIDecisionsSystem1Evaluator)
+  assert.equal(service.config.provider, 'judge-chat')
+  assert.equal(service.config.model, 'chat-compat')
+  assert.doesNotMatch(JSON.stringify(service.config), /LOCAL_TEST_BEARER/)
+  assert.deepEqual(f.agent.model.current(), { provider: 'main-chat', model: 'main-model' })
+})
+
+test('observed zero cache permits a verified catalog cost in the inference audit', async t => {
+  const f = evaluatorFixture(t, { response(call) {
+    const value = payload(call.body.questions)
+    value.usage.input_tokens_details.cached_tokens = 0
+    value.cost = { amount: 0.0001, currency: 'USD' }
+    return Response.json(value)
+  } })
+  await f.evaluator.evaluate(monitorInput(f.agent))
+  const end = f.session.snapshotEvents().at(-1).data
+  assert.deepEqual(end.usage, { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0 })
+  assert.deepEqual(end.cost, { amount: 0.0001, currency: 'USD' })
+})
+
+test('Decisions attribution omits absent episode labels and rejects invalid trusted identifiers before dispatch', async t => {
+  const absent = evaluatorFixture(t, { episode: '' })
+  await absent.evaluator.evaluate(monitorInput(absent.agent))
+  assert.ok(!('x-pyrua-episode' in absent.calls[0].init.headers))
+  const invalid = evaluatorFixture(t, { episode: 'invalid episode\nheader' })
+  await assert.rejects(invalid.evaluator.evaluate(monitorInput(invalid.agent)), /inference failed/)
+  assert.equal(invalid.calls.length, 0)
+})
+
+for (const admission of [false, true]) test(`Decisions ${admission ? 'admission' : 'monitor'} awaits independent source observation before projection and dispatch`, async t => {
+  const history = [judgment('previous-run', 1)]
+  const f = evaluatorFixture(t, { history })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let source
+  f.ctx.parallel = async (event, value) => {
+    assert.equal(event, 'system1/context-source')
+    source = value
+    entered.resolve()
+    await release.promise
+  }
+  const input = admission ? admissionInput(f.agent) : monitorInput(f.agent)
+  const work = admission ? f.evaluator.evaluateAdmission(input) : f.evaluator.evaluate(input)
+  await entered.promise
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.admissions.length, 0)
+  assert.equal(f.reads.length, 0)
+  assert.equal(source.agent, f.agent)
+  assert.equal(source.input, input)
+  assert.equal(source.history, history)
+  assert.equal(source.runId, input.runId)
+  assert.equal(source.purpose, admission ? 'system1-admission' : 'system1-monitor')
+  assert.ok(!('messages' in source) && !('wire' in source))
+  release.resolve()
+  await work
+  const end = f.session.snapshotEvents().at(-1).data
+  assert.equal(source.inferenceId, f.calls[0].init.headers['x-pyrua-request-id'])
+  const prefix = f.calls[0].body.input.slice(0, end.context.prefixWireItems)
+  assert.equal(prefix.length, 8, 'seven public parent messages expand to eight native wire items')
+  assert.match(prefix[0].content[0].text, /Exact assembled system prompt/)
+  assert.match(prefix.at(-1).content.at(-1).text, /CURRENT COMMITTED TOOL CALL/)
+  assert.match(f.calls[0].body.input[end.context.prefixWireItems].content[0].text, /RECENT SYSTEM 1 JUDGMENT/)
+})

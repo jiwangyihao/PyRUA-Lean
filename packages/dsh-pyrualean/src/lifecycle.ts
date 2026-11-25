@@ -41,14 +41,18 @@ export interface PolicyClockState {
   rate_limit_unresolved: boolean
 }
 
+function validPolicyClock(value: unknown): value is PolicyClockState {
+  return isRecord(value) && value.schema === 'atomic-rate-limit-clock-v1'
+    && typeof value.deadline_ms === 'number' && Number.isFinite(value.deadline_ms) && value.deadline_ms > 0
+    && typeof value.absolute_deadline_ms === 'number' && Number.isFinite(value.absolute_deadline_ms) && value.absolute_deadline_ms > 0
+    && typeof value.rate_limit_unresolved === 'boolean'
+}
+
 /** Invalid/missing clock evidence never extends the frozen ready deadline. */
 export function parsePolicyClock(ready: RobotReady, value: unknown): PolicyClockState {
   const fallback: PolicyClockState = { schema: 'atomic-rate-limit-clock-v1',
     deadline_ms: ready.deadline_ms, absolute_deadline_ms: ready.absolute_deadline_ms, rate_limit_unresolved: false }
-  if (!isRecord(value) || value.schema !== fallback.schema
-    || typeof value.deadline_ms !== 'number' || !Number.isFinite(value.deadline_ms) || value.deadline_ms <= 0
-    || typeof value.absolute_deadline_ms !== 'number' || !Number.isFinite(value.absolute_deadline_ms) || value.absolute_deadline_ms <= 0
-    || typeof value.rate_limit_unresolved !== 'boolean') return fallback
+  if (!validPolicyClock(value)) return fallback
   return { schema: fallback.schema,
     deadline_ms: value.deadline_ms,
     absolute_deadline_ms: Math.min(ready.absolute_deadline_ms, value.absolute_deadline_ms),
@@ -71,19 +75,34 @@ export class PolicyClock {
   }
   deadline(): number { return Math.min(this.state.deadline_ms, this.state.absolute_deadline_ms) }
   refresh(signal?: AbortSignal): Promise<PolicyClockState> {
-    return this.pending ??= (async () => {
-      let value: unknown
-      try {
-        const timeout = AbortSignal.timeout(1_000)
-        const response = await this.fetcher(this.ready.policy_clock_url, {
-          headers: { Authorization: this.authorization }, redirect: 'error',
-          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        })
-        if (response.ok) value = await response.json()
-      } catch { /* A read failure uses frozen evidence, not the last extension. */ }
-      this.state = parsePolicyClock(this.ready, value)
-      return this.state
-    })().finally(() => { this.pending = undefined })
+    return this.pending ??= this.readClock(signal, false).finally(() => { this.pending = undefined })
+  }
+  /** A speculative dispatch cannot reuse an in-flight watcher read or frozen fallback. */
+  async refreshFresh(signal: AbortSignal): Promise<PolicyClockState> {
+    if (this.pending) await this.pending
+    signal.throwIfAborted()
+    return this.pending = this.readClock(signal, true).finally(() => { this.pending = undefined })
+  }
+  private async readClock(signal: AbortSignal | undefined, authoritative: boolean): Promise<PolicyClockState> {
+    let value: unknown
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('Policy clock timeout')), 1000)
+    try {
+      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+      requestSignal.throwIfAborted()
+      const response = await this.fetcher(this.ready.policy_clock_url, {
+        headers: { Authorization: this.authorization }, redirect: 'error', signal: requestSignal,
+      })
+      if (response.ok) value = await response.json()
+      if (authoritative && !validPolicyClock(value)) throw new Error('Authoritative policy clock unavailable')
+      requestSignal.throwIfAborted()
+    } catch {
+      if (authoritative) throw new Error('Authoritative policy clock unavailable')
+      // Ordinary watcher failures use frozen evidence, never the last extension.
+      value = undefined
+    } finally { clearTimeout(timer) }
+    this.state = parsePolicyClock(this.ready, value)
+    return this.state
   }
   watch(update: (clock: PolicyClockState) => void, expired: (reason: 'deadline' | 'rate_limit_unresolved') => void): () => void {
     const controller = new AbortController()
@@ -141,6 +160,9 @@ const MAX_SNAPSHOT_CAPTURE_TIMEOUT_MS = 10_000
 const BASE64_IMAGE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 const actionSnapshots = new WeakMap<symbol, SnapshotIdentity>()
 const completedPrograms = new WeakMap<RobotReady, number>()
+
+/** A new open window invalidates final evidence until its own serial drain completes. */
+export function forgetCompletedProgram(ready: RobotReady): void { completedPrograms.delete(ready) }
 
 /** Final admission evidence belongs to the program whose physical drain completed. */
 export function rememberCompletedProgram(ready: RobotReady, end: ProgramEnd): void {

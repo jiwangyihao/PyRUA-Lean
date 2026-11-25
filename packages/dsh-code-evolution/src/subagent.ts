@@ -34,6 +34,9 @@ function renderPrimitiveSection(contract: PrimitiveContract | null): string {
     'Functions in this repository may naturally invoke these host primitives directly; do NOT execute hardware during implementation.',
     contract.declarationText,
   ]
+  if (contract.callConvention === 'named-object') {
+    lines.push(`Every ${contract.globalName} member takes exactly one positional object/dict of named arguments, including {} for no parameters. Never spread positional arguments or pass Python keywords directly. Only call registered members: ${contract.toolNames.join(', ')}. This is checked statically before publication.`)
+  }
   if (contract.apiReference) lines.push(contract.apiReference)
   return lines.join('\n')
 }

@@ -20,6 +20,7 @@ export interface StreamingCodeEvolutionOptions<Flight extends StreamingEvolution
   readonly strictImproveContract?: boolean
   readonly createFlight: (agent: Agent, signal: AbortSignal) => Flight
   readonly maxArgumentChars?: number
+  /** Public visible text and declaration specs only, including context labels. */
   readonly maxContextChars?: number
   readonly maxBlocks?: number
   readonly maxSnippetChars?: number
@@ -83,7 +84,8 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
   constructor(private readonly options: StreamingCodeEvolutionOptions<Flight>) {
     this.rootToolName = options.rootToolName ?? 'run_code'
     this.maxArgumentChars = options.maxArgumentChars ?? 2 * 1024 * 1024
-    this.maxContextChars = options.maxContextChars ?? 64 * 1024
+    this.maxContextChars = options.maxContextChars ?? 2000
+    if (!Number.isSafeInteger(this.maxContextChars) || this.maxContextChars < 0) throw new RangeError('Public intent character budget must be a non-negative integer')
     this.maxBlocks = options.maxBlocks ?? 128
   }
 
@@ -239,6 +241,7 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
       }
       return
     }
+    // Never access reasoning payloads, even when there is no visible text.
     if (chunk.type === 'usage' || chunk.type === 'reasoning-delta') return
     if (chunk.type === 'block-start') {
       this.block(attempt, chunk.index, chunk.blockType === 'tool-call' ? 'tool' : chunk.blockType === 'text' ? 'text' : 'other')
@@ -248,7 +251,7 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
       const block = this.block(attempt, chunk.index, 'text')
       if (block.closed || block.kind !== 'text') return
       block.pendingSize += chunk.text.length
-      attempt.visibleText = (attempt.visibleText + chunk.text).slice(-this.maxContextChars)
+      if (this.maxContextChars) attempt.visibleText = (attempt.visibleText + chunk.text).slice(-this.maxContextChars)
       return
     }
     if (chunk.type === 'tool-call-delta') {
@@ -285,7 +288,7 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
       const block = this.block(attempt, chunk.index, chunk.block.type === 'tool-call' ? 'tool' : chunk.block.type === 'text' ? 'text' : 'other')
       if (block.closed) return
       block.closed = true
-      if (chunk.block.type === 'text' && !block.pendingSize) {
+      if (chunk.block.type === 'text' && !block.pendingSize && this.maxContextChars) {
         attempt.visibleText = (attempt.visibleText + chunk.block.text).slice(-this.maxContextChars)
       }
       if (chunk.block.type !== 'tool-call' || chunk.block.name !== this.rootToolName) {
@@ -350,14 +353,25 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
   }
 
   private context(attempt: Attempt<Flight>, block: StreamBlock<Flight>): string {
-    const signatures = [...block.declarations.values()].map(item => item.signature).join('\n') || '(No declarations yet.)'
-    const text = attempt.visibleText || '(No visible explanation yet.)'
-    const textLabel = 'Current visible assistant explanation (not yet in fork history):'
-    const signatureLabel = 'Known function signatures in this run_code call:'
-    const available = Math.max(0, this.maxContextChars - textLabel.length - signatureLabel.length - 3)
-    const signatureBudget = Math.min(signatures.length, Math.max(Math.floor(available / 2), available - text.length))
-    const textBudget = available - signatureBudget
-    return [textLabel, textBudget ? text.slice(-textBudget) : '', signatureLabel, signatureBudget ? signatures.slice(-signatureBudget) : ''].join('\n')
+    if (!this.maxContextChars) return ''
+    const textLabel = 'Current visible public intent:'
+    const declarationLabel = 'Current public declarations and improvement guidance (excerpts):'
+    const visible = attempt.visibleText.trim()
+    const text = visible || '(No visible text; use the declarations below.)'
+    const available = Math.max(0, this.maxContextChars - textLabel.length - declarationLabel.length - 3)
+    const textBudget = Math.min(text.length, visible ? Math.ceil(available / 2) : available)
+    const declarationBudget = available - textBudget
+    let declarations = ''
+    if (declarationBudget) {
+      const append = (signature: string, spec: string): void => {
+        const publicSpec = spec.slice(0, declarationBudget).split('\n', 3).join('\n')
+        const entry = `${signature}\n${publicSpec}`.slice(0, declarationBudget)
+        declarations = (declarations + (declarations ? '\n' : '') + entry).slice(-declarationBudget)
+      }
+      for (const item of block.declarations.values()) append(item.signature, item.spec)
+      for (const item of block.improvements.values()) append(`${item.target}: ${item.targetSignature ?? '(existing signature)'}`, item.guidance)
+    }
+    return [textLabel, textBudget ? text.slice(-textBudget) : '', declarationLabel, declarations].join('\n').slice(0, this.maxContextChars)
   }
 
   private completeBlock(attempt: Attempt<Flight>, block: StreamBlock<Flight>, call: ToolCallBlock): void {

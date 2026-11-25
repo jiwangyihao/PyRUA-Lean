@@ -8,17 +8,60 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { GovernanceService } from './governance.js'
 import type { StreamingCodeEvolutionSession } from './stream.js'
 import type { EvolutionFlight } from './planner.js'
-import type { DeclareFunctionRequest, ImproveFunctionRequest, ResolveResult } from './types.js'
+import type { DeclareFunctionRequest, ImproveFunctionRequest, RepoLanguage, ResolveResult } from './types.js'
 import { original } from './identity.js'
 import { requirePrivateRepo } from './isolation.js'
 import { usagePrefix } from './assembly.js'
+import { parseRuntimeUsage } from './metering.js'
 
 const hash = (s:string) => createHash('sha256').update(s).digest('hex')
 interface CallArgs { code:string; declare?:DeclareFunctionRequest[]; improve?:ImproveFunctionRequest[] }
 interface Run { agent:Agent; id:string; args:CallArgs }
-const authoring = 'Write function declarations first, followed by a # === COMPOSITION === or // === COMPOSITION === line and ordinary composition code. Reuse on-disk definitions. Give @improve an explicit direction (generalize or parameterize), a target signature and guidance. See code_repo_tree, code_repo_search and code_repo_read inside tools for the current repository.'
-const declaration = {type:'object',properties:{name:{type:'string'},layer:{type:'string'},modulePath:{type:'string'},signature:{type:'string'},spec:{type:'string'},isAsync:{type:'boolean'},dependsOn:{type:'array',items:{type:'string'}}},required:['name','signature','spec'],additionalProperties:false}
-const improvement = {type:'object',properties:{target:{type:'string'},direction:{oneOf:[{type:'string',enum:['parameterize','generalize']},{type:'array',items:{type:'string',enum:['parameterize','generalize']}}]},targetSignature:{type:'string'},guidance:{type:'string'},dependsOn:{type:'array',items:{type:'string'}}},required:['target','guidance'],additionalProperties:false}
+function authoring(language: RepoLanguage): string {
+  const example = language === 'python' ? [
+    '```python',
+    '# @module skills/offset_height',
+    'async def offset_height(z_m: float, clearance_m: float) -> float:',
+    '    """World-frame height and clearance in meters; return their sum.',
+    '    Reject non-finite inputs with ValueError.',
+    '    """',
+    '    ...',
+    '# === COMPOSITION ===',
+    'height_m = await offset_height(0.10, 0.05)',
+    '```',
+    'To parameterize that existing helper on a later call:',
+    '```python',
+    '# @improve skills/offset_height.offset_height [parameterize] -> async def offset_height(z_m: float, clearance_m: float = 0.05) -> float: Default clearance to 0.05 meters; keep validation and return semantics.',
+    '# === COMPOSITION ===',
+    'height_m = await offset_height(0.10)',
+    '```',
+  ] : [
+    '```typescript',
+    '// @module skills/offset_height',
+    '/** World-frame height and clearance in meters; return their sum.',
+    ' * Reject non-finite inputs with RangeError. */',
+    'declare function offsetHeight(zM: number, clearanceM: number): Promise<number>;',
+    '// === COMPOSITION ===',
+    'const heightM = await offsetHeight(0.10, 0.05);',
+    '```',
+    'To parameterize that existing helper on a later call:',
+    '```typescript',
+    '// @improve skills/offset_height.offsetHeight [parameterize] -> function offsetHeight(zM: number, clearanceM?: number): Promise<number> -- Default clearance to 0.05 meters; keep validation and return semantics.',
+    '// === COMPOSITION ===',
+    'const heightM = await offsetHeight(0.10);',
+    '```',
+  ]
+  return [
+    'Code Evolution authoring:',
+    'When a task has two or more reusable subprocedures, declare the missing helpers first, then write composition calls after the COMPOSITION separator. Prefer reusable skills over repeating equivalent inline code.',
+    'With streaming enabled, completed declarations start parallel read-only implementer forks while you continue generating composition code. Validated helpers persist for reuse in later turns and tasks; non-streaming mode resolves the same declarations at execution.',
+    'Reuse a semantically matching function from the current catalog directly. If its interface needs expansion, use @improve with an explicit generalize or parameterize direction, a target signature, and guidance rather than implementing a duplicate.',
+    `True helper dependencies must be explicit: put "${language === 'python' ? '#' : '//'} @depends primitives/base.base" before the dependent declaration or @improve, replacing the example with an actual repository/current-call function ID. Concrete imports also establish dependencies. Prose mentions, including negative guidance, do not declare dependencies.`,
+    'State public intent in 1–3 visible lines and give each declaration a precise 1–3 line docstring/JSDoc: inputs, coordinate frame/units/tolerances when relevant, return structure, and failure behavior. These public specs supply compiler intent even without preceding assistant text; do not include private reasoning.',
+    'Put declarations and @improve directives inside the ordinary code argument. Do not add declare or improve JSON fields to run_code. Use code_repo_search/code_repo_read for catalog details.',
+    ...example,
+  ].join('\n')
+}
 
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
@@ -35,17 +78,12 @@ export class EvolutionExecution {
   private readonly active = new AsyncLocalStorage<Run>()
   constructor(private readonly root: string, private readonly repoDir: string, private readonly streams: StreamingCodeEvolutionSession | undefined,
     private readonly resolve: (run:Run,signal:AbortSignal,flight:EvolutionFlight|undefined,nonce:string)=>Promise<ResolveResult>,
-    private readonly governance: GovernanceService) {}
+    private readonly governance: GovernanceService, private readonly language: RepoLanguage) {}
 
   wrap(inner: ToolExecutor): ToolExecutor {
     return {
-      sections: [...(inner.sections ?? []), {name:'code-evolution:authoring',order:5100,text:authoring,interpolate:false}],
-      describe: tools => {
-        const description=inner.describe(tools)
-        return {...description, schemas:description.schemas.map(s=> s.name!==this.root ? s : {...s,parameters:{...s.parameters,properties:{
-          ...(s.parameters.properties as Record<string, unknown>), declare:{type:'array',items:declaration},improve:{type:'array',items:improvement},
-        }}})}
-      },
+      sections: [...(inner.sections ?? []), {name:'code-evolution:authoring',order:5100,text:authoring(this.language),interpolate:false}],
+      describe: tools => inner.describe(tools),
       execute: async input => {
         if (!input.agent) return inner.execute(input)
         const agent=input.agent, batch=new Map<string,Run>()
@@ -112,14 +150,15 @@ export class EvolutionExecution {
       if (spec.timeoutMs!==null && waitMs>=spec.timeoutMs) return {logs:[],error:{kind:'timeout',message:'PTC deadline expired during code resolution'}}
       // Python only accepts the originally resolved fixed timeout. Fuse the
       // same wall-clock deadline into the program signal; never renegotiate it.
-      const result = await runtime.run({...spec, signal, program:planned.executableCode})
-      const prefix=usagePrefix(nonce), logs:string[]=[]
-      let counts: Record<string,number> | undefined
-      for (const entry of result.logs) {
-        if (entry.startsWith(prefix)) counts=JSON.parse(entry.slice(prefix.length)) as Record<string,number>
-        else logs.push(entry)
+      const prefix = usagePrefix(nonce), metered = planned.executableCode.includes(prefix)
+      let result: PtcRunResult
+      try { result = await runtime.run({...spec, signal, program:planned.executableCode}) }
+      catch (error) {
+        if (metered) await this.governance.recordUsage({runId:nonce,outcome:signal.aborted?'aborted':'failed',counts:{},completedCounts:null,coverage:'unknown'})
+        throw error
       }
-      if (counts) await this.governance.recordUsage({runId:nonce,outcome:result.error?.kind==='abort'?'aborted':result.error?'failed':'succeeded',counts})
+      const {logs, usage} = parseRuntimeUsage(result.logs, prefix)
+      if (metered) await this.governance.recordUsage({runId:nonce,outcome:result.error?.kind==='abort'||result.error?.kind==='timeout'?'aborted':result.error?'failed':'succeeded',...usage})
       if (deadline?.aborted && !spec.signal?.aborted && result.error?.kind === 'abort') {
         return {...result, logs, error:{kind:'timeout', message:'PTC deadline expired during execution'}}
       }

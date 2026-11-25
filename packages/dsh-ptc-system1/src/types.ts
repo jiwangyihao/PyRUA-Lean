@@ -63,6 +63,24 @@ export interface System1Verdict {
   readonly actualJudgment: boolean
   readonly evaluator: string
   readonly model?: string
+  readonly rawDecision?: System1RawDecision
+}
+
+/** Validated public Decisions outputs; never contains request images or credentials. */
+export interface System1RawDecision {
+  readonly answers: readonly System1DecisionAnswer[]
+}
+
+export type System1DecisionAnswer =
+  | { readonly type: 'predicate'; readonly name: string; readonly probability: number }
+  | { readonly type: 'choice'; readonly name: string; readonly choice: string; readonly confidence: number;
+      readonly probabilities: readonly { readonly value: string; readonly probability: number }[] }
+
+/** Episode-scoped judged evidence, held in memory only and ordered by action completion. */
+export interface System1JudgeHistoryEntry extends System1ActionStep {
+  readonly runId: string
+  readonly verdict: System1Verdict
+  readonly rawDecision?: System1RawDecision
 }
 
 export interface System1EvaluateInput {
@@ -73,6 +91,7 @@ export interface System1EvaluateInput {
   readonly agent: Agent
   readonly signal: AbortSignal
   readonly policy: string
+  readonly recentJudgments?: readonly System1JudgeHistoryEntry[]
 }
 
 /** Pluggable System 1 backend: JEV, another fast VLM/LLM via fork, or custom evaluator. */
@@ -101,6 +120,7 @@ export interface System1AdmissionInput {
   readonly signal: AbortSignal
   readonly agent: Agent
   readonly runId: string
+  readonly recentJudgments?: readonly System1JudgeHistoryEntry[]
 }
 
 export interface System1AdmissionVerdict {
@@ -109,6 +129,7 @@ export interface System1AdmissionVerdict {
   readonly actualJudgment: boolean
   readonly evaluator: string
   readonly latencyMs: number
+  readonly rawDecision?: System1RawDecision
 }
 
 export interface System1Candidate {
@@ -162,13 +183,31 @@ export interface System1ObservationConfig {
 }
 
 export interface System1AdmissionHost {
-  /** Must recheck terminal, finish, budget and deadline immediately before dispatch. */
+  /** Synchronous liveness check; speculative work never spends main-model turns. */
   readonly canExecute: () => boolean
+  /** Refresh authoritative clock/surface and recheck all gates at the dispatch edge. */
+  readonly beforeSpeculativeExecute?: (signal: AbortSignal, callId: string) => boolean | Promise<boolean>
+  /** Remaining episode time; bounds auxiliary waits, never physical execution. */
+  readonly remainingTimeMs?: () => number
+  /** Candidate code eligibility, without reserving another future prewrite execution. */
+  readonly isActionProgram?: (code: string) => boolean
   readonly prewriteContext?: string
   readonly shouldPrewrite?: (input: ToolBatchInput, code: string) => boolean
 }
 
 export interface System1Config {
+  readonly backend?: 'chat' | 'openai-decisions'
+  /** Exact loopback /v1/decisions URL. Bearer is read only from the local environment at dispatch. */
+  readonly decisionsEndpoint?: string
+  readonly decisionsModel?: 'gpt-6-luna' | 'openai/gpt-6-luna-decisions'
+  readonly stopThreshold?: number
+  readonly admitThreshold?: number
+  readonly recentJudgmentsWindow?: number
+  readonly historyMaxBytes?: number
+  readonly historyMaxImages?: number
+  readonly contextMaxBytes?: number
+  readonly contextMaxImages?: number
+  readonly contextMaxPixels?: number
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: AgentOptions['reasoningEffort']
@@ -195,6 +234,9 @@ export interface PtcSystem1Service {
   attachScope(scope: Context): () => void
   lastRunSummary(agentId: string): System1RunSummary | undefined
   recordRunSummary(agentId: string, summary: System1RunSummary): void
+  recentJudgments(agentId: string): readonly System1JudgeHistoryEntry[]
+  recordJudgment(agentId: string, entry: System1JudgeHistoryEntry): void
+  clearAgentHistory(agentId: string): void
   registerObservationProvider(owner: string, capture: (signal: AbortSignal) => Promise<System1Observation | undefined>): () => void
   capturePostObservation(signal: AbortSignal): Promise<System1Observation | undefined>
   setPrewriter(prewriter: System1Prewriter): void
