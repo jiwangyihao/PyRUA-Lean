@@ -1,4 +1,4 @@
-# Local OMP Codex model transport for Harness 2
+# Local OMP chat and Decisions transport for Harness 2
 
 This directory supplies **only the model transport** for official DSH. DSH still owns the parent agent, forks, sessions, streamed tool-call interpretation, tool execution, cancellation, and episode policy. No OMP agent loop runs here.
 
@@ -13,9 +13,9 @@ The native implementation is resolved through this directory's installed package
 
 Install with `bun install --frozen-lockfile --ignore-scripts`. Do not substitute an arbitrary global OMP package, relax the exact versions, regenerate the lockfile, or use an unlocked install for a comparison run. Upgrading any of these creates a different transport/catalog condition and requires new validation. The original installed CLI was independently identified as OMP 19.2.0, and its catalog advertised `openai-codex/gpt-6-astra` with text and image input.
 
-`gateway.ts` uses native `Settings.loadReadOnly`, `discoverAuthStorage`, `ModelRegistry`, and `createAuthGatewayRouter`. OMP handles provider credential selection and OAuth refresh. The wrapper does not parse, export, copy, print, or remotely transmit OMP credential files or credential databases. A configured OMP broker is used through the native resolver; otherwise native local credential resolution applies. An unavailable configured broker is an error, not a reason to copy credentials or silently choose another provider.
+`gateway.ts` uses native `Settings.loadReadOnly`, `discoverAuthStorage`, `ModelRegistry`, and `createAuthGatewayRouter` for chat. Decisions uses the installed `resolveGatewayApiKey`, `buildGatewayApiKeyResolver`, and `withAuth` interfaces with the selected auth-provider identity. OMP handles stored-account selection, OAuth refresh and sibling rotation. The wrapper does not parse, export, copy, print, or remotely transmit OMP credential files or credential databases. A configured OMP broker is used through native discovery; an unavailable configured broker is an error, not permission to copy credentials or bypass discovery. Upstream credentials remain inside this local process and are never sent to DSH.
 
-The registry ignores local model overrides, uses a new private per-run catalog cache, and refreshes in **offline** mode. It selects exactly `openai-codex/gpt-6-astra`; no fuzzy alias, role fallback, alternate provider, or online catalog refresh is introduced by the wrapper. `ready.json` records the actual resolved model capacities and catalog prices. These local pins do not freeze the upstream model weights, provider availability, account allocation, or subscription limits.
+The registry ignores local model overrides, uses a new private per-run catalog cache, and refreshes in **offline** mode. Chat selects exactly `openai-codex/gpt-6-astra`; Decisions resolves `registry.find('openai', 'gpt-6-luna-decisions')` because `getAll()` excludes judge models. The latter must have `api: openai-decisions`, wire `requestModelId: gpt-6-luna`, official `/v1` base URL and image input. No fuzzy model fallback or online catalog refresh is introduced. `ready.json` records resolved capacities, route state and catalog prices. These pins do not freeze upstream model weights, permissions, availability, allocation, or subscription limits.
 
 Why not the CLI gateway? In the examined version, `omp auth-gateway stdio` collects an SSE response into one output line after completion, destroying the T2 overlap window. `omp auth-gateway serve` requires a configured broker. The native router gives this wrapper real streaming without creating or modifying a broker or other OMP service.
 
@@ -39,14 +39,88 @@ The server binds **only `127.0.0.1`**, with an OS-assigned port. Its startup JSO
 
 | File | Meaning |
 | --- | --- |
-| `ready.json` | Endpoint, exact model, native version, resolved capacities/prices, token-file path, ledger path, and PID |
+| `ready.json` | Chat endpoint/model, Decisions URL/model/auth-provider name and initial route/probe state, native version, capacities/prices, token-file path, ledger path, and PID |
 | `bearer.token` | Random per-run local gateway bearer; mode `0600`; not an OMP/provider token |
 | `requests.jsonl` | Request/result accounting without prompts, image bytes, authorization headers, or native account context |
 | `catalog.db` | Private native catalog cache, not a copied credential store |
 
-Every inference/model-list route requires the random bearer, checked before model routing. Only `/healthz` is unauthenticated and exposes no credential information. The wrapper does not expose broker/account/usage-administration routes. Browser-origin inference requests are rejected. Requests are bounded by a 32 MiB body limit and a 300-second gateway deadline; episode and DSH limits may be stricter.
+Every inference/model-list route requires the random bearer, checked before model routing or provider credential lookup. Only `/healthz` is unauthenticated; it exposes nonsecret route/provider/probe diagnostics, never accounts or credentials. The wrapper does not expose broker/account/usage-administration routes. Browser-origin requests to every protected route are rejected, including `/v1/models`. Both protocols have a 32 MiB request-body cap; chat has a 300-second gateway deadline and Decisions a 30-second upstream deadline including retries. Episode and DSH limits may be stricter. Upstream error bodies and credential-bearing headers are not forwarded or logged.
 
 Keep the gateway and DSH local. Only the simulator connection should cross an SSH loopback tunnel. Do not copy this runtime directory wholesale to a GPU host, publish the bearer, include it in command-line arguments or reports, or enable shell tracing around credential loading. Stop only the gateway process created for this run, after its consumers have finished. Do not inspect or terminate unrelated prior services.
+
+## Decisions authentication, startup and explicit probe
+
+The native upstream is fixed to **`https://api.openai.com/v1/decisions`**. There is no client-controlled provider, URL, header, redirect, or proxy override. HTTPS redirects are errors, never followed with a bearer. Catalog endpoints must have exactly the official origin and `/v1` path with no userinfo, query or fragment.
+
+Default candidate order is `openai`, `openai-sg`, `openai-siwc-sg`, with concrete stored API-key sources preferred over stored OAuth sources. `storage.keys.source` supplies nonsecret source metadata; the wrapper never enumerates credential rows. The actual stored account must be returned with native provenance by OMP, including after refresh/rotation. Missing/paused sources and ambient env/config/runtime overrides are not eligible. OAuth expiry and account permission/rotation remain OMP's responsibility; a local source check is **not** proof of endpoint permission.
+
+**A provider name is not an audience proof.** A candidate needs official-origin catalog routes or an explicit operator-authorized origin binding. Unknown aliases (including `openai-sg` / `openai-siwc-sg` when absent from the pinned catalog) are rejected by default. A known proxy/nonofficial route is rejected even with an override. A proxy credential must not be repurposed for OpenAI. Register a verified Platform credential through official OMP tooling rather than copying any bearer into this repository, an environment variable, DSH, or a command line.
+
+Options, all nonsecret:
+
+| Option | Meaning |
+| --- | --- |
+| `--decisions-auth-provider ID` / `PYRUA_DECISIONS_AUTH_PROVIDER` | Restrict selection to that provider; never silently fall through to another provider |
+| `--decisions-auth-origin https://api.openai.com` / `PYRUA_DECISIONS_AUTH_ORIGIN` | With an explicit provider only, authorize an otherwise uncatalogued alias after independently verifying its credential audience; this is not an upstream URL override |
+| `--probe-decisions` | Explicitly perform a minimal text-only permission/wire probe; consumes Platform usage and is attributed `decisions-probe` |
+| `--allow-chat-only` | Permit startup when no verified Decisions route is available or an explicitly requested probe fails; chat remains usable, but Decisions requests still fail explicitly, never become chat requests |
+
+CLI values override their corresponding environment values. No probe, credential refresh or inference is initiated by Decisions route construction. Without `--probe-decisions`, an eligible route is **`unprobed`**, not experimentally validated. Startup otherwise fails closed if Decisions cannot be configured. A bare provider override does not establish the audience of an unknown alias.
+
+For a previously registered, verified official `openai` provider, explicitly request a startup probe:
+
+```sh
+# From evaluation/harness2/model; RUN_DIR is a fresh private directory as above.
+bun gateway.ts "$RUN_DIR" --decisions-auth-provider openai --probe-decisions
+```
+
+For legacy chat-only operation, use `bun gateway.ts "$RUN_DIR" --allow-chat-only`. For a separately verified custom Platform alias, add both `--decisions-auth-provider VERIFIED_ALIAS` and `--decisions-auth-origin https://api.openai.com`; **do not** use this binding for a third-party proxy key. None of these options accepts a provider secret.
+
+`ready.json` and live `/healthz` report `decisions_url`, `decisions_model`, `decisions_auth_provider`, `decisions_status` (`unavailable`, `unprobed`, `available`), `decisions_probe`, `decisions_model_verified`, `decisions_auth_candidates`, `decisions_last_error`, limits and billing metadata. Candidate diagnostics distinguish `eligible`, `no_concrete_stored_auth`, `unverified_audience`, and `audience_mismatch`; proof is `catalog` or `operator`. `ready.json` is the startup snapshot; `/healthz` reflects subsequent requests and native account/provider rotation. Failed startup prints only sanitized route diagnostics and a fixed error code. `/healthz` is a metadata check, **not another inference probe**. An actual request can change an unprobed route to available, but does not retroactively mark the startup probe passed.
+
+Within an eligible provider, native `withAuth` refreshes/rotates on authentication failure. Default selection may then try the next **already verified** candidate on 401/403; every attempt records only provider name and status. An explicit provider override stays pinned. The native judgment retry schedule (three attempts, 500 ms exponential backoff, provider retry hint capped at 5 s) is used for 408/429/5xx and transport failures, within the request deadline. Provider responses are never included in retry exceptions.
+
+## Decisions wire and usage contract
+
+`POST /v1/decisions` uses the same **local** bearer as chat. The DSH evaluator receives only that bearer and the local `decisions_url`, never a Platform credential. Add the usual nonsecret role/session/episode headers for ledger attribution. Accepted models are `openai/gpt-6-luna-decisions` and `gpt-6-luna`; upstream always receives `gpt-6-luna`.
+
+The installed `pi-ai/src/judgment/openai-decisions.ts` defines the native questions/answers (and links the OpenAI Decisions API reference). Its convenience encoder flattens state into one user message; this route deliberately does **not** use that encoder. It validates and preserves the original multi-turn `input` structure:
+
+```json
+{
+  "model": "gpt-6-luna",
+  "input": [
+    { "role": "developer", "content": "Original application-visible instructions" },
+    { "role": "user", "content": [{ "type": "input_text", "text": "Current evidence" }] }
+  ],
+  "questions": [
+    { "type": "predicate", "name": "must_stop", "instructions": "Is there clear positive evidence of physical failure?" },
+    { "type": "choice", "name": "fault", "instructions": "Select the observed category.", "choices": [{ "value": "none" }, { "value": "collision", "description": "An observed collision" }] }
+  ],
+  "prompt_cache_key": "s1-session-example"
+}
+```
+
+Messages accept system/developer/user/assistant roles, string content or `input_text`/`input_image` blocks (assistant `output_text` with empty/absent annotations also accepted). Images must be embedded PNG/JPEG/WebP/GIF data URLs with readable dimensions, not remote URLs or file handles. Committed tool history accepts closed `function_call` / `function_call_output` pairs; outputs may be text or typed text/image arrays. An executing/unanswered call must instead be represented as public assistant text containing its exact call/code; no synthetic successful tool output or private reasoning/encrypted blocks is accepted. No message rewriting, summarization, prompt logging or implicit history truncation occurs in the gateway.
+
+Local bounds: 8,192 input items, 4 Mi characters of message/tool text, 16 uniquely named questions, 64 options/levels per question, 128 images, 8 MiB per image / 24 MiB aggregate decoded image bytes, 16 Mi pixels per image / 128 Mi pixels aggregate, plus the 32 MiB serialized-body cap. A question has `type`, `name`, `instructions`; `choice` adds unique `choices: [{value, description?}]`, `score` adds `levels: [{label}]`. Invalid or over-budget requests fail **before** credential lookup. An absent cache key is derived deterministically from the validated `x-dsh-session-id`; provided keys are preserved and bounded to 256 characters.
+
+Native answers remain an array keyed by `name`: predicate `{type, name, probability}`; choice `{type, name, choice, confidence, probabilities:[{value, probability}]}`; score `{type, name, score, confidence, probabilities:[{value, probability}]}`. Refusals preserve only `{type:'refusal', name}` and are not fabricated judgments. Names, discriminants, finite probabilities, distribution coverage/sum and chosen-category consistency are checked. Unknown response fields, refusal prose, raw errors and upstream headers are removed. Malformed responses are explicit 502 errors, not a fallback to chat or a hardware admission.
+
+The success envelope includes `model`, `answers`, optional safe `id`, `usage`, `usage_source`, `cost`, `api_equivalent_usd`, `actual_charge_usd:null`, and `billing_mode:'openai-platform-decisions'`. `usage` is null unless positive integral input usage was observed. Accepted provider counters use Responses keys first (with the installed codec's chat-style fallback); output is zero under the non-generative Decisions contract. A reported cache counter is retained as `input_tokens_details.cached_tokens`; absent cache is **not** changed to zero. The pinned catalog has input $0.10 / million, output $0, and cacheRead $0, but the latter alone does not prove a free cache tariff. Estimates are null if cache is missing or positive with an unverified zero cache tariff; a reported zero cache count prices all observed input at $0.10 / million. A known estimate is `cost:{amount, currency:'USD'}`; otherwise `cost:null`. Estimates are not invoices.
+
+Ledger request/result rows retain model, images, role/session attribution, elapsed milliseconds, attempts, observed usage and estimate; result rows do so even for malformed answers with observed usage. Attempts retain only provider/status. No prompt, code, image bytes, private reasoning, credential IDs, headers, or raw API errors enter the ledger.
+
+Each validated Decisions request also records a gateway-computed `wire_context:{schema:'pyrualean-context-wire-v1',input_sha256,items:[{sha256,role?,type?,call_id?,name?,images:[{mimeType,sha256}]}]}` before upstream dispatch. This is independent of any evaluator/client-supplied hash. Canonicalization recursively sorts object keys, preserves array order and exact strings, omits undefined object fields, and replaces each `input_image` block with exactly `{type:'input_image',mimeType,sha256}` where the image hash covers decoded bytes (transport `detail` is deliberately excluded). Per-item SHA-256 covers UTF-8 canonical JSON; `input_sha256` covers the normalized full input array. Only hashes and bounded structural identifiers are persisted, never canonical content. The independent SDK-source observer can compare ordered committed-prefix hashes and image identities against this actual-wire witness using `attribution['x-pyrua-request-id']` as the inference ID, with session/episode attribution retained.
+
+Deterministic offline checks (no auth discovery, billing, network or simulator) are:
+
+```sh
+bun test gateway-policy.test.ts decisions.test.ts
+node --test usage.test.mjs
+```
+
+The real post-stage-A gate remains an authorized **multimodal** request using fresh simulator imagery and a registered safe Platform credential, with valid answers/observed usage and measured latency. The optional text probe cannot establish that gate, System-1 accuracy, admission safety, or the sub-second latency target. Existing recorded chat evidence below is unchanged and is not evidence for the new route.
 
 ## Connect the official DSH parent and forks
 

@@ -1,0 +1,76 @@
+import { test } from 'bun:test'
+import assert from 'node:assert/strict'
+import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, readJsonBody, sessionCacheKey } from './gateway-policy'
+
+const expected = Buffer.from('Bearer local-test-bearer-not-a-provider-credential')
+const request = (path: string, headers: HeadersInit = {}, method = 'POST') => new Request(`http://127.0.0.1${path}`, { method, headers })
+
+test('chat, Decisions and models share fail-closed bearer, browser and route guards', () => {
+  for (const [path, method] of [['/v1/chat/completions', 'POST'], ['/v1/decisions', 'POST'], ['/v1/models', 'GET']]) {
+    assert.equal(guardRequest(request(path, {}, method), expected)?.status, 401)
+    assert.equal(guardRequest(request(path, { authorization: 'Bearer wrong' }, method), expected)?.status, 401)
+    const headers = { authorization: expected.toString() }
+    assert.equal(guardRequest(request(path, headers, method), expected), undefined)
+    assert.equal(guardRequest(request(path, { ...headers, origin: 'null' }, method), expected)?.status, 403)
+  }
+  for (const path of ['/v1/accounts', '/v1/credentials', '/v1/snapshot', '/v1/responses', '/decisions']) {
+    assert.equal(guardRequest(request(path, { authorization: expected.toString() }), expected)?.status, 404)
+  }
+  assert.equal(guardRequest(request('/v1/decisions', { authorization: expected.toString() }, 'GET'), expected)?.status, 404)
+})
+
+test('bounded reader rejects malformed and oversized JSON, including chunked bodies', async () => {
+  await assert.rejects(readJsonBody(new Response('{')), { code: 'invalid_json' })
+  await assert.rejects(readJsonBody(new Response('{}', { headers: { 'content-length': '100' } }), 4), { status: 413 })
+  const encoded = new TextEncoder().encode('{"too":"large"}')
+  let cancelled = false
+  const response = new Response(new ReadableStream({
+    start(output) { output.enqueue(encoded) }, cancel() { cancelled = true },
+  }))
+  await assert.rejects(readJsonBody(response, 4), { status: 413 })
+  assert.equal(cancelled, true)
+  assert.deepEqual(await readJsonBody(new Response('{"ok":true}')), { ok: true })
+})
+
+test('CLI probing and chat-only operation require explicit opt-in; origin is not a destination override', () => {
+  assert.deepEqual(gatewayOptions([], {}), { directory: undefined, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false })
+  const options = gatewayOptions(['--probe-decisions', '/tmp/private-fixture', '--allow-chat-only', '--decisions-auth-provider', 'platform-alias', '--decisions-auth-origin', 'https://api.openai.com'], {})
+  assert.equal(options.probe, true)
+  assert.equal(options.allowChatOnly, true)
+  assert.equal(options.authProvider, 'platform-alias')
+  assert.equal(options.directory, '/tmp/private-fixture')
+  assert.equal(gatewayOptions([], { PYRUA_DECISIONS_AUTH_PROVIDER: 'openai' }).authProvider, 'openai')
+  for (const args of [['--probe'], ['--decisions-auth-provider'], ['--decisions-auth-origin', 'https://api.openai.com'],
+    ['--decisions-auth-provider', 'platform', '--decisions-auth-origin', 'https://proxy.example.invalid']]) {
+    assert.throws(() => gatewayOptions(args, {}), GatewayError)
+  }
+})
+
+test('attribution is allowlisted, cache identity stable and no secret headers are retained', () => {
+  const tags = attribution(new Headers({ authorization: expected.toString(), 'x-dsh-session-id': 'session-1',
+    'x-pyrua-role': 'system1-admission', 'x-pyrua-request-id': 'not a valid id', cookie: 'untrusted' }))
+  assert.deepEqual(tags, { 'x-pyrua-role': 'system1-admission', 'x-dsh-session-id': 'session-1' })
+  assert.equal(sessionCacheKey('session-1'), sessionCacheKey('session-1'))
+  assert.notEqual(sessionCacheKey('session-1'), sessionCacheKey('session-2'))
+})
+
+test('unknown exceptions and SSE provider errors never expose raw upstream diagnostics', async () => {
+  const raw = 'untrusted-upstream-private-context'
+  assert.equal((await gatewayError(new Error(raw)).text()).includes(raw), false)
+  const lines = ['data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"abc"}}]}}]}\n\n',
+    `data: {"error":{"message":"${raw}","headers":{"authorization":"untrusted"}}}\n\n`,
+    `event: error\ndata: {"message":"${raw}"}\n\n`, `data: ${raw}\n\n`, 'data: [DONE]\n\n']
+  const output = new Response(new ReadableStream({ start(controller) {
+    for (const line of lines) {
+      controller.enqueue(new TextEncoder().encode(line.slice(0, 10)))
+      controller.enqueue(new TextEncoder().encode(line.slice(10)))
+    }
+    controller.close()
+  } }).pipeThrough(cleanChatErrors()))
+  const text = await output.text()
+  assert.equal(text.includes(raw), false)
+  assert.equal(text.includes('authorization'), false)
+  assert.equal(text.includes('"arguments":"abc"'), true)
+  assert.equal(text.includes('[DONE]'), true)
+  assert.equal(text.includes('upstream_error'), true)
+})

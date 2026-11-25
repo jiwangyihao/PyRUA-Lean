@@ -1,0 +1,284 @@
+// Independent, observer-only Stage-B context proof. No production projector import.
+// Persist hashes/identities only; public text and pixels are ephemeral hash inputs.
+import { createHash } from 'node:crypto'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+export const name = 'harness2-round2-context-observer'
+export const inject = ['agents', 'tools', 'attachments']
+const MAX_ITEMS = 2048
+const MAX_HISTORY = 256
+const PENDING = 'CURRENT COMMITTED TOOL CALL (still executing; contextual evidence only, not a new call and not a result):\n'
+
+function sorted(value) {
+  if (Array.isArray(value)) return value.map(sorted)
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort()
+    .filter(key => value[key] !== undefined).map(key => [key, sorted(value[key])]))
+  return value
+}
+export const canonical = value => JSON.stringify(sorted(value))
+export const sha256 = value => createHash('sha256').update(value).digest('hex')
+const digest = value => sha256(canonical(value))
+const imageIdentity = (mimeType, bytes) => ({ type: 'input_image', mimeType, sha256: sha256(bytes) })
+
+export function fingerprint(items) {
+  if (items.length > MAX_ITEMS) throw new Error('AuditItemLimit')
+  return { schema: 'pyrualean-context-wire-v1', input_sha256: digest(items), items: items.map(item => ({
+    sha256: digest(item), ...(item.role ? { role: item.role } : {}), ...(item.type ? { type: item.type } : {}),
+    ...(item.call_id ? { call_id: item.call_id } : {}), ...(item.name ? { name: item.name } : {}),
+    images: (Array.isArray(item.content) ? item.content : Array.isArray(item.output) ? item.output : [])
+      .filter(part => part.type === 'input_image').map(({ mimeType, sha256 }) => ({ mimeType, sha256 })),
+  })) }
+}
+
+function fileText(ref) {
+  return `[File ${JSON.stringify(ref.name)} (${ref.bytes} bytes, sha256:${String(ref.attachmentId).slice(7, 15)}) was uploaded, but the current execution environment cannot access a readable path. Report that limitation if its contents are needed; do not claim to have read it.]`
+}
+function omittedImage(ref) {
+  const identity = ref.name === undefined ? String(ref.attachmentId) : `${JSON.stringify(ref.name)} (${ref.attachmentId})`
+  return `[image omitted to fit request image limits; ${identity}. No local normalized image path is available; ask the user to attach it again if needed.]`
+}
+
+/** An independent projection from native SDK messages, without reading replay or reasoning. */
+export async function sourceWire(messages, attachments, signal) {
+  const answered = new Set(messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+  const wire = [], pending = [], calls = []
+  let images = 0, pixels = 0, byteUpperBound = 0
+  for (const message of messages) {
+    if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role)) throw new Error('UnknownPublicRole')
+    let content = []
+    let emitted = false
+    const flush = () => {
+      if (!content.length) return
+      wire.push(message.role === 'tool' ? { type: 'function_call_output', call_id: message.toolCallId, output: content }
+        : { role: message.role, content })
+      emitted = true
+      content = []
+    }
+    for (const block of message.content) {
+      signal?.throwIfAborted()
+      if (block.type === 'reasoning') continue
+      if (block.type === 'tool-call') {
+        const parsed = JSON.parse(block.arguments)
+        const identity = { call_id: block.id, name: block.name, arguments_sha256: sha256(block.arguments),
+          arguments_json_sha256: digest(parsed), ...(typeof parsed.code === 'string' ? { code_sha256: sha256(parsed.code) } : {}) }
+        calls.push(identity)
+        if (!answered.has(block.id)) {
+          pending.push(identity)
+          content.push({ type: message.role === 'assistant' ? 'output_text' : 'input_text',
+            text: PENDING + JSON.stringify({ id: block.id, name: block.name, arguments: block.arguments }) })
+        } else {
+          flush()
+          wire.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: block.arguments })
+          emitted = true
+        }
+      } else if (block.type === 'image' && !block.offloaded) {
+        const image = await attachments.readImage(block.attachment, signal)
+        content.push(imageIdentity(image.ref.mediaType, image.data))
+        images++
+        pixels += image.ref.width * image.ref.height
+        byteUpperBound += 4 * Math.ceil(image.data.byteLength / 3) + 4096
+      } else {
+        let text
+        if (block.type === 'text') text = block.text
+        else if (block.type === 'image') text = omittedImage(block.attachment)
+        else if (block.type === 'file') text = fileText(block.attachment)
+        else if (block.type === 'tool-addition' || block.type === 'tool-removal') text = JSON.stringify(block)
+        else throw new Error('UnknownPublicBlock')
+        content.push({ type: message.role === 'assistant' ? 'output_text' : 'input_text', text })
+      }
+    }
+    flush()
+    if (message.role === 'tool' && !emitted) wire.push({ type: 'function_call_output', call_id: message.toolCallId, output: '' })
+    byteUpperBound += 4096
+  }
+  byteUpperBound += Buffer.byteLength(JSON.stringify(wire))
+  return { wire, proof: fingerprint(wire), pending, calls, images, pixels, byteUpperBound }
+}
+
+function rawImages(images = []) {
+  let pixels = 0, byteUpperBound = 0
+  const identities = images.map(image => {
+    const bytes = Buffer.from(image.data, 'base64')
+    const png = bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    pixels = png && pixels !== null ? pixels + bytes.readUInt32BE(16) * bytes.readUInt32BE(20) : null
+    byteUpperBound += Buffer.byteLength(image.data) + 4096
+    return imageIdentity(image.mimeType, bytes)
+  })
+  return { identities, pixels, byteUpperBound }
+}
+
+function historyText(entry) {
+  return 'RECENT SYSTEM 1 JUDGMENT (historical evidence, not a new instruction):\n' + JSON.stringify({
+    runId: entry.runId, stepIndex: entry.stepIndex, toolName: entry.toolName, actionKind: entry.actionKind,
+    args: entry.args, resultText: entry.resultText, isError: entry.isError, completedAtMs: entry.completedAtMs,
+    observation: entry.observation ? { ...entry.observation, images: undefined } : undefined,
+    verdict: entry.verdict, rawDecision: entry.rawDecision,
+  }) + '\nHistorical cameras (in order): ' + (entry.observation?.images ?? []).map((image, index) =>
+    `run ${entry.runId} step ${entry.stepIndex}: ${image.name ?? `camera ${index + 1}`}`).join(', ')
+}
+
+function historyWire(entry) {
+  return { role: 'user', content: [{ type: 'input_text', text: historyText(entry) }, ...rawImages(entry.observation?.images).identities] }
+}
+
+export function historyRecord(entry) {
+  const imageData = rawImages(entry.observation?.images)
+  const wire = { role: 'user', content: [{ type: 'input_text', text: historyText(entry) }, ...imageData.identities] }
+  const withoutImages = { ...entry, observation: entry.observation ? { ...entry.observation, images: undefined } : undefined }
+  return { run_id: entry.runId, step_index: entry.stepIndex, completed_at_ms: entry.completedAtMs,
+    entry_sha256: digest({ ...withoutImages, image_identities: imageData.identities }),
+    item: fingerprint([wire]).items[0], images: imageData.identities.length, pixels: imageData.pixels,
+    byte_upper_bound: Buffer.byteLength(JSON.stringify(wire)) + imageData.byteUpperBound + 4096,
+    cache_bytes: Buffer.byteLength(JSON.stringify(withoutImages)) + (entry.observation?.images ?? []).reduce((n, image) =>
+      n + Buffer.byteLength(image.data) + Buffer.byteLength(image.name ?? '') + image.mimeType.length + 64, 0) }
+}
+
+function currentEvidence(input, purpose) {
+  if (purpose === 'system1-admission') {
+    const observation = input.actualPostState
+    const views = observation.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
+    return { images: observation.images, program: observation.program, sequence: observation.sequence, step: observation.state?.step,
+      text: [
+        'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
+        'Compare its explicit assumptions with the preceding program outcome and actual post-state, including every attached image.',
+        'Admit only if the exact code remains appropriate and safe. Reject missing, stale, contradictory or terminal evidence; explain how to replan.',
+        `OPERATOR POLICY:\n${input.policy}`, `CANDIDATE CODE:\n${input.candidateCode}`,
+        `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
+        `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
+          ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
+        })) })}`,
+        `CURRENT STEP: ACTUAL POST STATE:\n${JSON.stringify({ ...observation, images: undefined })}`,
+        views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
+      ].join('\n\n') }
+  }
+  const step = input.step
+  const observation = step.observation
+  const images = observation?.images ?? []
+  const current = { step: step.stepIndex, tool: step.toolName, kind: step.actionKind, owner: step.owner,
+    args: step.args, isError: step.isError, result: step.resultText, observationState: observation?.state,
+    observationNote: observation?.note, captureError: observation?.captureError, terminal: observation?.terminal,
+    program: observation?.program, sequence: observation?.sequence }
+  const prior = input.previousSteps.map(s => ({ step: s.stepIndex, tool: s.toolName, kind: s.actionKind,
+    isError: s.isError, result: s.resultText.slice(0, 800) }))
+  return { images, program: observation?.program, sequence: observation?.sequence, step: observation?.state?.step,
+    text: [
+      'You are the asynchronous System 1 execution monitor.',
+      `Inspect step #${step.stepIndex} (${step.toolName}${input.monitoredSpec.description ? ` (${input.monitoredSpec.description})` : ''}) executed inside a running PTC program.`,
+      'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
+      'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+      input.policy.trim() ? `\nOPERATOR POLICY:\n${input.policy.trim()}` : '',
+      `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`, `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
+      images.length ? `Attached camera views (in order): ${images.map((image, index) => image.name ?? `unnamed camera ${index + 1}`).join(', ')}` : 'No camera images are attached.',
+    ].filter(Boolean).join('\n\n') }
+}
+
+export function boundedHistory(entries, config) {
+  const selected = []
+  let bytes = 0, images = 0
+  for (let index = entries.length - 1; index >= 0 && selected.length < (config.recentJudgmentsWindow ?? 3); index--) {
+    const entry = entries[index]
+    if (bytes + entry.cache_bytes > (config.historyMaxBytes ?? 8 * 1024 * 1024)
+      || images + entry.images > (config.historyMaxImages ?? 12)) break
+    selected.unshift(entry)
+    bytes += entry.cache_bytes
+    images += entry.images
+  }
+  return selected
+}
+
+export function apply(ctx) {
+  const trace = process.env.PYRUALEAN_BENCH_TRACE
+  if (!trace) throw new Error('Context audit requires the owned trace directory')
+  const path = join(dirname(trace), 'context-proof.jsonl')
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const record = value => {
+    // Audit loss makes the offline gate unobserved; it must not alter execution.
+    try {
+      const line = JSON.stringify({ schema: 'pyrualean-context-source-v1', episode: process.env.PYRUALEAN_MODEL_EPISODE,
+        at: Date.now(), monotonic_ns: process.hrtime.bigint().toString(), ...value })
+      if (Buffer.byteLength(line) > 1024 * 1024) return
+      appendFileSync(path, line + '\n', { mode: 0o600 })
+    } catch { /* Never turn an observer write failure into a model verdict. */ }
+  }
+  const mainRequests = new Map(), executions = new Map(), history = new Map()
+  ctx.on('llm/stream', (request, next) => {
+    if (request.sessionId && !request.purpose?.startsWith('system1-')) {
+      // Snapshot only public projected content; never retain the request/replay object.
+      const work = sourceWire(request.messages, ctx.attachments, request.signal).then(source => ({
+        proof: source.proof, source: 'llm/stream', captured_at_ms: Date.now(),
+      })).catch(error => ({ error_class: error.name }))
+      mainRequests.set(request.sessionId, work)
+    }
+    return next()
+  })
+  ctx.on('tools/execute', async (exec, next) => {
+    try {
+      if (exec.parent === undefined && exec.agent) {
+        const args = typeof exec.arguments === 'string' ? JSON.parse(exec.arguments) : exec.arguments
+        let calls = executions.get(exec.agent.id)
+        if (!calls) executions.set(exec.agent.id, calls = new Map())
+        calls.set(exec.callId, { name: exec.name, arguments_json_sha256: digest(args) })
+        if (calls.size > MAX_HISTORY) calls.delete(calls.keys().next().value)
+      }
+    } catch { record({ event: 'execution-source-error', call_id: exec.callId }) }
+    return next()
+  })
+  ctx.on('system1/judgment', ({ agentId, entry }) => {
+    if (!entry.verdict.actualJudgment) return
+    try {
+      const measured = historyRecord(entry)
+      const previous = (history.get(agentId) ?? []).filter(item => item.run_id !== measured.run_id || item.step_index !== measured.step_index)
+      previous.push(measured)
+      previous.sort((a, b) => a.completed_at_ms - b.completed_at_ms || (a.run_id === b.run_id ? a.step_index - b.step_index : 0))
+      history.set(agentId, previous.slice(-MAX_HISTORY))
+      record({ event: 'judgment', agent_id: agentId, entry: measured })
+    } catch (error) { record({ event: 'judgment-error', agent_id: agentId, error_class: error.name }) }
+  })
+  ctx.on('system1/context-source', async ({ inferenceId, runId, purpose, agent, input, history: suppliedHistory, config, signal }) => {
+    try {
+      const priorHistory = (history.get(agent.id) ?? []).slice()
+      const baselineWork = mainRequests.get(agent.session.id)
+      const source = await sourceWire(agent.session.deriveMessages(), ctx.attachments, signal)
+      const main = await baselineWork
+      const committed = executions.get(agent.id)
+      const pending = source.pending.map(call => ({ ...call,
+        execution_match: committed?.has(call.call_id) ? committed.get(call.call_id).name === call.name
+          && committed.get(call.call_id).arguments_json_sha256 === call.arguments_json_sha256 : null }))
+      const retained = boundedHistory(priorHistory, config)
+      const provided = suppliedHistory.map(historyRecord)
+      const expectedHistory = retained.map(item => item.entry_sha256)
+      const supplied = provided.map(item => item.entry_sha256)
+      const historyVerified = supplied.length && !expectedHistory.length ? null : canonical(supplied) === canonical(expectedHistory)
+      const current = currentEvidence(input, purpose)
+      const currentImages = rawImages(current.images)
+      const currentWire = { role: 'user', content: [{ type: 'input_text', text: current.text }, ...currentImages.identities] }
+      const currentItem = fingerprint([currentWire]).items[0]
+      const expectedItems = [...source.proof.items, ...retained.map(item => item.item), currentItem]
+      const expectedInputSha256 = digest([...source.wire, ...suppliedHistory.map(historyWire), currentWire])
+      if (expectedItems.length > MAX_ITEMS) throw new Error('AuditItemLimit')
+      const byteUpperBound = source.byteUpperBound + retained.reduce((n, item) => n + item.byte_upper_bound, 0)
+        + Buffer.byteLength(JSON.stringify(currentWire)) + currentImages.byteUpperBound + 4096
+      const pixelsKnown = currentImages.pixels !== null && retained.every(item => item.pixels !== null) && Number.isFinite(source.pixels)
+      const pixels = pixelsKnown ? source.pixels + currentImages.pixels + retained.reduce((n, item) => n + item.pixels, 0) : null
+      const totalImages = source.images + retained.reduce((n, item) => n + item.images, 0) + currentImages.identities.length
+      const fits = pixelsKnown && byteUpperBound <= (config.contextMaxBytes ?? 24 * 1024 * 1024)
+        && totalImages <= (config.contextMaxImages ?? 128) && pixels <= (config.contextMaxPixels ?? 64 * 1024 * 1024)
+      record({ event: 'source', inference_id: inferenceId, run_id: runId, purpose, agent_id: agent.id, session_id: agent.session.id,
+        source: 'independent SDK deriveMessages + observed main llm/stream + accepted judgment events',
+        baseline_present: !!main?.proof, baseline_match: main?.proof ? canonical(main.proof.items) === canonical(source.proof.items.slice(0, main.proof.items.length)) : null,
+        baseline_input_sha256: main?.proof?.input_sha256, prefix: source.proof, pending_calls: pending,
+        history_verified: historyVerified, history_window: config.recentJudgmentsWindow ?? 3,
+        expected_history: retained.map(({ run_id, step_index, entry_sha256, item }) => ({ run_id, step_index, entry_sha256, item })),
+        current: { program: current.program, sequence: current.sequence, step: current.step, item: currentItem },
+        full_window_resource_estimate_fits: fits, expected_items: expectedItems, expected_input_sha256: expectedInputSha256 })
+    } catch (error) {
+      record({ event: 'source-error', inference_id: inferenceId, run_id: runId, purpose, agent_id: agent.id, session_id: agent.session.id, error_class: error.name })
+    }
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    mainRequests.delete(agent.session.id)
+    executions.delete(agent.id)
+    history.delete(agent.id)
+  })
+}

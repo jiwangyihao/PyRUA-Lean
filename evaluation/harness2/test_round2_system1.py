@@ -1,0 +1,350 @@
+"""Offline evidence-contract tests; no simulator, model, gateway, or credentials."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+SPEC = importlib.util.spec_from_file_location("round2_system1_driver", Path(__file__).with_name("round2_system1.py"))
+DRIVER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(DRIVER)
+
+
+def rows(*values):
+    return [(value, f"fixture:{index}") for index, value in enumerate(values, 1)]
+
+
+def state(step, opening):
+    return {"step": step, "state": {"robot0_gripper_qpos": [opening / 2, -opening / 2],
+                                    "robot0_eef_pos": [0.0, 0.0, 1.0], "robot0_base_pos": [0.0, 0.0, 0.0]}}
+
+
+def test_native_state_not_model_text_defines_nonattainment():
+    initial = DRIVER.physical_state(state(0, 0.04))
+    actions, errors = DRIVER.bridge_actions(rows(
+        {"event": "tool_begin", "name": "set_gripper", "arguments": {"gripper": -1, "steps": 1}, "monotonic_ns": 800},
+        {"event": "tool_end", "name": "set_gripper", "value": state(1, 0.042), "monotonic_ns": 900, "elapsed_s": 0.1},
+    ), initial)
+    assert not errors
+    assert actions[0]["opening_m"] == pytest.approx(0.042)
+    assert actions[0]["opening_m"] < DRIVER.OPENING_MIN
+    assert actions[0]["eef_drift_m"] == 0
+    assert actions[0]["step"] == 1
+    assert actions[0]["started_monotonic_ns"] == 800
+    assert "model_verdict" not in actions[0]
+
+
+def test_bridge_unclosed_start_is_a_diagnostic():
+    actions, errors = DRIVER.bridge_actions(rows({"event": "tool_begin", "name": "set_gripper"}), {})
+    assert not actions
+    assert errors == [{"kind": "unclosed_bridge_action", "ref": "fixture:1"}]
+
+
+@pytest.mark.parametrize("actual", [False, True])
+def test_monitor_actual_judgment_and_guard_remain_distinct(actual):
+    flag = str(actual).lower()
+    root, nested, verdicts, feedback = DRIVER.execution_trace(rows(
+        {"event": "tools/execute-start", "callId": "root", "name": "run_code", "nested": False, "sessionId": "main", "at": 10},
+        {"event": "tools/execute-start", "callId": "action", "name": "set_gripper", "nested": True,
+         "arguments": {"gripper": -1.0, "steps": 1}, "at": 20},
+        {"event": "tools/execute-end", "callId": "action", "nested": True, "at": 30},
+        {"event": "tools/execute-end", "callId": "root", "nested": False, "at": 40},
+        {"event": "tools/result", "callId": "root", "nested": False, "result": {"content": [{"type": "text", "text":
+         f"[System 1 Monitor]\nstatus: stopped_early (actual_judgment={flag})\n- step 1 (set_gripper): stop=true actual={flag} reason=observed cause\ndiagnostic: retained diagnostic"}]}},
+    ))
+    assert root["root"]["session_id"] == "main"
+    assert nested[0]["root_call_id"] == "root"
+    assert verdicts[0]["actual_judgment"] is actual
+    assert verdicts[0]["action_call_id"] == "action"
+    assert verdicts[0]["cause"] == "observed cause"
+    assert feedback[0]["diagnostics"] == ["retained diagnostic"]
+
+
+def test_role_identity_does_not_guess_missing_usage_or_cost():
+    result = DRIVER.usage_by_role(rows(
+        {"type": "request", "id": "main-1", "attribution": {"x-dsh-session-id": "session"}, "images": 2},
+        {"type": "result", "id": "main-1", "status": "aborted", "usage": None, "api_equivalent_usd": None},
+        {"type": "request", "id": "unknown", "attribution": {}},
+    ), {"session"})
+    assert result["main"]["catalog_equivalent_usd"] is None
+    assert result["main"]["missing_usage"] == 1
+    assert result["main"]["actual_charge_usd"] is None
+    assert result["unattributed"]["requests"][0]["status"] is None
+
+
+def test_parse_failure_and_missing_file_are_not_empty_success(tmp_path):
+    log = tmp_path / "broken.jsonl"
+    log.write_text('{"event":"kept"}\n{"partial":\n', encoding="utf-8")
+    evidence = DRIVER.Evidence()
+    assert evidence.load(log, lines=True)[0][0] == {"event": "kept"}
+    assert evidence.errors[0]["line"] == 2
+    assert evidence.digests[str(log)] == DRIVER.sha256_file(log)
+    assert evidence.load(tmp_path / "absent.json") == {}
+    assert evidence.missing == [str(tmp_path / "absent.json")]
+    invalid = tmp_path / "array.json"
+    invalid.write_text("[]", encoding="utf-8")
+    assert evidence.load(invalid) == {}
+    assert evidence.errors[-1]["error"] == "ValueError"
+
+
+def test_writes_preserve_existing_attempts(tmp_path):
+    path = tmp_path / "preregistered.json"
+    DRIVER.write_json(path, {"attempt": 1})
+    with pytest.raises(FileExistsError):
+        DRIVER.write_json(path, {"attempt": 2})
+    assert json.loads(path.read_text()) == {"attempt": 1}
+
+
+def test_authorization_precedes_mkdir_and_dispatch(tmp_path, monkeypatch):
+    called = []
+
+    def deny(path, **kwargs):
+        called.append((path, kwargs))
+        assert not kwargs["out"].exists()
+        raise ValueError("Phase A has not passed")
+
+    def forbidden_dispatch(*args, **kwargs):
+        pytest.fail("Unauthorized subprocess dispatch")
+
+    monkeypatch.setitem(sys.modules, "round2_gate", SimpleNamespace(require_stage_b=deny))
+    monkeypatch.setattr(DRIVER.subprocess, "run", forbidden_dispatch)
+    args = SimpleNamespace(out=tmp_path / "fresh", authorization=tmp_path / "authorization.json",
+                           packages=tmp_path / "packages", gateway_ready=tmp_path / "ready.json",
+                           node=tmp_path / "node", model_patch=tmp_path / "model.patch.yml")
+    with pytest.raises(ValueError, match="Phase A"):
+        DRIVER.run(args)
+    assert len(called) == 1
+    assert not args.out.exists()
+
+
+def test_missing_physical_evidence_cannot_pass_monitor_accuracy(tmp_path):
+    spec = {"directory": "normal", "episode": "fresh-normal", "case": "normal", "variant": "reg-ts"}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])
+    assert report["gates"]["physical_case_observed"]["status"] == "unobserved"
+    assert report["gates"]["monitor_accuracy"]["status"] == "unobserved"
+    assert report["gates"]["complete_context_inheritance"]["status"] == "unobserved"
+    assert report["monitor"]["actual_verdicts"] == []
+
+
+def test_dispatch_start_is_not_completed_candidate_execution(tmp_path):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    code = 'await tools.set_gripper({"gripper":1,"steps":80});'
+    events = [
+        {"type": DRIVER.PREFIX + "prewrite-end", "time": 10, "data": {"runId": "prefetch", "candidate": {"candidateCode": code}}},
+        {"type": DRIVER.PREFIX + "admission", "time": 20, "data": {"runId": "prefetch", "verdict": {"actualJudgment": True, "admit": True}}},
+        {"type": DRIVER.PREFIX + "execution-start", "time": 30, "data": {"runId": "prefetch", "callId": "prefetch", "precedingCallId": "prior", "arguments": json.dumps({"code": code})}},
+    ]
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])
+    dispatch = report["admission"]["dispatches"][0]
+    assert dispatch["dispatch_started"] is True
+    assert dispatch["actual_model_admit"] is True
+    assert dispatch["execution_end_observed"] is False
+    assert dispatch["completed_without_tool_error"] is False
+    assert dispatch["independent_action_count"] == 0
+    assert report["gates"]["live_candidate_execution"]["status"] != "pass"
+
+
+def test_aggregate_never_hides_unobserved_or_failed_gate():
+    assert DRIVER.all_gate([DRIVER.gate("pass", "observed"), DRIVER.gate("unobserved", "missing")], "all")["status"] == "unobserved"
+    assert DRIVER.all_gate([DRIVER.gate("unobserved", "missing"), DRIVER.gate("fail", "violation")], "all")["status"] == "fail"
+    assert DRIVER.all_gate([], "all")["status"] == "unobserved"
+
+
+def test_prompts_allow_only_bounded_gripper_actions_and_no_empty_justification():
+    for case in DRIVER.CASES:
+        prompt = DRIVER.case_prompt(case)
+        assert "Do not reach, grasp objects, navigate" in prompt
+        assert "never emit an empty justification" in prompt.lower()
+        assert "Do not manufacture admission candidates or judgments" in prompt
+    assert "steps=1" in DRIVER.case_prompt("nonattainment")
+    assert "steps=80" in DRIVER.case_prompt("admission")
+
+
+@pytest.mark.parametrize("predecessor,prewrite_start,prewrite_end,expected", [
+    ("prior-b", 36, 45, "fail"),
+    ("prior-b", 36, 58, "pass"),
+    ("prior-a", 9, 28, "unobserved"),
+])
+def test_overlap_belongs_to_completed_candidate_and_predecessor(
+        tmp_path, predecessor, prewrite_start, prewrite_end, expected):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    code = 'await tools.set_gripper({"gripper":-1,"steps":80});'
+    events = [
+        {"type": DRIVER.PREFIX + "prewrite-start", "time": 9,
+         "data": {"runId": "skipped-a", "precedingCallId": "prior-a"}},
+        {"type": DRIVER.PREFIX + "prewrite-end", "time": 28,
+         "data": {"runId": "skipped-a", "reason": "No candidate"}},
+        {"type": DRIVER.PREFIX + "prewrite-start", "time": prewrite_start,
+         "data": {"runId": "executed-b", "precedingCallId": predecessor}},
+        {"type": DRIVER.PREFIX + "prewrite-end", "time": prewrite_end,
+         "data": {"runId": "executed-b", "candidate": {"candidateCode": code}}},
+        {"type": DRIVER.PREFIX + "admission", "time": 70,
+         "data": {"runId": "executed-b", "verdict": {"actualJudgment": True, "admit": True},
+                  "observation": {"state": {"step": 2}, "program": 2, "sequence": 2}}},
+        {"type": DRIVER.PREFIX + "execution-start", "time": 80,
+         "data": {"runId": "executed-b", "callId": "executed-b", "precedingCallId": "prior-b",
+                  "arguments": json.dumps({"code": code})}},
+        {"type": DRIVER.PREFIX + "execution-end", "time": 110,
+         "data": {"runId": "executed-b", "callId": "executed-b", "results": [{"isError": False}]}},
+    ]
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    DRIVER.write_json(root / "initial.json", {"initial": state(0, 0.04)})
+    trace, bridge = [], []
+    for step, (call_id, command, opening, start) in enumerate([
+        ("prior-a", -1, 0.08, 10),
+        ("prior-b", 1, 0.002, 40),
+        ("executed-b", -1, 0.08, 80),
+    ], 1):
+        arguments = {"gripper": command, "steps": 80}
+        trace.extend([
+            {"event": "tools/execute-start", "callId": call_id, "name": "run_code", "nested": False,
+             "sessionId": "main", "arguments": {"code": code if call_id == "executed-b" else "prior code"}, "at": start},
+            {"event": "tools/execute-start", "callId": f"action-{step}", "name": "set_gripper", "nested": True,
+             "arguments": arguments, "at": start + 10},
+            {"event": "tools/execute-end", "callId": f"action-{step}", "nested": True, "at": start + 20},
+            {"event": "tools/execute-end", "callId": call_id, "nested": False, "at": start + 30},
+        ])
+        bridge.extend([
+            {"event": "tool_begin", "name": "set_gripper", "arguments": arguments, "monotonic_ns": start * 1000},
+            {"event": "tool_end", "name": "set_gripper", "value": state(step, opening), "monotonic_ns": (start + 10) * 1000},
+        ])
+    (root / "trace.jsonl").write_text("".join(json.dumps(value) + "\n" for value in trace), encoding="utf-8")
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), rows(*bridge), [])
+    assert report["gates"]["live_candidate_execution"]["status"] == "pass"
+    assert report["admission"]["prewrites"][0]["overlap_ms"] == 8
+    assert report["gates"]["physical_prewrite_overlap"]["status"] == expected
+    accepted = report["gates"]["physical_prewrite_overlap"]["run_ids"]
+    assert accepted == (["executed-b"] if expected == "pass" else [])
+    dispatch = report["admission"]["dispatches"][0]
+    assert dispatch["preceding_call_id"] == "prior-b"
+    assert dispatch["fresh_post_state_match"] is True
+    assert dispatch["independent_action_count"] == 1
+    if predecessor != "prior-b":
+        assert dispatch["prewrite_overlap_ms"] is None
+        assert dispatch["prewrite_overlap_refs"] == []
+
+
+def context_proof_fixture():
+    prefix = [{"role": role, "sha256": str(index) * 64, "images": []}
+              for index, role in enumerate(("system", "user", "assistant"), 1)]
+    history = [{"run_id": f"history-{index}", "step_index": index, "entry_sha256": str(index + 3) * 64,
+                "item": {"role": "user", "sha256": str(index + 5) * 64,
+                         "images": [{"mimeType": "image/png", "sha256": "a" * 64}]}}
+               for index in (1, 2)]
+    current = {"role": "user", "sha256": "b" * 64,
+               "images": [{"mimeType": "image/png", "sha256": "c" * 64}]}
+    expected = [*prefix, *(item["item"] for item in history), current]
+    source = {"schema": "pyrualean-context-source-v1", "event": "source", "episode": "episode",
+              "inference_id": "judge", "run_id": "run", "purpose": "system1-monitor", "session_id": "main",
+              "baseline_present": True, "baseline_match": True, "history_verified": True,
+              "baseline_input_sha256": "0" * 64, "history_window": 3,
+              "prefix": {"items": prefix}, "expected_history": history, "expected_items": expected,
+              "expected_input_sha256": "d" * 64,
+              "current": {"item": current, "program": 1, "sequence": 3},
+              "pending_calls": [{"call_id": "call", "name": "run_code", "execution_match": True,
+                                 "arguments_sha256": "e" * 64, "arguments_json_sha256": "f" * 64}]}
+    wire = {"type": "request", "id": "wire-request", "attribution": {"x-pyrua-request-id": "judge",
+            "x-pyrua-role": "system1-monitor", "x-dsh-session-id": "main"},
+            "wire_context": {"schema": "pyrualean-context-wire-v1", "items": json.loads(json.dumps(expected)),
+                             "input_sha256": "d" * 64}}
+    plugin = {"inference-start": [{"inferenceId": "judge", "runId": "run", "purpose": "system1-monitor", "ref": "start"}],
+              "inference-end": [{"inferenceId": "judge", "context": {"prefixWireItems": 3}}]}
+    return source, wire, plugin
+
+
+def test_complete_source_and_wire_context_can_pass():
+    source, wire, plugin = context_proof_fixture()
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"})
+    assert proof["status"] == "pass"
+    assert proof["inferences"][0]["history_ids"][1]["run_id"] == "history-2"
+    assert proof["inferences"][0]["pending_calls"][0]["arguments_sha256"] == "e" * 64
+
+
+@pytest.mark.parametrize("change", ["prefix", "pending", "history_order", "current_image", "session", "full_digest", "baseline"])
+def test_altered_context_evidence_fails(change):
+    source, wire, plugin = context_proof_fixture()
+    items = wire["wire_context"]["items"]
+    if change == "prefix":
+        items[0]["sha256"] = "0" * 64
+    elif change == "pending":
+        source["pending_calls"][0]["execution_match"] = False
+    elif change == "history_order":
+        items[3], items[4] = items[4], items[3]
+    elif change == "current_image":
+        items[-1]["images"][0]["sha256"] = "0" * 64
+    elif change == "session":
+        wire["attribution"]["x-dsh-session-id"] = "other"
+    elif change == "full_digest":
+        wire["wire_context"]["input_sha256"] = "0" * 64
+    else:
+        source["baseline_match"] = False
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"})
+    assert proof["status"] == "fail"
+
+
+def test_context_missing_sources_and_unproved_history_trim_stay_unobserved():
+    source, wire, plugin = context_proof_fixture()
+    assert DRIVER.audit_context([], plugin, rows(wire), "episode", {"system1-monitor"})["status"] == "unobserved"
+    wire["wire_context"]["items"].pop(3)
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"})
+    assert proof["status"] == "unobserved"
+    assert "history budget truncation" in proof["inferences"][0]["unobserved"][0]
+
+
+def test_context_requires_each_role_and_unique_inference_join():
+    source, wire, plugin = context_proof_fixture()
+    assert DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor", "system1-admission"})["status"] == "unobserved"
+    assert DRIVER.audit_context(rows(source, source), plugin, rows(wire), "episode", {"system1-monitor"})["status"] == "fail"
+
+
+def test_context_missing_wire_digest_never_passes_on_item_counts():
+    source, wire, plugin = context_proof_fixture()
+    source.pop("expected_input_sha256")
+    wire["wire_context"].pop("input_sha256")
+    assert DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"})["status"] == "unobserved"
+
+
+@pytest.mark.parametrize("orphan_kind", ["start", "end", "source", "request"])
+def test_valid_context_cannot_hide_an_orphan_inference(orphan_kind):
+    source, wire, plugin = context_proof_fixture()
+    sources, requests = [source], [wire]
+    if orphan_kind in {"start", "end"}:
+        plugin[f"inference-{orphan_kind}"].append({"inferenceId": "orphan", "runId": "orphan-run",
+                                                  "purpose": "system1-monitor", "ref": "orphan-event"})
+    elif orphan_kind == "source":
+        sources.append({**source, "inference_id": "orphan", "run_id": "orphan-run"})
+    else:
+        requests.append({**wire, "id": "orphan-request", "attribution": {
+            **wire["attribution"], "x-pyrua-request-id": "orphan"}})
+    proof = DRIVER.audit_context(rows(*sources), plugin, rows(*requests), "episode", {"system1-monitor"})
+    outcomes = {item["inference_id"]: item for item in proof["inferences"]}
+    assert outcomes["judge"]["status"] == "pass"
+    assert outcomes["orphan"]["status"] == "unobserved"
+    assert sum(outcomes["orphan"]["coverage"].values()) == 1
+    assert len(outcomes["orphan"]["unobserved"]) == 3
+    assert proof["status"] == "unobserved"
+
+
+@pytest.mark.parametrize("duplicate_kind", ["start", "end", "source", "request"])
+def test_duplicate_context_counterparts_never_pass(duplicate_kind):
+    source, wire, plugin = context_proof_fixture()
+    sources, requests = [source], [wire]
+    if duplicate_kind in {"start", "end"}:
+        plugin[f"inference-{duplicate_kind}"].append(dict(plugin[f"inference-{duplicate_kind}"][0]))
+    elif duplicate_kind == "source":
+        sources.append(source)
+    else:
+        requests.append(wire)
+    proof = DRIVER.audit_context(rows(*sources), plugin, rows(*requests), "episode", {"system1-monitor"})
+    assert proof["status"] == "fail"
+    assert any("duplicate" in problem for problem in proof["inferences"][0]["failures"])

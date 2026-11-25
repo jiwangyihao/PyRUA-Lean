@@ -118,7 +118,7 @@
  RLDX_PROTOCOL_ENV = {
      "RLDX_MAX_CHUNKS": "40", "RLDX_SETTLE_PATIENCE": "999", "RLDX_ACTION_STEPS_PER_CHUNK": "8",
  }
-@@ -713,7 +717,18 @@
+@@ -713,10 +717,26 @@
      }
  
  
@@ -137,8 +137,26 @@
 +def source_manifest(source_root=None, *, provider="responses", sdk_snapshot=False):
      """Select code/resources from an explicit local workspace, never runtime assets."""
      workspace = Path(source_root) if source_root else Path(__file__).resolve().parents[1]
-     package = workspace / "PyRUA-Lean" / "src" / "pyrualean"
-@@ -762,8 +777,11 @@
+-    package = workspace / "PyRUA-Lean" / "src" / "pyrualean"
++    checkout = workspace / "PyRUA-Lean"
++    if sdk_snapshot and (override := os.environ.get("PYRUALEAN_SDK_PTC_SOURCE_ROOT")):
++        checkout = Path(override)
++        if not checkout.is_absolute():
++            raise ValueError("PYRUALEAN_SDK_PTC_SOURCE_ROOT must be an absolute checkout path")
++    package = checkout / "src" / "pyrualean"
+     helpers = ("coordinated_pyrua.py", "episode.py", "native_ptc.py",
+                "harness_robot_host.py", "harness_surface.py", "sdk_host.py", "sdk_ptc_surface.py",
+                "native_atomic_business.py", "sdk_mcp.py")
+@@ -743,7 +763,7 @@
+     for resource in RESOURCE_NAMES:
+         mapping["pyrualean/" + resource] = package / resource
+     for name in ("LICENSE", "NOTICE"):
+-        mapping["licenses/PyRUA-Lean/" + name] = workspace / "PyRUA-Lean" / name
++        mapping["licenses/PyRUA-Lean/" + name] = checkout / name
+     for name in helpers:
+         mapping["reproduction/" + name] = workspace / "reproduction" / name
+     mapping["pyrualean_coordinator/profiles.py"] = Path(__file__).resolve()
+@@ -762,8 +782,11 @@
              raise ValueError("Profile source/resource bound exceeded")
          if destination.endswith(".py") and "__pycache__" in destination:
              raise ValueError("Cached bytecode is never uploaded")
@@ -181,3 +199,25 @@
              result = self.surface.program_end()
          self.assertEqual(result['image_errors'], ['ValueError: bad image'])
          self.assertTrue(self.surface.program_begin()['ok'])
+--- a/reproduction/sdk_host.py
++++ b/reproduction/sdk_host.py
+@@ -157,6 +157,8 @@
+         host_control_token_env='PYRUALEAN_HOST_CONTROL_TOKEN' if control is not None else None,
+         max_turns=request['max_turns'], max_executions=request['max_turns'],
+         out_dir=str(control_dir), workspace=str(workspace))
++    if mode == 'ptc' and type(metadata.get('vla_enabled')) is bool:
++        ready['vla_enabled'] = metadata['vla_enabled']
+     profile = dict(api='openai-responses', baseURL=request['provider_url'].rstrip('/'),
+         apiKeyEnv='ATOMIC_RELAY_CAPABILITY', transport='sse', defaultMaxTokens=128000,
+         models=[dict(id=request['model'], input=['text', 'image'], contextWindow=272000,
+--- a/reproduction/harness_robot_host.py
++++ b/reproduction/harness_robot_host.py
+@@ -622,7 +622,7 @@
+                 from reproduction.sdk_ptc_surface import HostControlServer, surface_metadata
+                 from pyrualean.prompt import api_reference
+                 if self.row['mode'] == 'ptc':
+-                    self.sdk_surface_metadata = surface.metadata
++                    self.sdk_surface_metadata = dict(surface.metadata, vla_enabled=not args.no_vla)
+                     token = secrets.token_urlsafe(32)
+                     self.secrets.append(token)
+                     control = HostControlServer(surface, args.episode_id, token)

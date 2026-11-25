@@ -157,12 +157,17 @@ def summarize_episode(path, gateway_requests, bridge_events, adjudications):
     tool_ends = [event for event in backend or [] if event.get("event") == "tool_end"]
     motion_names = {"move_to", "move_delta", "rotate_pitch", "set_gripper", "release", "scripted_grasp", "navigate_to", "move_base"}
     motions = [event for event in tool_ends if event.get("name") in motion_names]
-    usage_counts = Counter()
-    for journal in row.get("runtime_usage_new", []):
+    usage_counts, completed_counts = Counter(), Counter()
+    journals = row.get("runtime_usage_new", [])
+    complete_meter = bool(journals) and all(j.get("coverage") == "complete" and isinstance(j.get("completedCounts"), dict) for j in journals)
+    for journal in journals:
         usage_counts.update(journal.get("counts", {}))
+        if isinstance(journal.get("completedCounts"), dict):
+            completed_counts.update(journal["completedCounts"])
     unchanged = {module: digest for module, digest in previous_modules.items()
                  if row.get("repository_after", {}).get(module) == digest}
-    versioned_reuse = [{"function": identifier, "module_sha256": unchanged[identifier.rsplit(".", 1)[0]], "invocations": count}
+    versioned_reuse = [{"function": identifier, "module_sha256": unchanged[identifier.rsplit(".", 1)[0]], "invocations": count,
+                        "completed": completed_counts[identifier] if complete_meter else None}
                        for identifier, count in sorted(usage_counts.items()) if identifier.rsplit(".", 1)[0] in unchanged]
     reused_invocations = sum(item["invocations"] for item in versioned_reuse)
     all_invocations = sum(usage_counts.values())
@@ -206,6 +211,9 @@ def summarize_episode(path, gateway_requests, bridge_events, adjudications):
         stop_adjudications=reviews,
         cross_episode_reused_functions=cross_episode_reused,
         runtime_function_invocations=all_invocations if "runtime_usage_new" in row else None,
+        runtime_function_completions=sum(completed_counts.values()) if complete_meter else None,
+        cross_episode_completed_hits=sum(item["completed"] for item in versioned_reuse) if complete_meter else None,
+        function_completion_coverage="complete" if complete_meter else "unavailable_or_partial",
         cross_episode_versioned_reuse=versioned_reuse,
         cross_episode_reused_invocations=reused_invocations if "runtime_usage_new" in row else None,
         cross_episode_reuse_rate=reused_invocations/all_invocations if previous_modules and all_invocations else None,

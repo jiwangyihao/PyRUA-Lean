@@ -73,8 +73,8 @@ pyrualean = ["knowledge/*.md", "codex-catalog-gpt-6-astra-fallback.json", "hosts
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
-pythonpath = ["src"]
-testpaths = ["tests"]
+pythonpath = ["src", "evaluation/harness2"]
+testpaths = ["tests", "evaluation/harness2", "integrations/dsh-sdk-coordinator"]
 
 [tool.ruff]
 line-length = 100

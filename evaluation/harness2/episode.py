@@ -23,6 +23,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 
 
@@ -177,6 +178,17 @@ def run(args):
     surface = mcp = host_control = clock = None
     process = None
     try:
+        gateway = json.loads(args.gateway_ready.read_bytes())
+        endpoint = urlsplit(gateway['base_url'])
+        if (endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1' or not endpoint.port
+                or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or endpoint.path != '/v1'):
+            raise ValueError('Harness requires an authenticated loopback model gateway')
+        decisions = args.monitor != 'none' and args.system1_backend == 'openai-decisions'
+        if decisions and (gateway.get('decisions_url') != gateway['base_url'] + '/decisions'
+                          or not gateway.get('decisions_auth_provider')):
+            raise ValueError('Required Decisions binding is unavailable; refusing before simulator start')
+        if args.monitor != 'none':
+            record['system1_backend'] = args.system1_backend
         selection_path = out.parent / "runtime-selection.json"
         if args.evolution != "none" and selection_path.exists():
             selection = json.loads(selection_path.read_text())
@@ -264,9 +276,9 @@ def run(args):
                      policy_clock_url=f"http://127.0.0.1:{clock.server_port}/v1/policy-clock",
                      capability_env="ATOMIC_RELAY_CAPABILITY", host_control_socket=address,
                      host_control_token_env="PYRUALEAN_HOST_CONTROL_TOKEN", max_turns=40, max_executions=40,
+                     vla_enabled=False,
                      out_dir=str(controls), workspace=str(workspace))
         save(controls / "ready.json", ready)
-        gateway = json.loads(args.gateway_ready.read_text())
         token = Path(gateway["token_file"]).read_text().strip()
         env = {key: value for key, value in os.environ.items()
                if key in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR"}}
@@ -278,6 +290,8 @@ def run(args):
                    PYRUALEAN_MODEL_EPISODE=args.episode,
                    PYRUALEAN_BENCH_TRACE=str(out / "trace.jsonl"),
                    PATH=str(args.node.parent)+":"+env.get("PATH", ""))
+        if decisions:
+            env.update(DSH_PTC_SYSTEM1_BACKEND='openai-decisions', PYRUALEAN_DECISIONS_URL=gateway['decisions_url'])
         env.update(DSH_PTC_SYSTEM1_PROVIDER="omp-codex",
                    DSH_PTC_SYSTEM1_MODEL="openai-codex/gpt-6-astra",
                    DSH_PTC_SYSTEM1_OBSERVATION="text" if args.monitor == "text" else "vision",
@@ -385,6 +399,7 @@ def main():
     parser.add_argument("--arm", required=True)
     parser.add_argument("--variant", choices=("reg-ts", "reg-py-json"), required=True)
     parser.add_argument("--monitor", choices=("none", "text", "vision", "admission"), default="none")
+    parser.add_argument('--system1-backend', choices=('chat', 'openai-decisions'), default='openai-decisions')
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
     parser.add_argument("--code-repo", type=Path)
     parser.add_argument("--task", default="PrepareCoffee")

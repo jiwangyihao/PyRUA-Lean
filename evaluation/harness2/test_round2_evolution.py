@@ -1,0 +1,344 @@
+"""Offline protocol/evidence tests only; these are not Stage-B runtime evidence."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+import time
+
+import pytest
+
+from mechanism import EXAMPLES, PUBLISH_SCRIPT, VARIANTS, controlled_prompt
+from round2_evolution import (
+    MODEL, evaluate_gates, fork_metrics, fresh_output, interval_union, make_plan,
+    observed_schema, parse_sse, schema_trace_provenance, strict_json, usage_metrics,
+)
+
+
+def test_fixed_pair_order_and_repository_isolation():
+    plan = make_plan()
+    rows = plan["episodes"]
+    assert len(rows) == 12
+    assert [(row["variant"], row["phase"]) for row in rows[:4]] == [
+        ("reg-ts", "cold"), ("reg-py-json", "cold"), ("reg-ts", "warm"), ("reg-py-json", "warm")]
+    assert [row["evolution"] for row in rows[4:]] == ["full", "streaming"] * 4
+    assert plan["automatic_retries"] == 0 and plan["warm_unconditional"] is True
+    assert {(row["task"], row["seed"]) for row in rows} == {("PrepareCoffee", 1)}
+    assert all(row["extra_prompt"] == "" for row in rows[:4])
+    assert all(row["budget_s"] == 600 for row in rows[:4])
+    assert all(row["budget_s"] == 180 for row in rows[4:])
+    pairs = {}
+    for row in rows:
+        key = (row["cohort"], row["variant"], row["evolution"])
+        pairs.setdefault(key, []).append(row)
+    assert len({pair[0]["repository"] for pair in pairs.values()}) == 6
+    for cold, warm in pairs.values():
+        assert cold["phase"] == "cold" and warm["phase"] == "warm"
+        assert cold["repository"] == warm["repository"]
+        assert cold["extra_prompt_sha256"] == warm["extra_prompt_sha256"]
+    for variant in VARIANTS:
+        full = pairs[("controlled", variant, "full")][0]
+        stream = pairs[("controlled", variant, "streaming")][0]
+        assert full["extra_prompt"] == stream["extra_prompt"]
+        assert full["repository"] != stream["repository"]
+    assert plan["schema_smoke"]["order"] == list(VARIANTS) * 5
+    assert plan["schema_smoke"]["execute_generated_code"] is False
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_invalid_budgets_are_not_preregistered(value):
+    with pytest.raises(ValueError):
+        make_plan(natural_budget_s=value)
+
+
+def test_controlled_examples_are_inline_not_structured_fields():
+    for variant in VARIANTS:
+        prompt = controlled_prompt(variant)
+        assert "@module" in EXAMPLES[variant] and "@improve" in EXAMPLES[variant]
+        assert "COMPOSITION" in EXAMPLES[variant]
+        assert "never declare/improve JSON fields" in prompt
+        assert "structured run_code declare array" not in prompt
+        assert "artificial waits" in prompt
+    assert EXAMPLES["reg-ts"].count("declare async function") == 3
+    assert "async def" in EXAMPLES["reg-py-json"]
+    assert "writeModule" in PUBLISH_SCRIPT
+    assert "eval(" not in PUBLISH_SCRIPT and "new Function" not in PUBLISH_SCRIPT
+
+
+def test_controlled_examples_have_actual_product_async_flags(tmp_path):
+    parser = Path(__file__).resolve().parents[2] / "packages/dsh-code-evolution/lib/parser.js"
+    script = tmp_path / "parse-controlled-examples.mjs"
+    script.write_text("""import { pathToFileURL } from 'node:url';
+const { parseDeclarativeCodeBlock } = await import(pathToFileURL(process.argv[2]).href);
+let input = ''; for await (const chunk of process.stdin) input += chunk;
+const examples = JSON.parse(input);
+const result = {};
+for (const [variant, source] of Object.entries(examples)) {
+  const parsed = parseDeclarativeCodeBlock(variant === 'reg-ts' ? 'typescript' : 'python', source, {}, {strictImproveContract: true});
+  result[variant] = parsed.declarations.map(({name, isAsync}) => ({name, isAsync}));
+}
+process.stdout.write(JSON.stringify(result));
+""", encoding="utf-8")
+    result = subprocess.run(["node", str(script), str(parser)], input=json.dumps(EXAMPLES),
+                            capture_output=True, text=True, check=True, timeout=30)
+    parsed = json.loads(result.stdout)
+    assert parsed == {
+        "reg-ts": [{"name": name, "isAsync": True} for name in ("readBenchState", "showBenchViews", "openBenchGripper")],
+        "reg-py-json": [{"name": name, "isAsync": True} for name in ("read_bench_state", "show_bench_views", "open_bench_gripper")],
+    }
+
+
+def usage(run_id="r1", counts=None, completed=None, coverage="complete", outcome="succeeded", version=2):
+    return dict(version=version, kind="runtime-usage", runId=run_id, outcome=outcome,
+                counts={"skills/a.a": 1} if counts is None else counts,
+                completedCounts={"skills/a.a": 1} if completed is None else completed,
+                coverage=coverage)
+
+
+def test_body_completions_do_not_depend_on_enclosing_program_success():
+    journals = [usage(outcome="failed", counts={"skills/a.a": 2, "skills/b.b": 1},
+                      completed={"skills/a.a": 1, "skills/b.b": 0})]
+    before = {"skills/a": "a" * 64, "skills/b": "b" * 64}
+    result = usage_metrics(journals, before, before, set())
+    assert result["counts"] == {"skills/a.a": 2, "skills/b.b": 1}
+    assert result["completedCounts"] == {"skills/a.a": 1, "skills/b.b": 0}
+    assert result["warm_entered"] == 3 and result["warm_completed"] == 1
+    assert result["enclosing_program_outcomes"] == {"failed": 1}
+    assert result["warm_versions"][0]["module_sha256"] == "a" * 64
+
+
+def test_unknown_or_partial_completion_is_not_filled_with_zero():
+    unknown = usage(run_id="r2", counts={}, coverage="unknown", outcome="aborted")
+    unknown["completedCounts"] = None
+    result = usage_metrics([usage(), unknown], {"skills/a": "v"}, {"skills/a": "v"}, set())
+    assert result["completedCounts"] is None
+    assert result["warm_completed"] is None
+    assert result["warm_completed_lower_bound"] == 1
+    assert result["warm_versions"][0]["completed"] is None
+    assert usage_metrics(None, {}, {}, None)["coverage"] == "unknown"
+    assert usage_metrics([usage(version=1)], {}, {}, set())["invalid_or_legacy_records"] == 1
+
+
+def test_mutation_even_back_to_same_digest_forbids_version_credit():
+    before = {"skills/a": "same"}
+    result = usage_metrics([usage()], before, before, {"skills/a"})
+    assert result["warm_versions"] == [] and result["warm_entered"] == 0
+    assert usage_metrics([usage()], before, before, None)["version_attribution_available"] is False
+
+
+def test_duplicate_and_invalid_counters_cannot_inflate_reuse():
+    result = usage_metrics([usage(), usage()], {"skills/a": "x"}, {"skills/a": "x"}, set())
+    assert result["counts"] == {"skills/a.a": 1}
+    assert result["invalid_or_legacy_records"] == 1
+    bad = usage(completed={"skills/a.a": 2})
+    assert usage_metrics([bad], {}, {}, set())["coverage"] == "unknown"
+    assert usage_metrics([usage(counts={"skills/a.a": True})], {}, {}, set())["coverage"] == "unknown"
+
+
+def test_closed_fork_intersections_not_summed_overlapping_waits():
+    trace = [
+        dict(event="agent/assistant-stream", sessionId="parent", at=0, frame=dict(type="start", attemptId="s")),
+        dict(event="subagent/start", id="child1", runId="f1", label="implement: skills/a.a", at=10),
+        dict(event="subagent/start", id="child2", runId="f2", label="implement: skills/b.b", at=20),
+        dict(event="agent/assistant-stream", sessionId="parent", at=30, frame=dict(type="end", attemptId="s")),
+        dict(event="tools/execute-start", callId="c", name="run_code", nested=False, at=30),
+        dict(event="subagent/end", runId="f1", stopReason="completed", at=50),
+        dict(event="subagent/end", runId="f2", stopReason="aborted", at=60),
+    ]
+    events = [dict(type="plugin:dsh-code-evolution/materialized", time=70,
+                   data=dict(callId="c", waitMs=40, implemented=["skills/a.a"], improved=[], reused=[])),
+              dict(type="plugin:dsh-code-evolution/task-repair", data=dict(
+                  flightId="flight", taskId="task", symbolId="skills/b.b", modulePath="skills/b",
+                  operation="implement", label="implement: skills/b.b", attempt=2,
+                  decision="relaunch", category="dependency_changed", truncated=False))]
+    result = fork_metrics(trace, events)
+    assert result["child_wait_ms"] == 30
+    assert result["fork_main_overlap_ms"] == 20
+    assert result["fork_work_ms"] == 80
+    assert result["peak_closed_fork_concurrency"] == 2
+    assert result["repair_categories"] == {"dependency_changed": 1}
+    assert result["cancelled_forks_with_unknown_reason"] == 1
+    incomplete = fork_metrics(trace[:-1], events)
+    assert incomplete["child_wait_ms"] is None and incomplete["fork_work_ms"] is None
+    assert interval_union([(0, 10), (5, 20), (20, 30)]) == 30
+
+
+def sse_tool(arguments='{"code":"return 1","description":"Compute"}', *, done=True, finish="tool_calls", reasoning=False):
+    chunks = []
+    if reasoning:
+        chunks.append(dict(choices=[dict(index=0, delta=dict(reasoning_content="NEVER_PERSIST_PRIVATE_REASONING"))]))
+    chunks.extend([
+        dict(id="response1", choices=[dict(index=0, delta=dict(tool_calls=[dict(index=0, id="call1", type="function",
+            function=dict(name="run_code", arguments=arguments[:12]))]))]),
+        dict(id="response1", choices=[dict(index=0, delta=dict(tool_calls=[dict(index=0,
+            function=dict(arguments=arguments[12:]))]), finish_reason=finish)]),
+        dict(choices=[], usage=dict(prompt_tokens=10, completion_tokens=20, total_tokens=30)),
+    ])
+    lines = []
+    for row in chunks:
+        lines.extend([("data: " + json.dumps(row) + "\n").encode(), b"\n"])
+    if done:
+        lines.extend([b"data: [DONE]\n", b"\n"])
+    return lines
+
+
+def test_complete_stream_parse_drops_private_output():
+    parsed = parse_sse(sse_tool(reasoning=True), time.monotonic() + 30)
+    assert parsed["outcome"] == "parsed"
+    assert parsed["arguments"] == {"code": "return 1", "description": "Compute"}
+    assert parsed["sse_done"] is True
+    assert parsed["usage"]["total_tokens"] == 30
+    assert "NEVER_PERSIST_PRIVATE_REASONING" not in json.dumps(parsed)
+
+
+@pytest.mark.parametrize("arguments", [
+    '{"code":"return 1","description":"ok"} trailing',
+    '{"code":"return 1","description":"ok","code":"return 2"}',
+    '{"code":"return 1","description":"ok"' + " " * 300,
+    '{"code":"","description":"ok"}',
+])
+def test_malformed_arguments_are_not_repaired(arguments):
+    result = parse_sse(sse_tool(arguments), time.monotonic() + 30)
+    assert result["outcome"] == "malformed_arguments"
+    assert result["arguments"] is None
+
+
+def test_missing_terminator_and_token_limit_are_not_model_success():
+    assert parse_sse(sse_tool(done=False), time.monotonic() + 30)["outcome"] == "incomplete_or_non_tool_response"
+    assert parse_sse(sse_tool(finish="length"), time.monotonic() + 30)["outcome"] == "incomplete_or_non_tool_response"
+    with pytest.raises(TimeoutError):
+        parse_sse(sse_tool(), time.monotonic() - 1)
+    with pytest.raises(ValueError):
+        strict_json('{"value": NaN}')
+
+
+def write_schema_trace(path, *, variant="reg-ts", evolution="none", parameters=None):
+    if parameters is None:
+        parameters = dict(type="object", properties={"code": {"type": "string"}, "description": {"type": "string"}},
+                          required=["code", "description"], additionalProperties=False)
+    row = dict(event="harness2/run-code-schema", schema="pyrualean-observed-run-code-v1", source="llm/stream",
+        episode="unit-fixture", variant=variant, evolution=evolution, provider="omp-codex", model=MODEL,
+        tool=dict(name="run_code", description="Official-schema fixture for offline testing only", parameters=parameters))
+    path.write_text(json.dumps(row) + "\n")
+    return row
+
+
+def test_actual_schema_observation_required_and_obsolete_fields_rejected(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    row = write_schema_trace(path)
+    assert observed_schema(path, "reg-ts", False) == row["tool"]
+    with pytest.raises(ValueError):
+        observed_schema(path, "reg-py-json", False)
+    row["tool"]["parameters"]["properties"]["improve"] = {"oneOf": [{"type": "string"}]}
+    path.write_text(json.dumps(row) + "\n")
+    with pytest.raises(ValueError):
+        observed_schema(path, "reg-ts", False)
+
+
+def test_schema_provenance_binds_product_launch_not_task_success(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    write_schema_trace(path)
+    packages = tmp_path / "packages"
+    (tmp_path / "episode.json").write_text(json.dumps(dict(episode="unit-fixture", variant="reg-ts",
+        no_vla=True, evolution="none", success=False, status="timeout")))
+    (tmp_path / "command.json").write_text(json.dumps(dict(argv=["node", str(packages / "dsh-pyrualean/lib/launch.js")])))
+    assert len(schema_trace_provenance(path, packages, "reg-ts", False)) == 3
+    with pytest.raises(ValueError):
+        schema_trace_provenance(path, tmp_path / "different-packages", "reg-ts", False)
+
+
+def complete_gate_rows():
+    rows = []
+    for planned in make_plan()["episodes"]:
+        row = deepcopy(planned)
+        row.update(evidence_complete=True, startup_verified=True, bridge_complete=True, identity_matches=True,
+            pair_hash="pair", motions=1, tool_call_error_observations=0, malformed_response_observations=0,
+            outcomes={"status": "completed", "simulator_success": False},
+            accepted_declarations=3, improved=1, forks_started=4, repeated_fork_labels=0, repair_events=[],
+            repository_before={"skills/a": "digest"}, repository_after={"skills/a": "digest"},
+            child_wait_ms=1000 if row["evolution"] == "full" else 500, fork_main_overlap_ms=100,
+            usage=dict(warm_entered=1, warm_completed_lower_bound=1, enclosing_program_outcomes={"succeeded": 1}))
+        rows.append(row)
+    return rows
+
+
+def complete_stream_report():
+    return dict(schema="pyrualean-round2-t2-stream-v1", passed=True, executed_generated_code=False, automatic_retries=0,
+        attempts=[dict(index=index + 1, variant=variant, outcome="complete_valid_tool_call", sse_done=True,
+                       schema_valid=True, syntax_valid=True, finish_reason="tool_calls", executed=False)
+                  for index, variant in enumerate(list(VARIANTS) * 5)])
+
+
+def test_t2_gates_do_not_claim_task_efficacy_or_stage_c_authorization():
+    result = evaluate_gates(complete_gate_rows(), complete_stream_report())
+    assert result["passed"] is True
+    assert result["stage_c_authorized"] is False
+    assert evaluate_gates([], None)["passed"] is False
+
+
+def test_missing_motion_wrong_pairs_and_extra_repairs_fail_closed():
+    rows = complete_gate_rows()
+    controlled = next(row for row in rows if row["cohort"] == "controlled" and row["variant"] == "reg-ts" and row["evolution"] == "streaming" and row["phase"] == "cold")
+    controlled.update(motions=None, bridge_complete=False, pair_hash="different", forks_started=5, repeated_fork_labels=1)
+    result = evaluate_gates(rows, complete_stream_report())
+    assert result["passed"] is False
+    assert result["gates"]["controlled/reg-ts/wait_reduction"] is False
+    assert result["gates"]["controlled/reg-ts/no_excess_repairs"] is False
+    assert result["gates"]["controlled/reg-ts/streaming/cold"] is False
+
+
+def test_claimed_smoke_pass_cannot_hide_a_failed_attempt():
+    smoke = complete_stream_report()
+    smoke["attempts"][2]["outcome"] = "http_error"
+    result = evaluate_gates(complete_gate_rows(), smoke)
+    assert result["gates"]["stream_json/10_sequential_actual_calls"] is False
+
+
+def test_new_output_paths_refuse_repository_or_existing_root(tmp_path):
+    assert fresh_output(tmp_path / "fresh") == tmp_path / "fresh"
+    with pytest.raises(FileExistsError):
+        fresh_output(tmp_path)
+    with pytest.raises(ValueError):
+        fresh_output(Path(__file__).resolve().parent / "new-report")
+    with pytest.raises(ValueError):
+        fresh_output(Path("relative-report"))
+
+
+def test_native_capture_is_separate_and_binds_zero_execution(tmp_path):
+    from round2_evolution import sha256
+    path = tmp_path / "trace.jsonl"
+    write_schema_trace(path)
+    packages = tmp_path / "packages"
+    patch = tmp_path / "model.patch.yml"
+    patch.write_text("# offline fixture\n")
+    receipt = dict(schema="pyrualean-round2-native-schema-session-v1", captured=True,
+                   variant="reg-ts", packages=str(packages.resolve()), provider_requests=0, executed_tools=0,
+                   trace_sha256=sha256(path), release_manifest_sha256="release", node_sha256="node",
+                   model_patch_sha256=sha256(patch))
+    receipt_path = tmp_path / "schema-session.json"
+    receipt_path.write_text(json.dumps(receipt))
+    assert len(schema_trace_provenance(path, packages, "reg-ts", False,
+               release_sha256="release", node_sha256="node", model_patch=patch)) == 2
+    with pytest.raises(ValueError):
+        schema_trace_provenance(path, packages, "reg-ts", True)
+    with pytest.raises(ValueError):
+        schema_trace_provenance(path, packages, "reg-ts", False, node_sha256="other-node")
+    receipt["provider_requests"] = 1
+    receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError):
+        schema_trace_provenance(path, packages, "reg-ts", False)
+
+
+def test_fallback_guard_does_not_dispatch_adapter_or_construct_schema():
+    from round2_evolution import SCHEMA_GUARD, SCHEMA_SESSION
+    guarded_stream = SCHEMA_GUARD.split("ctx.on('llm/stream', request => {", 1)[1]
+    assert "request.tools?.find" in guarded_stream
+    assert "throw new Error('Schema-only capture stops before provider dispatch')" in guarded_stream
+    assert "return next(" not in guarded_stream
+    assert "new PtcExecutor" not in SCHEMA_GUARD
+    assert "scope.tools.guard" in SCHEMA_GUARD
+    assert "scope.tools.restrict({allow: []})" in SCHEMA_GUARD
+    assert "new DeepSeekHarness" in SCHEMA_SESSION
+    assert "session.getWorkingDirectory()" in SCHEMA_SESSION
+

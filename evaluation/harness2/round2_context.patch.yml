@@ -1,0 +1,3 @@
+- insert:
+    - id: harness2-round2-context-observer
+      name: ./round2_context_observer.mjs

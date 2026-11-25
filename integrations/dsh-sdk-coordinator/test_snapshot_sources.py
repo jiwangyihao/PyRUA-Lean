@@ -6,12 +6,30 @@ No compiler, bundle worker, simulator, model or remote process is executed.
 import argparse
 import contextlib
 import io
+import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from reproduction import atomic_controller as controller
+# This file also runs as a stdlib unittest in a staged coordinator checkout.
+# A missing optional checkout may skip; a broken dependency or explicit path may not.
+COORDINATOR = os.environ.get('PYRUALEAN_COORDINATOR_ROOT')
+if COORDINATOR:
+    coordinator_path = Path(COORDINATOR).resolve(strict=True)
+    if not (coordinator_path / 'reproduction/atomic_controller.py').is_file():
+        raise ValueError('PYRUALEAN_COORDINATOR_ROOT does not contain the coordinator sources')
+    sys.path.insert(0, str(coordinator_path))
+try:
+    from reproduction import atomic_controller as controller
+except ModuleNotFoundError as error:
+    if COORDINATOR or error.name != 'reproduction':
+        raise
+    raise unittest.SkipTest('Set PYRUALEAN_COORDINATOR_ROOT or PYTHONPATH to the DAGroup-coder checkout') from error
+if COORDINATOR and not Path(controller.__file__).resolve().is_relative_to(coordinator_path):
+    raise ImportError('Another coordinator shadows PYRUALEAN_COORDINATOR_ROOT')
 
 
 class SnapshotSourcePreflightTests(unittest.TestCase):
@@ -171,12 +189,33 @@ class StagedSdkSourceTests(unittest.TestCase):
     def setUpClass(cls):
         from pyrualean_coordinator import profiles
 
-        cls.root = Path(__file__).resolve().parents[1]
-        if Path.cwd().resolve() != cls.root:
-            raise AssertionError('Run staged verification from FRESH, not an existing coordinator cwd')
-        for module in (controller, profiles):
-            if not Path(module.__file__).resolve().is_relative_to(cls.root):
-                raise AssertionError('Existing coordinator module shadows the fresh staged source')
+        here = Path(__file__).resolve()
+        if here.parent.name == 'reproduction':
+            cls.root = here.parents[1]
+            if Path.cwd().resolve() != cls.root or any(not Path(m.__file__).resolve().is_relative_to(cls.root)
+                                                        for m in (controller, profiles)):
+                raise AssertionError('Run staged verification from FRESH with its own coordinator modules')
+        else:
+            # Exercise the exact same bundle/pin checks in project-root pytest,
+            # without modifying the coordinator's embedded legacy robot checkout.
+            temp = tempfile.TemporaryDirectory(prefix='sdk-snapshot-stage-')
+            cls.addClassCleanup(temp.cleanup)
+            cls.root = Path(temp.name)
+            next_root = here.parents[2]
+            package = cls.root / 'PyRUA-Lean'
+            shutil.copytree(next_root / 'src/pyrualean', package / 'src/pyrualean',
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            for license_file in ('LICENSE', 'NOTICE'):
+                shutil.copyfile(next_root / license_file, package / license_file)
+            shutil.copytree(Path(controller.__file__).resolve().parent, cls.root / 'reproduction',
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            repo_patch = patch.object(controller, 'REPO', cls.root)
+            repo_patch.start()
+            cls.addClassCleanup(repo_patch.stop)
+        # The staged tests deliberately exercise the staged tree, not an ambient override.
+        env_patch = patch.dict(os.environ, PYRUALEAN_SDK_PTC_SOURCE_ROOT=str(cls.root / 'PyRUA-Lean'))
+        env_patch.start()
+        cls.addClassCleanup(env_patch.stop)
         cls.profiles = profiles
         cls.files = profiles.source_manifest(cls.root, provider='nv', sdk_snapshot=True)
 

@@ -134,6 +134,21 @@ Peer dependencies are explicit links, not vendored copies: preserve the resolved
 
 The helper rejects output paths overlapping the release, peer-package trees, or supplied standalone Python base **before creating any output**. It hashes and parses the same checksum-manifest byte snapshot. Its source-base probe disables Python bytecode writes; the internally downloaded base is the intentional fresh-root exception.
 
+### Round two: test, freeze, and verify before a new run
+
+With the dependencies above installed and the coordinator migration applied, run from the current checkout. `STUDY` must be a new path outside `/tmp` and both checkouts. `COORDINATOR` points to the real DAGroup-coder sources, not its embedded legacy robot checkout. Use the same local Bun and Node binaries throughout.
+
+```sh
+"$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_release.py" prepare \
+  --coordinator "$COORDINATOR" --out "$STUDY" --node "$NODE24" --uv "$UV" --bun "$BUN" &&
+"$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_release.py" serve \
+  --root "$STUDY" --bun "$BUN" --probe-decisions
+```
+
+`prepare` compiles the three packages in a fresh tree, tests their compiled output, runs project-root pytest with the real coordinator, and stages those exact bytes. An optional `--python-base` can reuse an immutable standalone CPython 3.10.21 installation. `serve` keeps its authenticated gateway in the foreground. Use the printed `stage-b.json` only for new experimental directories below its `output_parent`. If no verified OpenAI Platform binding is available, the default gateway refuses startup; an explicitly chat-only gateway can evaluate T2, not T1. Do not assert an official billing/credential origin for an unverified provider alias. Never put an upstream key in a shell argument, environment variable or report.
+
+For a coordinator-only check with both source checkouts installed, set `PYRUALEAN_COORDINATOR_ROOT="$COORDINATOR"` and run `"$REPO/.venv/bin/python" -m pytest integrations/dsh-sdk-coordinator` from the next checkout. For SDK PTC bundle selection set `PYRUALEAN_SDK_PTC_SOURCE_ROOT="$REPO"`; non-PTC transports keep their legacy source pin. One successful packaging or offline test is not a live admission, physical effect, or speedup measurement.
+
 For a controlled pre-start release transition, a study root may contain:
 
 ```json
@@ -192,7 +207,59 @@ Arms:
 
 The full-trigger comparator is a legacy **schedule on the same safe executor**, not an unsafe bit-for-bit old plugin. Every arm/language has its own external code repository. Natural-policy episodes may emit no declarations: that is an inactive mechanism, not evidence that parallel forks helped.
 
-`mechanism.py` separately preregisters a Python seed/function-demand cold/warm comparison, canonically publishes identical pure seed bytes, and preserves all four attempts unconditionally. Its safe real robot effects and cache/fork metrics are **diagnostic**, not task-efficacy evidence. Keep analogous TypeScript diagnostics in a separate root.
+`mechanism.py` now delegates to the round-two controlled driver below. Older Python-only mechanism artifacts remain immutable; the new driver does not resume them or update historical reports.
+
+### Round-two T2 Stage-B protocol
+
+Only launch after Main verifies Stage A and issues the shared `round2_gate.py` authorization binding the staged release, fresh gateway and approved output parent. `round2_evolution.py protocol` prints the fixed protocol without any dispatch. `run --cohort all` executes **12 sequential episodes**: natural TS cold, Python cold, TS warm, Python warm, then controlled cold TS full/stream, Python full/stream, followed by the same controlled warm order. Every episode uses `PrepareCoffee`, seed **1**, no VLA, 40 turns/executions and the same per-cohort budget (natural 600s, controlled 180s). All attempts, including failed cold attempts, retain their unconditional warm partner; there are no automatic retries.
+
+Natural pairs receive **no extra prompt**, start empty, and share only their own language-specific cold/warm repository. Controlled full/stream repositories are separate, initialized with byte-identical per-language pure helpers through the product store. Controlled prompts use inline declarations, `@module` and `@improve` (never structured JSON arrays), three independent helpers, one parameterization, real gripper/state/camera calls and an explicit non-efficacy `stuck` finish. There are no artificial waits or filler. Full/stream also differ in legacy layer-barrier versus DAG scheduling; these are **not trigger-only, cache-controlled or statistically estimated efficacy comparisons**.
+
+```sh
+PYTHONPATH="$REPO/src" "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" run \
+  --cohort all --authorization "$AUTH" \
+  --packages "$CANDIDATE_PACKAGES" --node "$NODE" \
+  --checksum-manifest "$RELEASE_MANIFEST" --checksum-sha256 "$RELEASE_SHA256" \
+  --gateway-ready "$NEW_GATEWAY_READY" --model-patch "$REPO/evaluation/harness2/model/cordis.patch.yml" \
+  --simulator-url "$NEW_SIMULATOR_URL" --bridge-token-file "$NEW_BRIDGE_TOKEN_FILE" \
+  --out "$LOCAL/t2-round2"
+```
+
+Use `--cohort natural` or `--cohort controlled` with **different new roots** to launch the slices separately; `mechanism.py` accepts the same launch flags and selects controlled. Do not launch any concurrent episodes through one bridge. The simulator-frame limit is nominal as noted above; only actual recorded frames are evidence.
+
+The independent stream check makes exactly **10 sequential real-provider calls, alternating TS/Python (5+5)** with fresh prompts, 120s request deadlines and 4096 output-token caps. It **never executes returned code**, calls robot tools, evaluates strings, prints provider bodies, records raw reasoning, supplies fake fallbacks or retries. `trace.mjs` observes actual fully assembled `llm/stream` `run_code` schemas without creating an executor or changing requests. Supply new **native-PTC and evolution traces for both languages using this same staged product launch**; task success is irrelevant to schema eligibility. The check requires exact baseline/evolution parameter equality and no obsolete fields/unions, then validates complete SSE, strict JSON, the actual product argument schema and language syntax. Refusals, truncation, network failures and malformed arguments are distinct failed outcomes, not `0/10` successes.
+
+```sh
+"$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" stream-smoke \
+  --authorization "$AUTH" --packages "$CANDIDATE_PACKAGES" --node "$NODE" \
+  --checksum-manifest "$RELEASE_MANIFEST" --checksum-sha256 "$RELEASE_SHA256" \
+  --gateway-ready "$NEW_GATEWAY_READY" --model-patch "$REPO/evaluation/harness2/model/cordis.patch.yml" \
+  --baseline-ts "$BASELINE_TS_TRACE" --baseline-python "$BASELINE_PY_TRACE" \
+  --evolution-ts "$EVOLUTION_TS_TRACE" --evolution-python "$EVOLUTION_PY_TRACE" \
+  --out "$LOCAL/t2-round2-stream"
+
+# Copy only the newly owned simulator bridge ledger locally before reporting.
+"$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" report \
+  --roots "$LOCAL/t2-round2" --bridge-events "$NEW_LOCAL_BRIDGE_LEDGER" \
+  --stream-report "$LOCAL/t2-round2-stream/stream-report.json" --out "$LOCAL/t2-round2-gates"
+```
+
+Prefer native schema observations from the new monitor-free or T1 main episodes. If neither is available, obtain native schemas independently without simulator or provider calls:
+
+```sh
+"$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" schema-capture \
+  --authorization "$AUTH" --packages "$CANDIDATE_PACKAGES" --node "$NODE" \
+  --checksum-manifest "$RELEASE_MANIFEST" --checksum-sha256 "$RELEASE_SHA256" \
+  --gateway-ready "$NEW_GATEWAY_READY" --model-patch "$REPO/evaluation/harness2/model/cordis.patch.yml" \
+  --out "$LOCAL/t2-round2-native-schemas"
+BASELINE_TS_TRACE="$LOCAL/t2-round2-native-schemas/reg-ts/trace.jsonl"
+BASELINE_PY_TRACE="$LOCAL/t2-round2-native-schemas/reg-py-json/trace.jsonl"
+```
+
+This fallback launches two real SDK-native single-step sessions with the staged product runtimes and official executor. It disables the robot episode plugin, restricts capabilities, uses a read-only sandbox, denies every tool execution, captures the actual assembled `llm/stream` schema, then deliberately stops **before adapter dispatch**. There are **zero provider requests and zero executed tools**, not fake model responses. Separate `schema-session.json` receipts bind the trace, release, Node and model patch; these sessions are never counted as physical cohort evidence or as any of the ten stream-check calls. All three gated commands bind the supplied Node and model patch through the shared Stage-A authorization.
+
+Reports are exclusive-created outside repositories. `gates.json` hashes source evidence and keeps simulator success separate from mechanism gates. It reports native fork start/end/overlap, typed repair categories, unknown cancellation causes, tool errors, remote completed motion calls, actual exposed child wait, and v2 body-entry/completion counters. Warm version credit requires unchanged before/after source hashes **and no intervening module mutation**; missing counters remain unknown, not zero, and completed bodies are not inferred from enclosing program success. Wait reduction is preregistered as at least **250ms and 10%** with observed streaming overlap. Missing joins, missing bridge evidence, mismatched pairs, incomplete cells or a failed stream call keep T2 closed. A T2 pass never authorizes Stage C by itself: Main must also verify all T1 gates and the nonzero-baseline benchmark requirement.
+
 
 ## Analysis, adjudication, and reporting
 
