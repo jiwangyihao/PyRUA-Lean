@@ -90,24 +90,49 @@ RUNTIME/
   python/base/                 # CPython 3.10.21
   python/libs/                 # venv created from this exact base
   python/provenance.json
-  packages-RELEASE/dsh-pyrualean/{lib,cordis.patch.yml,package.json,node_modules}
-  packages-RELEASE/dsh-code-evolution/{lib,cordis.patch.yml,package.json,node_modules}
-  packages-RELEASE/dsh-ptc-system1/{lib,cordis.patch.yml,package.json,node_modules}
+  packages/dsh-pyrualean/{lib,cordis.patch.yml,package.json,node_modules}
+  packages/dsh-code-evolution/{lib,cordis.patch.yml,package.json,node_modules}
+  packages/dsh-ptc-system1/{lib,cordis.patch.yml,package.json,node_modules}
 ```
 
-Provision independently (an isolated `uv` installation is sufficient):
+`stage_runtime.py` creates both required metadata files and verifies them with the actual staged product resolver. Each output path must be new and outside `/tmp`. Inputs are immutable built releases containing `packages/` and a published `SHA256SUMS`; do not point it at WIP source or a live coordinator directory.
 
 ```sh
-uv python install --install-dir "$LOCAL/python-download" 3.10.21
-mkdir "$LOCAL/python"
-cp -a "$LOCAL/python-download/cpython-3.10.21-linux-x86_64-gnu" "$LOCAL/python/base"
-"$LOCAL/python/base/bin/python3" -m venv --without-pip "$LOCAL/python/libs"
-uv pip install --python "$LOCAL/python/libs/bin/python3" \
-  numpy==1.26.4 pillow==12.3.0 opencv-python==4.11.0.86 \
-  scipy==1.15.3 scikit-image==0.25.2
+# REPO and LOCAL are the explicit checkout and fresh /var/tmp root from above.
+# Set these two values to the integration owner's approved baseline release.
+: "${BASELINE_RELEASE:?Set the immutable baseline release root}"
+: "${BASELINE_RELEASE_SHA256:?Set its published SHA256SUMS digest}"
+# Recorded fixed-Python candidate release (replace together for a NEW approved build).
+CANDIDATE_RELEASE=/var/tmp/pyrua-T1T2-python.0CDwOOuL
+CANDIDATE_RELEASE_SHA256=aca27520fbe0a4c279b2f199eea166a8696e1a40d580625eb1070d05d9cc7a2f
+
+python3 -m venv "$LOCAL/staging-tools"
+"$LOCAL/staging-tools/bin/pip" install uv
+npm install --prefix "$LOCAL/node-toolchain" --no-audit --no-fund node@24.12.0
+UV="$LOCAL/staging-tools/bin/uv"
+NODE24="$LOCAL/node-toolchain/node_modules/node/bin/node"
+
+python3 "$REPO/evaluation/harness2/stage_runtime.py" \
+  --release "$BASELINE_RELEASE" --release-manifest-sha256 "$BASELINE_RELEASE_SHA256" \
+  --peer-packages "$REPO/packages" --node "$NODE24" --uv "$UV" \
+  --out "$LOCAL/runtime-baseline"
+python3 "$REPO/evaluation/harness2/stage_runtime.py" \
+  --release "$CANDIDATE_RELEASE" --release-manifest-sha256 "$CANDIDATE_RELEASE_SHA256" \
+  --peer-packages "$REPO/packages" --node "$NODE24" --uv "$UV" \
+  --python-base "$LOCAL/runtime-baseline/python/base" \
+  --out "$LOCAL/runtime-candidate"
+
+BASELINE_PACKAGES="$LOCAL/runtime-baseline/packages"
+CANDIDATE_PACKAGES="$LOCAL/runtime-candidate/packages"
+NODE="$LOCAL/runtime-candidate/bin/node"
+cat "$LOCAL/runtime-baseline/verification.json" "$LOCAL/runtime-candidate/verification.json"
 ```
 
-`python/provenance.json` must contain the **observed** complete lower-case distribution-name/version inventory under `libs.distributions`. `manifest.json` uses schema `native-atomic-deployment-v1`; its `files` array lists every deployed `dsh-pyrualean/lib/*.js` as `{ "path": "<relative path>", "type": "file" }`. The Python base/venv realpaths must match the deployment layout; a symlink to an unrelated old venv does not satisfy this check.
+The helper copies only manifest-listed release files, links their installed peer trees, copies Node into the fresh sandbox-visible root, and independently provisions CPython 3.10.21 plus the five pinned distributions. The optional `--python-base` accepts a standalone base, never an old venv. It writes the **observed complete** lower-case distribution/version inventory to `python/provenance.json`, writes `manifest.json` with the staged relative paths and hashes, rereads and checks both files, and exercises the actual deployed `deploymentRoot()` / `pythonExecutable('reg-py-json')`. It also checks the Python realpaths and pinned package inventory and resolves the installed DSH peers. `verification.json` records the results and metadata hashes. No simulator, agent loop, model request, or credential store is started.
+
+Peer dependencies are explicit links, not vendored copies: preserve the resolved peer paths and their locked versions while the runtime is used. The verification receipt records the paths. This staging helper does not claim that moving only the new directory to another machine carries those dependencies with it.
+
+The helper rejects output paths overlapping the release, peer-package trees, or supplied standalone Python base **before creating any output**. It hashes and parses the same checksum-manifest byte snapshot. Its source-base probe disables Python bytecode writes; the internally downloaded base is the intentional fresh-root exception.
 
 For a controlled pre-start release transition, a study root may contain:
 
@@ -143,9 +168,9 @@ An end-to-end smoke must precede efficacy claims. Label it as a smoke: safe real
 PYTHONPATH="$REPO/src" "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/matrix.py" \
   --simulator-url "http://127.0.0.1:$PORT" --bridge-token-file "$LOCAL/bridge.token" \
   --gateway-ready /absolute/new/gateway/ready.json \
-  --baseline-root /absolute/frozen/baseline/packages \
-  --candidate-root /absolute/frozen/candidate/packages \
-  --node /absolute/sandbox-visible/node \
+  --baseline-root "$BASELINE_PACKAGES" \
+  --candidate-root "$CANDIDATE_PACKAGES" \
+  --node "$NODE" \
   --model-patch "$REPO/evaluation/harness2/model/cordis.patch.yml" \
   --out "$LOCAL/study" --variant reg-ts \
   --arms native-ptc system1-text system1-vision system1-admission evolution-full evolution-streaming \
