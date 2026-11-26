@@ -449,3 +449,34 @@ Incomplete readouts retain missing-case bounds and cannot select a default PTC
 configuration. RoboDojo uses the frozen RGB adapter: depth and simulator-supplied
 camera matrices remain disabled; its documented `camera_meta` derives calibration
 from fixed camera parameters and robot state, not privileged depth observations.
+
+### Autonomous, data-only collection
+
+A collection plan pins the controller ledger, frozen source, gateway, verifier
+paths and SSH argv. Each worker pins one host, node-plan SHA-256 and console log;
+each execution pins its case, original local spec/hash and node output directory.
+Run with a new private state directory outside evidence and source trees:
+
+```sh
+python evaluation/harness2/t3_collect.py --plan "$COLLECTION_PLAN" \
+  --state "$NEW_PRIVATE_COLLECTION_STATE" --concurrency 2
+```
+
+Ordinary console JSON metadata is not a batch event. Known batch event names or
+batch-schema claims still undergo strict identity, sequence and original-evidence
+checks, including the original verdict and ownership hash. The collector retains
+infrastructure archives without scoring them and delegates scientific credit to
+the same postflight verifier; it never starts models or removes source evidence.
+
+Inotify is registered before the initial scan. If notification resources are
+exhausted, the collector records and reports a one-second timed-rescan mode while
+still checking parent-directory identities and waking immediately for completed
+transfers. No global kernel limits are changed.
+
+The identical plan/state resumes interrupted read-only delivery. Settled refusals
+remain pending, not automatically retried. After correcting a delivery defect,
+preserve the refused state and use a fresh one; the accepted ledger prevents
+duplicate scientific credit. Exit 0 certifies only the explicitly listed wave;
+exit 2 means blocked or pending, not a failed benchmark verdict or permission to
+rerun a model. Neither worker completion nor archive count replaces ledger-based
+coverage of the frozen scientific manifest.
