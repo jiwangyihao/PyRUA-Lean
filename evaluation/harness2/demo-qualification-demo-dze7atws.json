@@ -1,0 +1,155 @@
+{
+  "schema": "pyrua-demo-evidence-index-v1",
+  "run_id": "demo-dze7atws",
+  "status": "blocked_before_task_qualification",
+  "paired_task_success": false,
+  "completed_videos": 0,
+  "location": {
+    "local": "/var/tmp/pyrua-harness2-demos",
+    "manifest": "manifest.json",
+    "manifest_sha256_at_checkpoint": "49822ea38dee0bdec8bfd5a28c3713f431e72c071aa03678c1db24476c5e1e74",
+    "node": "dag-gpu-9026"
+  },
+  "settings": {
+    "baseline_revision": "20dbb21e823030077ff4ddd4463cb91e36277515",
+    "model": "openai-codex/gpt-6-astra",
+    "reasoning_effort": "low",
+    "no_vla": true,
+    "gpu_uuid": "GPU-5d4ed1c5-4e33-9e68-1933-312526ad42b0"
+  },
+  "qualification_receipts": [
+    {
+      "episode": "demo-dze7atws-bowls-s4-native",
+      "task": "StackBowlsCabinet",
+      "seed": 4,
+      "qualified": false,
+      "actual_requests": 1,
+      "stateful_calls": 0,
+      "env_steps": 0,
+      "upstream_http_statuses": [
+        429
+      ],
+      "receipt": "evidence/demo-dze7atws/bowls4.json",
+      "sha256": "7a7f8b9aa83d3d77bbdc23cf11d6e6ee53c5c504f04b33ccb83d9c745c8c5cde",
+      "outcome": "no_task_actions",
+      "client_terminal": {
+        "kind": "http_error",
+        "http_status": 429
+      }
+    },
+    {
+      "episode": "demo-dze7atws-qualify-s5-native",
+      "task": "StackBowlsCabinet",
+      "seed": 5,
+      "qualified": false,
+      "actual_requests": 17,
+      "stateful_calls": 28,
+      "env_steps": 920,
+      "upstream_http_statuses": [
+        200
+      ],
+      "receipt": "evidence/demo-dze7atws/bowls5.json",
+      "sha256": "a6662e40c0d4f82340972c2124d3ebbc8e9b52b3613564f61473c6e8689a78cf",
+      "outcome": "stuck",
+      "client_terminal": null
+    },
+    {
+      "episode": "demo-dze7atws-tableware-s5-native",
+      "task": "GatherTableware",
+      "seed": 5,
+      "qualified": false,
+      "actual_requests": 1,
+      "stateful_calls": 0,
+      "env_steps": 0,
+      "upstream_http_statuses": [
+        429
+      ],
+      "receipt": "evidence/demo-dze7atws/tableware5.json",
+      "sha256": "e33e31e8ad958efed2a1ecf56e4802d90377d47d934ff84d298a678b744f9f25",
+      "outcome": "no_task_actions",
+      "client_terminal": {
+        "kind": "transport_error",
+        "error_class": "ReadTimeout"
+      }
+    },
+    {
+      "episode": "demo-dze7atws-bread-s5-native",
+      "task": "ArrangeBreadBasket",
+      "seed": 5,
+      "qualified": false,
+      "actual_requests": 10,
+      "stateful_calls": 25,
+      "env_steps": 596,
+      "upstream_http_statuses": [
+        200
+      ],
+      "receipt": "evidence/demo-dze7atws/bread5.json",
+      "sha256": "685879192f72442339bd0ed2ec5d2b95cdb95c22845c8f0bb76983250f19bc11",
+      "outcome": "stuck",
+      "client_terminal": null
+    },
+    {
+      "episode": "demo-dze7atws-tableware-s5-served-native",
+      "task": "GatherTableware",
+      "seed": 5,
+      "qualified": false,
+      "actual_requests": 1,
+      "stateful_calls": 0,
+      "env_steps": 0,
+      "upstream_http_statuses": [
+        429
+      ],
+      "receipt": "evidence/demo-dze7atws/tableware5-served.json",
+      "sha256": "00ffb768b2306d7f61745dec841789cac982fc88382b7537441a6818684d4156",
+      "outcome": "no_task_actions",
+      "client_terminal": {
+        "kind": "http_error",
+        "http_status": 429
+      }
+    },
+    {
+      "episode": "demo-dze7atws-bottles-s5-native",
+      "task": "RecycleBottlesByType",
+      "seed": 5,
+      "qualified": false,
+      "actual_requests": 1,
+      "stateful_calls": 0,
+      "env_steps": 0,
+      "upstream_http_statuses": [
+        429
+      ],
+      "receipt": "evidence/demo-dze7atws/bottles5.json",
+      "sha256": "806323f99333d8caa8dc2358dd25aa2212c527da8bd02a098587faae4e9735a4",
+      "outcome": "no_task_actions",
+      "client_terminal": {
+        "kind": "http_error",
+        "http_status": 502
+      }
+    },
+    {
+      "episode": "demo-dze7atws-bowls-s4-qual-b-native",
+      "task": "StackBowlsCabinet",
+      "seed": 4,
+      "qualified": false,
+      "actual_requests": 1,
+      "stateful_calls": 0,
+      "env_steps": 0,
+      "upstream_http_statuses": [
+        429
+      ],
+      "receipt": "evidence/demo-dze7atws/bowls4-qual-b.json",
+      "sha256": "bf318940f24b7c527015835d30769f13b80e3db5992cea32d00d663dbaa6371a",
+      "outcome": "no_task_actions",
+      "client_terminal": {
+        "kind": "http_error",
+        "http_status": 429
+      }
+    }
+  ],
+  "private_listeners_closed": {
+    "controller": true,
+    "node": true
+  },
+  "resume_gate": "Wait for confirmed availability of the same registered main model before opening a fresh serial run. StackBowlsCabinet seed 4 has matched resets but no served native episode; seed 5 and ArrangeBreadBasket seed 5 ran and ended stuck. Require clean native simulator success on both arms before formal takes. Do not retry automatically, substitute models, or use engineering footage as a task result.",
+  "scope": "Qualification checkpoint only. Upstream failures with no actions do not grade the layout. No controlled disturbance, admission, reuse, or speedup result."
+}
