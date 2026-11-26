@@ -480,3 +480,38 @@ duplicate scientific credit. Exit 0 certifies only the explicitly listed wave;
 exit 2 means blocked or pending, not a failed benchmark verdict or permission to
 rerun a model. Neither worker completion nor archive count replaces ledger-based
 coverage of the frozen scientific manifest.
+
+### Preserve gateway bytes before any authorized reclamation
+
+The node episode archive does not include controller-only raw gateway traffic.
+`t3_retention.py` retains that traffic separately for an already accepted attempt,
+together with the original acceptance, export, archive and journal metadata. Its
+module docstring specifies the explicit controller/node configuration. Deploy
+the same script beside `t3_archive.py` and `t3_postflight.py` on the assigned node:
+
+```sh
+python evaluation/harness2/t3_retention.py retain --config "$RETENTION_CONFIG"
+```
+
+Expected archive members come from the original source snapshot, not the staging
+copy. Names, hashes and sizes must match before encryption; a full controller
+decryption/restoration verifies that independent index. The node independently
+hashes, fsyncs and publishes the transferred ciphertext. The immutable retention
+receipt binds both proofs. This command does not remove original evidence, rotate
+keys, change the accepted ledger or claim additional scientific credit.
+
+Reclamation is a separate, explicitly authorized operation, never chained to
+model execution or inferred merely from archive completion:
+
+```sh
+python evaluation/harness2/t3_retention.py reclaim --config "$RETENTION_CONFIG"
+```
+
+It rechecks acceptance, stopped ownership, original source snapshots and both
+episode/wire ciphertexts, then publishes a durable intent before scoped removal.
+Only the selected episode, its gateway raw subtree and the operation's hash-bound
+plaintext staging copy are eligible. Failed, pending, running and unrelated
+attempts remain untouched, as do ledgers, receipts, capabilities, checkpoints,
+runtimes and keyrings. Links are never traversed. Interrupted quarantines remain
+for explicit recovery; missing original-member proof refuses reclamation rather
+than trusting a self-consistent but corrupted staging copy.
