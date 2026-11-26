@@ -114,6 +114,33 @@ The original host also delivered one three-image denial message to the main sess
 
 The [notification-fix confirmation](direct-notice-confirmation.json) ran both preregistered seed 18 episodes on `dag-gpu-9026` with release `4f9cef283b` and unchanged thresholds. The TS prewriter timed out twice and declined once; it produced no candidate for judgment. Python produced one candidate and declined twice. Its only judgment (`admit_safe`, probability 0.08) denied dispatch and produced **zero committed admission messages**, as required. An actionable anomaly did not occur in this pair; its image-bearing notice was covered by the regression test, not demonstrated live here. Each main program executed the three registered gripper actions in order. No candidate was dispatched, no speculative action or clean speculative completion was observed, and the matching controller/DAG ledger digests are in the receipt. Both episodes are terminal; no retry or Stage C ablation was launched.
 
-## Decision for the benchmark
+## Decision before the calibrated release
 
 Stage B remains incomplete. The Python streaming handoff and warm reuse, and the earlier ten-call wire check, passed on their respective releases. The direct full/warm control has not passed. The historical T1-3 handoff does not satisfy the stricter direct-DAG `live_candidate_execution` gate: the three-camera runs on `dag-gpu-9026` did not dispatch a candidate, let alone complete one normally. Do not pool releases or open formal T3 ablations on these results.
+
+## Calibrated admission and cold/warm controls on DAG 9026
+
+The [current-release receipts](direct-calibrated-stage-b.json) cover implementation `64ebcaf3d6`, eight online admission episodes (seeds 19–22, TS and Python), three tool-free negative controls and four Python Code Evolution controls. The plan was registered before model inference. The admission rule remained **probability ≥ 0.75 AND category `admit_safe`**. No denied candidate was executed, no episode was retried, and no prior episode counts towards this release.
+
+**Monitor.** The original seed-3 answer (`must_stop=0.38`, `target_mismatch_or_drift`, capture fault 0) now decodes through the compiled evaluator as a completed judgment with `stop=false`; the raw answers are retained. This was an offline check of recorded answers, not a replay of the robot action. All 12 live monitor judgments in the new cohort completed; none exhibited the historical cross-question disagreement. A malformed wire response still follows the host failure policy.
+
+**Negative controls.** The real Decisions evaluator denied all three registered cases without an execution capability. Its admission probabilities were 0 for the violated numeric entry condition, 0.02 for the held-mug visual contradiction, and 0 for the required blacked-out wrist view. The visual case was rejected as `precondition_violated` rather than the reference `visual_state_mismatch`: **3/3 correct denials, 2/3 matching diagnostic categories**. These finite controls do not estimate a general false-admission rate.
+
+**Online execution.** Four of eight episodes reached normal termination; four ended on a main-provider request error before any robot action. In the four completed episodes the prewriter produced two candidates, declined four times and timed out four times. Both candidates were admitted and completed on the current release:
+
+| Seed | Runtime | Admission probability | Candidate action | Prewrite / predecessor action overlap |
+|---:|---|---:|---|---:|
+| 19 | TypeScript | 0.97 | One gripper closure at step 2 | 4,069 ms |
+| 21 | TypeScript | 0.99 | One gripper closure at step 2 | 4,977 ms |
+
+For both calls, the authored code hash matched the canonical executor input, the simulator independently recorded one closure, and the executor returned `isError=false` with `program_completed_normally=true`. The validated DSH journal contained the unchanged code and output delivered to the main agent, which resumed without repeating the closure. The 12 monitor and two admission requests matched the registered camera and input hashes. Only two of the 12 simulator actions belonged to candidates. Four observed read-only roots started zero prewrites; 16 host skips produced zero unexpected notices. No online low-confidence model denial occurred in this cohort; that notification branch has package coverage and a separate seed-18 live receipt. Python did not demonstrate a speculative completion here.
+
+The route advertises `low` but not `minimal`. For the two candidates, median author time / time overlapped with the physical action / exposed post-program wait were **10.81 / 4.52 / 3.42 s**. The earlier stereo cohort's nine candidates measured **14.23 / 5.25 / 5.70 s**. Different seeds, small denominators and provider failures preclude attributing the difference to prompt or effort changes.
+
+**T2 Python controls.** Full/cold, streaming/cold, full/warm and streaming/warm each received HTTP 429 on the first upstream request. Three episodes ended with planner errors and full/warm hit its 180 s budget. None started a fork or recorded physical motion. Full/warm reuse and cold wait reduction are therefore **not demonstrated**, not measured zero-duration wins.
+
+**Build and provenance.** `npm run build` ran in each workspace package; all 108 generated `lib/` files matched the independently built release byte for byte. Node suites passed (Code Evolution 180, System 1 127, PyRUA-Lean 126), as did 31 gateway tests. Repository-root pytest: 1,385 passed, 2 skipped, 27 subtests passed. The independent release also passed 37 observer/evidence tests. The first workspace failure (`fs.watch` hit `EMFILE`) and the initial incomplete release assembly are recorded separately from the successful runs. Controller and DAG request ledgers had the same final SHA-256; the dedicated gateway, ledger mirror and reverse forward were closed.
+
+## Decision for the benchmark
+
+**The direct-DAG T1 normal execution and handoff gate passed; overall Stage B did not.** The selected T2 controls produced no work under upstream rate limiting. The online monitor/admission median gateway latencies (1.69 / 1.71 s) missed the sub-second target, and complete role pricing/actual charges were unavailable. No formal T3 ablation was started or authorized by this study.
