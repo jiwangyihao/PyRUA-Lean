@@ -10,6 +10,7 @@ import { ToolsService } from '@deepseek-ai/dsh-tools'
 import { createCodeEvolutionService, formatCatalogSummary } from '../lib/index.js'
 import { LayeredCodeStore } from '../lib/store.js'
 import { parseDeclarativeCodeBlock } from '../lib/parser.js'
+import { parseFunctionSignature } from '../lib/contract.js'
 import { StreamingDeclarationParser } from '../lib/stream-parser.js'
 import { validateModuleSyntax } from '../lib/indexer.js'
 import { unfinishedTurnContext } from '../lib/fork-context.js'
@@ -56,23 +57,34 @@ for (const language of ['python', 'typescript']) {
     assert.match(guidance.text, /Reuse a semantically matching function/)
     assert.ok(guidance.text.includes(`${language === 'python' ? '#' : '//'} @depends primitives/base.base`))
     assert.match(guidance.text, /Prose mentions, including negative guidance, do not declare dependencies/)
+    assert.match(guidance.text, /@module.*does not save a handwritten function body/)
+    assert.match(guidance.text, /bare function name without redeclaring or copying/)
+    assert.match(guidance.text, language === 'python'
+      ? /only its docstring and \.\.\. \(or pass\), not an implementation body/
+      : /Dynamic import\(\) does not load repository helpers/)
     const examples = [...guidance.text.matchAll(/```(python|typescript)\n([\s\S]*?)\n```/g)]
-    assert.equal(examples.length, 2)
+    assert.equal(examples.length, 3)
     for (const [index, [, exampleLanguage, code]] of examples.entries()) {
       assert.equal(exampleLanguage, language)
       validateModuleSyntax(language, code, `example.${language === 'python' ? 'py' : 'ts'}`)
       const expected = parseDeclarativeCodeBlock(language, code, {}, { strictImproveContract: true })
       assert.equal(expected.declarations.length, index === 0 ? 1 : 0)
-      assert.equal(expected.improvements.length, index === 1 ? 1 : 0)
+      assert.equal(expected.improvements.length, index === 2 ? 1 : 0)
       if (index === 0) {
+        assert.equal(expected.declarations[0].isAsync, true)
         assert.match(expected.declarations[0].spec, /World-frame.*meters/)
         assert.match(expected.declarations[0].spec, /Reject non-finite/)
         assert.ok(expected.declarations[0].spec.split('\n').length <= 3)
         assert.match(expected.compositionCode, /await offset/)
+      } else if (index === 1) {
+        assert.equal(expected.compositionCode, code)
+        assert.doesNotMatch(code, /@module|@improve|\bimport\b|\btools\./)
+        assert.match(code, language === 'python' ? /await offset_height\(0\.20, 0\.03\)/ : /await offsetHeight\(0\.20, 0\.03\)/)
       } else {
         assert.deepEqual(expected.improvements[0].direction, ['parameterize'])
         assert.match(expected.improvements[0].targetSignature, /clearance/)
         assert.match(expected.improvements[0].guidance, /Default clearance/)
+        assert.equal(parseFunctionSignature(language, expected.improvements[0].targetSignature).isAsync, true)
       }
       const declarations = [], improvements = []
       const parser = new StreamingDeclarationParser(language, {

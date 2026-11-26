@@ -150,7 +150,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
       return evaluator
     },
     attachScope(scope: Context) {
-      return installSystem1Hooks(scope, service)
+      return installSystem1Hooks(scope, service, ctx)
     },
     lastRunSummary(agentId: string) {
       return summaries.get(agentId)

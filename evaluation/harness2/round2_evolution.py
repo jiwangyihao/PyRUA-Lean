@@ -600,79 +600,139 @@ def strict_json(text: str):
     return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
+class StreamProtocolError(ValueError):
+    """Fixed diagnostic code only; never attach an upstream body or message."""
+
+
 def parse_sse(lines, deadline: float) -> dict:
-    """Consume complete SSE without ever retaining content or reasoning fields."""
+    """Consume SSE; retain argument fingerprints even when the stream fails."""
     calls, finish, usage, response_id = {}, None, None, None
     done, refusal, chunks, pending = False, False, 0, []
+    finish_count, done_count, provider_errors = 0, 0, 0
+
     def consume(data):
         nonlocal done, finish, usage, response_id, refusal, chunks
+        nonlocal finish_count, done_count, provider_errors
         if data == "[DONE]":
+            done_count += 1
+            if done:
+                raise StreamProtocolError("repeated_sse_done")
             done = True
             return
         if done:
-            raise ValueError("Data after terminal SSE marker")
-        value = strict_json(data)
-        if value.get("error"):
-            raise ValueError("Provider returned a streamed error")
+            raise StreamProtocolError("data_after_sse_done")
+        try:
+            value = strict_json(data)
+        except ValueError:
+            raise StreamProtocolError("invalid_sse_json") from None
+        if not isinstance(value, dict):
+            raise StreamProtocolError("invalid_sse_envelope")
         chunks += 1
-        response_id = value.get("id", response_id)
+        if value.get("error") is not None:
+            provider_errors += 1
+            raise StreamProtocolError("provider_stream_error")
+        candidate_id = value.get("id")
+        if isinstance(candidate_id, str) and re.fullmatch(r"[\w.:/-]{1,200}", candidate_id):
+            response_id = candidate_id
         if isinstance(value.get("usage"), dict):
-            usage = {key: value["usage"].get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
-        for choice in value.get("choices", []):
-            if choice.get("index", 0) != 0:
-                raise ValueError("Unexpected extra completion choice")
+            usage = {key: count if type(count) is int and count >= 0 else None
+                     for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                     for count in (value["usage"].get(key),)}
+        choices = value.get("choices", [])
+        if not isinstance(choices, list):
+            raise StreamProtocolError("invalid_choices")
+        for choice in choices:
+            if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                raise StreamProtocolError("unexpected_completion_choice")
             delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                raise StreamProtocolError("invalid_completion_delta")
             refusal |= bool(delta.get("refusal"))
+            if finish is not None and delta:
+                raise StreamProtocolError("delta_after_completion_finish")
             if choice.get("finish_reason") is not None:
-                if finish is not None:
-                    raise ValueError("Repeated completion finish")
-                finish = choice["finish_reason"]
-            # In particular, do not append delta.content, reasoning_content,
-            # reasoning, or any unknown output to an audit/report/prompt.
-            for fragment in delta.get("tool_calls", []):
+                finish_count += 1
+                if finish_count > 1:
+                    raise StreamProtocolError("repeated_completion_finish")
+                reason = choice["finish_reason"]
+                finish = reason if reason in ("tool_calls", "stop", "length", "content_filter", "function_call") else "unknown"
+            # Never append content, reasoning, or unknown output to evidence.
+            fragments = delta.get("tool_calls", [])
+            if not isinstance(fragments, list):
+                raise StreamProtocolError("invalid_tool_deltas")
+            for fragment in fragments:
+                if not isinstance(fragment, dict):
+                    raise StreamProtocolError("invalid_tool_delta")
                 index = fragment.get("index")
                 if type(index) is not int or index != 0:
-                    raise ValueError("Expected exactly one run_code call")
-                call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    raise StreamProtocolError("unexpected_tool_call")
+                call = calls.setdefault(index, {"id": "", "name": "", "arguments": "", "deltas": 0})
                 function = fragment.get("function") or {}
+                if not isinstance(function, dict):
+                    raise StreamProtocolError("invalid_function_delta")
                 for key, part in (("id", fragment.get("id")), ("name", function.get("name")), ("arguments", function.get("arguments"))):
                     if part is not None:
                         if not isinstance(part, str):
-                            raise ValueError("Non-text tool delta")
+                            raise StreamProtocolError("non_text_tool_delta")
                         call[key] += part
+                        if key == "arguments" and part:
+                            call["deltas"] += 1
                 if len(call["arguments"].encode()) > MAX_ARGUMENT_BYTES:
-                    raise ValueError("Tool arguments exceed preregistered bound")
-    for raw in lines:
-        if time.monotonic() > deadline:
-            raise TimeoutError("Preregistered request deadline elapsed")
-        if len(raw) > MAX_ARGUMENT_BYTES * 4:
-            raise ValueError("Oversized SSE line")
-        line = raw.decode("utf-8").rstrip("\r\n")
-        if not line:
-            if pending:
-                consume("\n".join(pending))
-                pending.clear()
-        elif line.startswith("data:"):
-            pending.append(line[5:].lstrip(" "))
-        elif not line.startswith((":", "event:", "id:", "retry:")):
-            raise ValueError("Unexpected non-SSE payload")
-    if pending:
-        consume("\n".join(pending))
-    result = dict(sse_done=done, finish_reason=finish, refusal=refusal, chunks=chunks,
-                  response_id=response_id, usage=usage, tool_call_count=len(calls))
+                    raise StreamProtocolError("argument_bound_exceeded")
+
+    failure = None
+    try:
+        for raw in lines:
+            if time.monotonic() > deadline:
+                raise TimeoutError("Preregistered request deadline elapsed")
+            if len(raw) > MAX_ARGUMENT_BYTES * 4:
+                raise StreamProtocolError("oversized_sse_line")
+            try:
+                line = raw.decode("utf-8").rstrip("\r\n")
+            except UnicodeDecodeError:
+                raise StreamProtocolError("invalid_sse_encoding") from None
+            if not line:
+                if pending:
+                    consume("\n".join(pending))
+                    pending.clear()
+            elif line.startswith("data:"):
+                pending.append(line[5:].lstrip(" "))
+            elif not line.startswith((":", "event:", "id:", "retry:")):
+                raise StreamProtocolError("non_sse_payload")
+        if pending:
+            consume("\n".join(pending))
+    except StreamProtocolError as error:
+        failure = str(error)
+    result = dict(sse_done=done, sse_done_count=done_count, finish_reason=finish,
+                  finish_reason_count=finish_count, provider_error_count=provider_errors,
+                  refusal=refusal, chunks=chunks, response_id=response_id, usage=usage,
+                  tool_call_count=len(calls), tool_argument_deltas=sum(call["deltas"] for call in calls.values()),
+                  argument_boundary="gateway_chat_sse", upstream_sequence_gaps=None)
+    # Chat SSE has no upstream sequence numbers. A count/hash is not a proof that
+    # the provider delivered every chunk or that its native retry was lossless.
+    if 0 in calls:
+        text = calls[0]["arguments"]
+        encoded = text.encode()
+        result.update(argument_bytes=len(encoded), arguments_sha256=hashlib.sha256(encoded).hexdigest(),
+                      longest_whitespace_run=max((len(value) for value in re.findall(r"\s+", text)), default=0),
+                      arguments_end_in_object_close=text.rstrip().endswith("}"))
+        try:
+            args = strict_json(text)
+            result["arguments_json_valid"] = True
+        except (ValueError, TypeError):
+            args = None
+            result["arguments_json_valid"] = False
+    else:
+        args = None
+    if failure:
+        return dict(result, outcome="provider_stream_error" if provider_errors else "stream_protocol_error",
+                    failure_code=failure, arguments=None)
     if not done or finish != "tool_calls" or refusal or len(calls) != 1:
         return dict(result, outcome="incomplete_or_non_tool_response", arguments=None)
     call = calls[0]
     if call["name"] != "run_code" or not call["id"]:
         return dict(result, outcome="wrong_tool_identity", arguments=None)
-    text = call["arguments"]
-    result.update(argument_bytes=len(text.encode()), arguments_sha256=hashlib.sha256(text.encode()).hexdigest(),
-                  longest_whitespace_run=max((len(value) for value in re.findall(r"\s+", text)), default=0))
-    try:
-        args = strict_json(text)
-        if not isinstance(args, dict) or not isinstance(args.get("code"), str) or not args["code"].strip() or not isinstance(args.get("description"), str) or not args["description"].strip():
-            raise ValueError("Missing nonempty code/description")
-    except (ValueError, TypeError):
+    if not isinstance(args, dict) or not isinstance(args.get("code"), str) or not args["code"].strip() or not isinstance(args.get("description"), str) or not args["description"].strip():
         return dict(result, outcome="malformed_arguments", arguments=None)
     return dict(result, outcome="parsed", arguments=args)
 
@@ -763,6 +823,10 @@ def stream_smoke(args) -> int:
         try:
             with request_deadline(120):
                 with opener.open(request, timeout=120) as response:
+                    record["http_status"] = response.status
+                    request_id = response.headers.get("x-request-id", "")
+                    if re.fullmatch(r"[\w.:/-]{1,200}", request_id):
+                        record["gateway_request_id"] = request_id
                     if response.headers.get_content_type() != "text/event-stream":
                         raise ValueError("Provider did not return an SSE stream")
                     parsed = parse_sse(response, started + 120)
@@ -799,6 +863,8 @@ def stream_smoke(args) -> int:
         passed=all(row["outcome"] == "complete_valid_tool_call" for row in attempts),
         complete_valid_calls=sum(row["outcome"] == "complete_valid_tool_call" for row in attempts),
         malformed_arguments=sum(row["outcome"] == "malformed_arguments" for row in attempts),
+        provider_stream_errors=sum(row["outcome"] == "provider_stream_error" for row in attempts),
+        stream_protocol_errors=sum(row["outcome"] == "stream_protocol_error" for row in attempts),
         evidence_sha256={path.name: sha256(path) for path in sorted(out.glob("*.json"))},
         qualification="Ten sequential actual gateway requests (5 TS + 5 Python), fresh independent prompts; no tool execution, task-success claim, fallback, or retry. Only complete SSE + JSON + actual product-schema + language-syntax validation pass. No content/reasoning deltas persisted.")
     save(out / "stream-report.json", result)

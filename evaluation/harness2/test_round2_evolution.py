@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -211,6 +212,100 @@ def test_missing_terminator_and_token_limit_are_not_model_success():
         parse_sse(sse_tool(), time.monotonic() - 1)
     with pytest.raises(ValueError):
         strict_json('{"value": NaN}')
+
+
+def sse_events(*events):
+    return [line for event in events
+            for line in (("data: " + json.dumps(event) + "\n").encode(), b"\n")]
+
+
+def test_streamed_provider_error_is_not_a_json_or_transport_failure():
+    stream = sse_events(
+        dict(id="response1", choices=[dict(index=0, delta=dict(role="assistant"))]),
+        dict(error=dict(message="NEVER_PERSIST_UPSTREAM_BODY", code="private-provider-detail")),
+    )
+    result = parse_sse(stream, time.monotonic() + 30)
+    assert result["outcome"] == "provider_stream_error"
+    assert result["failure_code"] == "provider_stream_error"
+    assert result["provider_error_count"] == 1
+    assert result["tool_argument_deltas"] == result["tool_call_count"] == 0
+    assert result["finish_reason_count"] == result["sse_done_count"] == 0
+    assert result["chunks"] == 2
+    assert result["response_id"] == "response1"
+    assert result["arguments"] is None
+    assert "NEVER_PERSIST" not in json.dumps(result)
+    assert "private-provider-detail" not in json.dumps(result)
+
+
+def test_provider_failure_retains_partial_argument_fingerprint_not_content():
+    partial = '{"code":"return \'private-雪\'","description":"Incomplete"' + " \n" * 255
+    stream = sse_events(dict(id="response1", choices=[dict(index=0, delta=dict(tool_calls=[
+        dict(index=0, id="call1", function=dict(name="run_code", arguments=partial))]))]),
+        dict(error=dict(message="NEVER_PERSIST_UPSTREAM_BODY")))
+    result = parse_sse(stream, time.monotonic() + 30)
+    assert result["outcome"] == "provider_stream_error"
+    assert result["argument_bytes"] == len(partial.encode())
+    assert result["arguments_sha256"] == hashlib.sha256(partial.encode()).hexdigest()
+    assert result["tool_argument_deltas"] == 1
+    assert result["arguments_json_valid"] is False
+    assert result["arguments_end_in_object_close"] is False
+    assert result["upstream_sequence_gaps"] is None
+    assert result["argument_boundary"] == "gateway_chat_sse"
+    assert result["arguments"] is None
+    assert "private-" not in json.dumps(result)
+    assert "NEVER_PERSIST" not in json.dumps(result)
+
+
+def test_incomplete_stream_keeps_closed_json_distinct_from_success():
+    result = parse_sse(sse_tool(done=False), time.monotonic() + 30)
+    assert result["outcome"] == "incomplete_or_non_tool_response"
+    assert result["arguments_json_valid"] is True
+    assert result["arguments_end_in_object_close"] is True
+    assert result["finish_reason_count"] == 1
+    assert result["sse_done_count"] == 0
+    assert result["arguments"] is None
+
+
+def test_repeated_finish_and_done_markers_remain_failures_with_counts():
+    terminal = dict(choices=[dict(index=0, delta={}, finish_reason="tool_calls")])
+    result = parse_sse(sse_tool(done=False) + sse_events(terminal), time.monotonic() + 30)
+    assert result["outcome"] == "stream_protocol_error"
+    assert result["failure_code"] == "repeated_completion_finish"
+    assert result["finish_reason_count"] == 2
+    assert result["arguments_json_valid"] is True
+    assert result["arguments"] is None
+    result = parse_sse(sse_tool() + [b"data: [DONE]\n", b"\n"], time.monotonic() + 30)
+    assert result["outcome"] == "stream_protocol_error"
+    assert result["failure_code"] == "repeated_sse_done"
+    assert result["sse_done_count"] == 2
+    assert result["arguments"] is None
+
+
+def test_native_retry_tail_cannot_replace_an_abandoned_tool_call():
+    partial = '{"code":"return 1","description":"Incomplete"' + " " * 255
+    first = dict(index=0, id="abandoned", function=dict(name="run_code", arguments=partial))
+    retry = dict(index=1, id="retry", function=dict(name="run_code", arguments='{"code":"return 2","description":"Complete"}'))
+    result = parse_sse(sse_events(
+        dict(choices=[dict(index=0, delta=dict(tool_calls=[first]))]),
+        dict(choices=[dict(index=0, delta=dict(tool_calls=[retry]), finish_reason="tool_calls")]),
+    ) + [b"data: [DONE]\n", b"\n"], time.monotonic() + 30)
+    assert result["outcome"] == "stream_protocol_error"
+    assert result["failure_code"] == "unexpected_tool_call"
+    assert result["arguments_json_valid"] is False
+    assert result["arguments_sha256"] == hashlib.sha256(partial.encode()).hexdigest()
+    assert result["arguments"] is None
+
+
+def test_malformed_sse_and_late_deltas_do_not_masquerade_as_provider_errors():
+    result = parse_sse([b'data: {"NEVER_PERSIST_PRIVATE_BODY":\n', b"\n"], time.monotonic() + 30)
+    assert result["outcome"] == "stream_protocol_error"
+    assert result["failure_code"] == "invalid_sse_json"
+    assert result["provider_error_count"] == 0
+    assert "NEVER_PERSIST" not in json.dumps(result)
+    late = dict(choices=[dict(index=0, delta=dict(tool_calls=[dict(index=0, function=dict(arguments=" "))]))])
+    result = parse_sse(sse_tool(done=False) + sse_events(late), time.monotonic() + 30)
+    assert result["failure_code"] == "delta_after_completion_finish"
+    assert result["arguments"] is None
 
 
 def write_schema_trace(path, *, variant="reg-ts", evolution="none", parameters=None):

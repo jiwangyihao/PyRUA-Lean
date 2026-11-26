@@ -31,11 +31,13 @@ async function seed(root) {
 function timedDispatcher() {
   const started = []
   const finished = []
+  const firstLaunch = Promise.withResolvers()
   let active = 0
   let maxActive = 0
   async function run(input, kind) {
     const name = kind === 'implement' ? input.declaration.name : input.targetSymbol.name
     started.push({ name, kind, time: performance.now(), context: input.streamingContext })
+    if (started.length === 1) firstLaunch.resolve()
     maxActive = Math.max(maxActive, ++active)
     try {
       await delay(450, undefined, { signal: input.signal })
@@ -47,12 +49,12 @@ function timedDispatcher() {
     } finally { active-- }
   }
   return {
-    started, finished, get maxActive() { return maxActive },
+    started, finished, firstLaunch: firstLaunch.promise, get maxActive() { return maxActive },
     dispatcher: { name: 'deterministic-timeline', implement: input => run(input, 'implement'), improve: input => run(input, 'improve') },
   }
 }
 
-test('50ms streaming timeline starts three independent cross-layer declarations and an improvement before decoding ends', async (t) => {
+test('50ms streaming timeline starts three independent cross-layer declarations and an improvement before decoding ends', { timeout: 15_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'code-evo-stream-timeline-'))
   let manager
   try {
@@ -75,6 +77,9 @@ test('50ms streaming timeline starts three independent cross-layer declarations 
       await delay(50)
       definitionDecodeTimes.push(performance.now())
       delta(JSON.stringify(definition).slice(1, -1))
+      // Withhold later signatures until the first has independently dispatched. A
+      // decoder waiting for a second definition or the block end cannot pass.
+      if (definitionDecodeTimes.length === 1) await timed.firstLaunch
     }
     for (const piece of composition) {
       await delay(50)

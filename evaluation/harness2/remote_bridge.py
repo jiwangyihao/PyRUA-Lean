@@ -105,7 +105,11 @@ class Simulator:
             name = request["name"]
             if not isinstance(name, str) or Path(name).name != name:
                 raise ValueError("Artifact must be a basename")
-            data = self.backend.artifact(name, step=int(request.get("step", -1)))
+            # None selects a session file (e.g. success_criteria.md); -1 selects the latest recorded step.
+            step = request.get("step", -1)
+            if step is not None and type(step) is not int:
+                raise ValueError("Artifact step must be an integer or null")
+            data = self.backend.artifact(name, step=step)
             return {"data": base64.b64encode(data).decode(),
                     "sha256": hashlib.sha256(data).hexdigest()}
         if operation == "cancel":

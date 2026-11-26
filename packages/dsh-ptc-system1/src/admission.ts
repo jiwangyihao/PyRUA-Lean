@@ -56,23 +56,40 @@ function codeOf(input: ToolBatchInput, root: string): string | undefined {
   return undefined
 }
 
+/** Prefer complete sections. A long API reference between the interface preamble
+ * and the operator task must not evict either endpoint or the newest tool evidence. */
+function excerpt(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const marker = '\n[... omitted ...]\n'
+  if (limit <= marker.length) return limit > 0 ? text.slice(-limit) : ''
+  const available = limit - marker.length, head = Math.floor(available / 3)
+  return text.slice(0, head) + marker + text.slice(-(available - head))
+}
+
 function quotedContext(agent: Agent, host: System1AdmissionHost, maxChars: number): string {
-  // Flatten evidence, not conversation messages: the current tool call has no result yet.
   const messages = agent.session.deriveMessages()
+  const first = messages.findIndex(msg => msg.role === 'user')
+  const initial = first < 0 ? '' : messages[first]!.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+  const hostText = host.prewriteContext ?? ''
+  const task = initial || hostText
+  const api = initial && hostText !== initial ? hostText : ''
+  const labels = ['TASK AT SUBMISSION:\n', '\nRECENT EVIDENCE:\n', '\nHOST INTERFACE:\n'] as const
+  const budget = maxChars - labels.reduce((n, label) => n + label.length, 0)
+  if (budget <= 0) return excerpt(task, maxChars)
   const recent: string[] = []
-  let available = Math.floor(maxChars / 2)
-  for (let i = messages.length - 1; i >= 0 && available > 0; i--) {
+  let room = Math.floor(budget / 3)
+  for (let i = messages.length - 1; i > first && room > 0; i--) {
     const message = messages[i]!
-    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+    if (message.role === 'system' || message.role === 'developer') continue
+    const text = message.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
     if (!text) continue
-    const entry = `${message.role}: ${text.slice(-available)}`
+    const entry = excerpt(`${message.role}: ${text}`, room)
     recent.unshift(entry)
-    available -= entry.length
+    room -= entry.length + 1
   }
-  const initial = messages.find(message => message.role === 'user')?.content
-    .filter(block => block.type === 'text').map(block => block.text).join('\n') ?? ''
-  return [host.prewriteContext ?? '', `INITIAL TASK:\n${initial.slice(0, maxChars / 4)}`, `RECENT EVIDENCE:\n${recent.join('\n')}`]
-    .join('\n\n').slice(0, maxChars)
+  const updates = recent.join('\n'), left = budget - updates.length
+  const binding = excerpt(api, Math.min(Math.floor(budget / 4), left))
+  return labels[0] + excerpt(task, left - binding.length) + labels[1] + updates + labels[2] + binding
 }
 
 function verdictValid(verdict: System1AdmissionVerdict): boolean {

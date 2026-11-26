@@ -226,7 +226,7 @@ export class RunMonitorScope {
  * Wire `tools/execute`, `tools/pre-execute`, and `tools/post-execute` on a Cordis scope.
  * Adds zero model-visible tools so strict tool-surface assertions remain intact.
  */
-export function installSystem1Hooks(scope: Context, service: PtcSystem1Service): () => void {
+export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, owner: Pick<Context, 'attachments'>): () => void {
   const activeRuns = new Map<string, RunMonitorScope>()
   const runsByToken = new WeakMap<symbol, RunMonitorScope>()
   const rootTool = service.config.rootToolName
@@ -293,7 +293,7 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service):
     const stopImages = run.latestStopObservation?.images ?? []
     if (run.stopLatched && stopImages.length) {
       try {
-        const admitted = await scope.attachments.admitPromptContent(
+        const admitted = await owner.attachments.admitPromptContent(
           stopImages.map(image => ({
             type: 'image' as const,
             data: image.data,

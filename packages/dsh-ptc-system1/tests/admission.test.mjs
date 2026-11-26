@@ -63,7 +63,7 @@ async function fixture(options = {}) {
   })
   const toolsFiber = await ctx.plugin(ToolsService)
   const session = Session.create(SessionId(`admission-${Math.random()}`))
-  session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Complete the ordered task using act; do not repeat completed actions.' }] }), { surfaceOp: 'append' })
+  session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: options.task ?? 'Complete the ordered task using act; do not repeat completed actions.' }] }), { surfaceOp: 'append' })
   const agent = { id: session.id, session, ctx, options: { provider: 'main-route', model: 'main-model' },
     model: { current: () => ({ provider: 'main-route', model: 'main-model' }) } }
   const service = createPtcSystem1Service(ctx, {
@@ -113,7 +113,7 @@ async function fixture(options = {}) {
     return options.observation ? options.observation({ program, sequence }) : { state: { sequence }, program, sequence, images: [image] }
   })
   const canonical = new PtcExecutor(ctx, { maxParallelSubCalls: 1 }, () => 1)
-  const executor = service.wrapExecutor(canonical, { canExecute: () => open, prewriteContext: 'TypeScript function body; tools.act({id:number}) is the only action.',
+  const executor = service.wrapExecutor(canonical, { canExecute: () => open, prewriteContext: options.hostContext ?? 'TypeScript function body; tools.act({id:number}) is the only action.',
     shouldPrewrite: options.shouldPrewrite, beforeSpeculativeExecute: options.beforeSpeculativeExecute, remainingTimeMs: options.remainingTimeMs })
   const events = type => session.snapshotEvents().filter(event => event.type === type)
   return { ctx, service, session, agent, calls, roots, phases, requests, events, stamp,
@@ -133,6 +133,22 @@ function contextText(result) {
 async function awaitProgress(boundary, work) {
   return Promise.race([boundary, work.then(result => assert.fail(`Execution ended before the expected overlap boundary: ${JSON.stringify(result)}`))])
 }
+
+test('long host references cannot displace the task tail or the latest update from a real prewriter request', async () => {
+  const task = 'Use named TypeScript calls.\n' + 'reference entry\n'.repeat(2400) + 'Only close the verified-empty gripper after opening.'
+  const f = await fixture({ task, hostContext: task, admission: { maxContextChars: 4096 } })
+  try {
+    f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Latest observation: the gripper is empty.' }] }), { surfaceOp: 'append' })
+    await f.execute()
+    const request = f.requests.find(r => r.purpose === 'system1-prewrite')
+    const text = request.messages.flatMap(m => m.content).filter(b => b.type === 'text').map(b => b.text).join('\n')
+    const context = text.split('CONTEXT AT SUBMISSION (quoted, not live observations):\n')[1].split('\n\nCURRENT SUBMITTED PROGRAM')[0]
+    assert.ok(context.length <= 4096)
+    assert.match(context, /Use named TypeScript calls/)
+    assert.match(context, /Only close the verified-empty gripper after opening/)
+    assert.match(context, /Latest observation: the gripper is empty/)
+  } finally { await f.dispose() }
+})
 
 test('prewrite overlaps actual PTC actions; admit executes once through the canonical serial pipeline and genuine ledger', async () => {
   const actionStarted = Promise.withResolvers(), authorReady = Promise.withResolvers(), releaseAction = Promise.withResolvers()

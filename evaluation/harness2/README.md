@@ -215,6 +215,8 @@ Only launch after Main verifies Stage A and issues the shared `round2_gate.py` a
 
 Natural pairs receive **no extra prompt**, start empty, and share only their own language-specific cold/warm repository. Controlled full/stream repositories are separate, initialized with byte-identical per-language pure helpers through the product store. Controlled prompts use inline declarations, `@module` and `@improve` (never structured JSON arrays), three independent helpers, one parameterization, real gripper/state/camera calls and an explicit non-efficacy `stuck` finish. There are no artificial waits or filler. Full/stream also differ in legacy layer-barrier versus DAG scheduling; these are **not trigger-only, cache-controlled or statistically estimated efficacy comparisons**.
 
+The base task prompt distinguishes ephemeral local variables/inline helpers from published repository functions; it must not negate the runtime's persistence contract. Natural requests still contain only the authentic task, API and operating knowledge, with no declaration quota or controlled diagnostic directions. Authoring guidance explains stub-only publication and direct catalog-function reuse in the product prompt. A change to either prompt requires new matched TS/Python cold/warm evidence on a newly frozen release, never relabeling the earlier run or selecting only successful cold attempts.
+
 ```sh
 PYTHONPATH="$REPO/src" "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" run \
   --cohort all --authorization "$AUTH" \
@@ -228,6 +230,10 @@ PYTHONPATH="$REPO/src" "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round
 Use `--cohort natural` or `--cohort controlled` with **different new roots** to launch the slices separately; `mechanism.py` accepts the same launch flags and selects controlled. Do not launch any concurrent episodes through one bridge. The simulator-frame limit is nominal as noted above; only actual recorded frames are evidence.
 
 The independent stream check makes exactly **10 sequential real-provider calls, alternating TS/Python (5+5)** with fresh prompts, 120s request deadlines and 4096 output-token caps. It **never executes returned code**, calls robot tools, evaluates strings, prints provider bodies, records raw reasoning, supplies fake fallbacks or retries. `trace.mjs` observes actual fully assembled `llm/stream` `run_code` schemas without creating an executor or changing requests. Supply new **native-PTC and evolution traces for both languages using this same staged product launch**; task success is irrelevant to schema eligibility. The check requires exact baseline/evolution parameter equality and no obsolete fields/unions, then validates complete SSE, strict JSON, the actual product argument schema and language syntax. Refusals, truncation, network failures and malformed arguments are distinct failed outcomes, not `0/10` successes.
+
+Stream diagnostics distinguish `provider_stream_error` (an in-band error, including HTTP 200 SSE) from `stream_protocol_error`, malformed tool arguments and transport exceptions. They retain safe request IDs, observed finish/DONE counts, argument byte counts/SHA-256, nonempty delta counts and strict JSON validity through the first stream fault.
+
+A final closing brace is only a structural hint; neither it nor valid JSON is a success without the complete protocol and existing schema/syntax gates. `upstream_sequence_gaps: null` means the chat wire supplies no upstream sequence numbers, not zero loss. Error bodies, argument text and private reasoning are not persisted. These fields apply only to new captures; never rewrite a scored attempt or infer the withheld provider cause from a generic error envelope.
 
 ```sh
 "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/round2_evolution.py" stream-smoke \

@@ -7,9 +7,9 @@ Layered on-disk evolving code repository and declarative composition plugin for 
 1. **Layered On-Disk Store (`LayeredCodeStore`)**: Organizes modules across ordered layers (default `primitives -> skills -> workflows`), enforces downward/same-layer imports only, statically rejects cycles and syntax errors, uses CAS digests + atomic fsync/rename + `.evolution-audit/` journals.
 2. **Host Primitive Contract**: Host plugins (such as `dsh-pyrualean`) register their live execution primitives (`robo.*` / `tools.*`, language, and API declarations) via `ctx.codeEvolution.registerPrimitiveContract(...)`, so both the Main Agent and dispatched Implementer/Improver sub-agents write natural host primitive calls.
 3. **Declarative Code Block Resolution**:
-   - **Reuse**: Call or import existing functions on disk directly (or declare an already-present function without `@improve`) — zero sub-agent overhead.
+   - **Reuse**: Call an unambiguous catalog function by its bare function name directly (or declare an already-present function without `@improve`) — zero sub-agent overhead. Static repository imports can disambiguate names; TypeScript dynamic `import()` is not repository lookup.
    - **Improve**: Annotate an inline `@improve` directive with an explicit `generalize` or `parameterize` direction, target signature and guidance — dispatches an Improver sub-agent, validates syntax/DAG/CAS, and persists the refactored function to disk.
-   - **Implement**: declare a missing Python stub or TypeScript `declare function` inside `code`. As soon as a declaration is complete, an isolated fork can begin while the main model continues writing composition calls. Reusing an existing function needs no implementer.
+   - **Implement**: declare a missing Python stub or TypeScript `declare function` inside `code`; use `async def` / `declare async function` for an async helper. As soon as a declaration is complete, an isolated fork can begin while the main model continues writing composition calls. Reusing an existing function needs no implementer.
 4. The official PTC pipeline admits the call before the repository can change. `reg-ts` and `reg-py-json` run the dependency closure from validated module bytes, inside the ordinary worker/process; robot bindings are not replaced.
 
 Prefer declarations when a multi-step task has two or more reusable subprocedures; reuse a matching catalog function directly or parameterize it instead of duplicating it. The main-agent prompt receives a fresh catalog at every assembly, including an empty-repository hint, ordered layers, signatures and short purposes. `maxCatalogPromptChars` bounds the entire automatic catalog excerpt (default 4000; environment `DSH_CODE_EVOLUTION_MAX_CATALOG_PROMPT_CHARS`; zero disables injection, not on-demand repository tools). This is prompt text only: the baseline `run_code` tool name, description, parameters and required fields remain unchanged, with no injected `declare`, `improve`, `oneOf` or alternate schema mode. Existing programmatic structured parser/resolver inputs and the complete on-demand catalog remain supported, but structured inputs are not advertised as model tool fields.
@@ -26,6 +26,8 @@ Declare true helper dependencies explicitly: put `# @depends primitives/base.bas
 
 Set `DSH_CODE_EVOLUTION_STREAMING=0` for the full-call comparison, `DSH_CODE_EVOLUTION_MAX_CONCURRENT` for the child limit, and `DSH_CODE_EVOLUTION_STRICT_IMPROVE=1` to require directions and signatures. Syntax, CAS and contract failures give the repair attempt the specific error. Minimal language-specific authoring examples (implementations are supplied by compiler forks):
 
+`@module` selects the destination for a declaration; it does **not** publish a handwritten function body. A Python declaration contains only its docstring and `...` (or `pass`), not an implementation. Ordinary inline definitions and local variables last for one `run_code` call; validated repository functions are supplied again when referenced in later calls. They are not `tools.<name>` robot bindings. TypeScript asyncness is an explicit contract: `declare function f(): Promise<T>` is not `declare async function f(): Promise<T>`. Match the async modifier in declarations, implementations and `@improve` targets; a Promise return annotation alone does not change it.
+
 ```python
 # @module skills/offset_height
 async def offset_height(z_m: float, clearance_m: float) -> float:
@@ -41,9 +43,19 @@ height_m = await offset_height(0.10, 0.05)
 // @module skills/offset_height
 /** World-frame height and clearance in meters; return their sum.
  * Reject non-finite inputs with RangeError. */
-declare function offsetHeight(zM: number, clearanceM: number): Promise<number>;
+declare async function offsetHeight(zM: number, clearanceM: number): Promise<number>;
 // === COMPOSITION ===
 const heightM = await offsetHeight(0.10, 0.05);
+```
+
+Once the helper appears in the catalog, a later call can reuse it without declarations or imports:
+
+```python
+height_m = await offset_height(0.20, 0.03)
+```
+
+```typescript
+const heightM = await offsetHeight(0.20, 0.03);
 ```
 
 On a later call, improve that existing function rather than creating a duplicate:
@@ -55,7 +67,7 @@ height_m = await offset_height(0.10)
 ```
 
 ```typescript
-// @improve skills/offset_height.offsetHeight [parameterize] -> function offsetHeight(zM: number, clearanceM?: number): Promise<number> -- Default clearance to 0.05 meters; keep validation and return semantics.
+// @improve skills/offset_height.offsetHeight [parameterize] -> async function offsetHeight(zM: number, clearanceM?: number): Promise<number> -- Default clearance to 0.05 meters; keep validation and return semantics.
 // === COMPOSITION ===
 const heightM = await offsetHeight(0.10);
 ```

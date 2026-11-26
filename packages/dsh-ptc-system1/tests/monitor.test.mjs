@@ -45,8 +45,9 @@ function makePipelineScope() {
 }
 
 test('System 1 monitor evaluates declared actions asynchronously, aborts run_code early, blocks next sub-call, and appends observation', async () => {
-  const scope = makePipelineScope()
-  const service = createPtcSystem1Service(scope, { policy: 'Never drop the object.' })
+  // Agent scope owns hook lifetimes. Only the plugin scope has the injected image service.
+  const { attachments, ...scope } = makePipelineScope()
+  const service = createPtcSystem1Service({ ...scope, attachments }, { policy: 'Never drop the object.' })
   service.registerMonitoredActions('pyrualean-episode', [
     {
       toolName: 'move_to',

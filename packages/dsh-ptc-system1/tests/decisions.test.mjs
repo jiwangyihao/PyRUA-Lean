@@ -104,9 +104,6 @@ test('Decisions maps calibrated positive evidence, not incomplete progress or di
     const result = await f.evaluator.evaluate(monitorInput(f.agent))
     assert.equal(result.stop, expected)
     assert.equal(result.replan, expected)
-    assert.match(f.calls[0].body.questions[0].instructions, /positive evidence/)
-    assert.match(f.calls[0].body.questions[0].instructions, /incomplete information alone mean false/)
-    assert.match(f.calls[0].body.questions[0].instructions, /VLA is disabled or inapplicable/)
   }
 })
 
@@ -132,7 +129,7 @@ test('wire validator rejects nonfinite, duplicate, incomplete, refused and contr
     value => { value.answers[1].confidence = NaN },
     value => { value.answers[1].probabilities[0].probability = 0.1 },
     value => { value.answers[1].probabilities[1].value = 'none' },
-    value => { value.answers[1].confidence = 0.2 },
+    value => { value.answers[1].confidence = 1.01 },
     value => { value.usage.input_tokens = Infinity },
     value => { value.usage.output_tokens = 1 },
     value => { value.usage.input_tokens_details.cached_tokens = 1001 },
@@ -154,6 +151,18 @@ test('wire validator rejects nonfinite, duplicate, incomplete, refused and contr
   const decoded = validateDecisionsResponse(noCache, MONITOR_QUESTIONS)
   assert.deepEqual(decoded.usage, { inputTokens: 1000, outputTokens: 0 })
   assert.equal(decoded.cost, undefined, 'unknown cache is not zero-cost cache evidence')
+})
+
+test('Decisions preserves independent choice confidence and selection probability from a real fault replay', () => {
+  const value = payload()
+  const choice = value.answers[1]
+  choice.confidence = 0.83
+  const measured = [0.86, 0.05, 0.01, 0, 0.08, 0]
+  choice.probabilities.forEach((part, index) => { part.probability = measured[index] })
+  const actual = validateDecisionsResponse(value, MONITOR_QUESTIONS).decision.answers[1]
+  assert.equal(actual.choice, 'none')
+  assert.equal(actual.confidence, 0.83)
+  assert.deepEqual(actual.probabilities, choice.probabilities)
 })
 
 test('contradictory cross-question answers reject rather than silently falling back to chat or safe verdicts', async t => {

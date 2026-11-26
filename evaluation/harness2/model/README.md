@@ -168,6 +168,12 @@ OMP 19.2.0 initializes Codex usage counters to zero even if the provider omits i
 
 `requests.jsonl` result rows include status, HTTP status, elapsed time, first received chunk time, first tool-argument delta time, delta count, usage, and catalog-equivalent price. `first_chunk_ms` can refer to an initial protocol/role chunk: **do not report it as model-token TTFT**. Failed/cancelled streams can have unknown usage; do not fill those gaps with zero.
 
+`completed` is a gateway transport status, not proof that every emitted tool call is executable. In pinned OMP 19.2.0, Codex's whitespace-loop recovery can drop an incomplete tool call from its native accumulator and retry internally after its argument deltas have already escaped. The append-only chat encoder retains those earlier calls, so a later valid call does not make the whole response valid.
+
+DSH must continue rejecting the incomplete calls; the wrapper must not repair JSON, discard emitted calls, synthesize success or hide retries by buffering the full response. The native fix must make replay compatible with an append-only consumer, for example by refusing recovery after tool deltas have been emitted. A separately validated, versioned SDK change is required before claiming this path fixed. `codexSseMaxAttempts` only bounds pre-response SSE attempts, not this mid-stream recovery; the pinned gateway exposes no applicable retry control.
+
+The observed `llm/stream` schema is before SDK wire conversion, not an upstream-bound schema snapshot. DSH's adapter selects its constrained-sampling policy, and OMP subsequently performs JSON-schema draft conversion, Responses sanitization and conditional strict adaptation. Local schema equality/validation alone cannot establish an upstream decoding cause. No outbound body capture or private reasoning is needed or permitted for these diagnostics.
+
 ### Subscription cost versus API-equivalent price
 
 The frozen native catalog observed for GPT-6 Astra was:

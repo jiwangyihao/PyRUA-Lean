@@ -200,7 +200,8 @@ export function admissionHost(
       gate.reserveSpeculative(callId)
       return true
     },
-    prewriteContext: gate.ready.prompt + '\n' + gate.ready.surface_manifest.api_reference,
+    // ready.prompt already carries the task and its API reference; do not append the reference a second time.
+    prewriteContext: gate.ready.prompt,
   }
 }
 

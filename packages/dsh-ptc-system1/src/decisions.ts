@@ -17,8 +17,8 @@ export type DecisionsQuestion = { readonly type: 'predicate'; readonly name: str
 const faults = ['none', 'tool_or_runtime_error', 'grasp_or_object_lost', 'collision_or_stuck', 'target_mismatch_or_drift', 'safety_violation']
 const outcomes = ['admit_safe', 'precondition_violated', 'visual_state_mismatch', 'redundant_or_already_done', 'unsafe_action', 'insufficient_evidence']
 export const MONITOR_QUESTIONS: readonly DecisionsQuestion[] = [
-  { type: 'predicate', name: 'must_stop', instructions: 'Is there positive evidence that the current program must immediately stop for physical failure, unrecovered action/runtime error, serious deviation from its code intent, or a safety violation? Normal incremental progress, precise error-free movement, not yet reaching the task goal, or incomplete information alone mean false. vla_desync is not a fault when VLA is disabled or inapplicable. Classify capture corruption separately.' },
-  { type: 'choice', name: 'fault_category', instructions: 'Choose the positively evidenced current physical/action fault; choose none when none is evidenced. Do not classify incomplete task progress or unavailable VLA as failure.', choices: faults.map(value => ({ value })) },
+  { type: 'predicate', name: 'must_stop', instructions: 'Did the completed action fail a stated postcondition, produce an unrecovered physical/runtime error, seriously deviate from the running code, or create a safety violation that requires replanning now? Compare any explicit per-action bounds and units in the task/program to the measured post-state. A successful tool return does not establish physical attainment. Do not confuse a missed required postcondition with normal progress towards a later goal. Incomplete information alone is not a fault; vla_desync is inapplicable when VLA is disabled. Classify capture corruption separately.' },
+  { type: 'choice', name: 'fault_category', instructions: 'Classify positive evidence of failure of this completed action, using target_mismatch_or_drift if its measured outcome violates an explicit postcondition. Choose none for an action meeting its own requirements, even if the overall task is not finished. Do not classify unavailable VLA as a failure.' , choices: faults.map(value => ({ value })) },
   { type: 'predicate', name: 'evidence_insufficient_or_corrupt', instructions: 'Is there positive evidence of an actual observation capture fault (black/corrupt images, failed capture, or missing required physical state)? Mere uncertainty about task completion is false.' },
 ]
 export const ADMISSION_QUESTIONS: readonly DecisionsQuestion[] = [
@@ -63,9 +63,10 @@ export function validateDecisionsResponse(payload: unknown, questions: readonly 
         probabilities.push({ value: entry.value, probability: entry.probability })
       }
       const chosen = probabilities.find(entry => entry.value === raw.choice)
-      if (!chosen || Math.abs(probabilities.reduce((sum, entry) => sum + entry.probability, 0) - 1) > 0.0001
-        || Math.abs(chosen.probability - raw.confidence) > 0.0001
-        || probabilities.some(entry => entry.probability > chosen.probability + 0.0001)) return malformed()
+      // Confidence is a separate model assessment, not the selected class's probability.
+      // The gateway permits up to .02 rounding error in a complete wire distribution.
+      if (!chosen || Math.abs(probabilities.reduce((sum, entry) => sum + entry.probability, 0) - 1) > 0.02
+        || probabilities.some(entry => entry.probability > chosen.probability + 0.000001)) return malformed()
       answers.push({ type: 'choice', name: raw.name, choice: raw.choice, confidence: raw.confidence, probabilities })
     }
   }
