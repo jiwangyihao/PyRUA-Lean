@@ -221,9 +221,11 @@ def run(args):
     if args.monitor == "admission":
         candidate_wait = candidate_wait_ms(CANDIDATE_WAIT_DEFAULT_MS if candidate_wait is None else candidate_wait)
     prewrite_timeout = getattr(args, "prewrite_timeout_ms", None)
-    if prewrite_timeout is not None and (args.monitor != "admission" or not isinstance(prewrite_timeout, int)
-                                        or isinstance(prewrite_timeout, bool) or prewrite_timeout <= 0):
-        raise ValueError("--prewrite-timeout-ms requires admission and a positive integer")
+    evaluate_timeout = getattr(args, "admission_evaluate_timeout_ms", None)
+    for flag, value in (("--prewrite-timeout-ms", prewrite_timeout),
+                        ("--admission-evaluate-timeout-ms", evaluate_timeout)):
+        if value is not None and (args.monitor != "admission" or type(value) is not int or value <= 0):
+            raise ValueError(f"{flag} requires admission and a positive integer")
 
     from pyrualean.robocasa import RobocasaRobot
     from pyrualean.prompt import TaskCard
@@ -251,6 +253,8 @@ def run(args):
         record["candidate_wait_ms"] = candidate_wait
     if prewrite_timeout is not None:
         record["prewrite_timeout_ms"] = prewrite_timeout
+    if evaluate_timeout is not None:
+        record["admission_evaluate_timeout_ms"] = evaluate_timeout
     if stereo:
         record.update(stereo_observation=True, snapshot_cameras=["agentview", "wrist", "agentview_right"])
     surface = mcp = host_control = clock = None
@@ -396,6 +400,8 @@ def run(args):
             env["DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS"] = str(candidate_wait)
         if prewrite_timeout is not None:
             env["DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS"] = str(prewrite_timeout)
+        if evaluate_timeout is not None:
+            env["DSH_PTC_SYSTEM1_ADMISSION_EVALUATE_TIMEOUT_MS"] = str(evaluate_timeout)
         if stereo:
             env["DSH_PTC_SYSTEM1_STEREO_OBSERVATION"] = "1"
         record.update(monitor=args.monitor, evolution=args.evolution,
@@ -418,6 +424,7 @@ def run(args):
                                     "main_reasoning_effort": effort,
                                     **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {}),
                                     **({"prewrite_timeout_ms": prewrite_timeout} if prewrite_timeout is not None else {}),
+                                    **({"admission_evaluate_timeout_ms": evaluate_timeout} if evaluate_timeout is not None else {}),
                                     **({"stereo_observation": True,
                                         "snapshot_cameras": ["agentview", "wrist", "agentview_right"]} if stereo else {})})
         policy_start = time.monotonic()
@@ -505,6 +512,8 @@ def main(argv=None):
                         help="Admission only: maximum post-program candidate wait, 0..15000 ms (default 2000)")
     parser.add_argument("--prewrite-timeout-ms", type=int,
                         help="Admission only: explicit deadline for the background candidate author, in milliseconds")
+    parser.add_argument("--admission-evaluate-timeout-ms", type=int,
+                        help="Admission only: deadline for the judgment on a completed candidate, in milliseconds")
     parser.add_argument("--stereo-observation", action="store_true",
                         help="Admission only: add a negotiated same-step native right camera to System-1 observations")
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
