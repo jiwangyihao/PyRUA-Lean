@@ -4,7 +4,7 @@ This directory supplies **only the model transport** for official DSH. DSH still
 
 ## Version and credential boundary
 
-The native implementation is resolved through this directory's installed packages, not a workstation-specific `omp` binary, source checkout, executable extraction, or absolute module path:
+The native model/router implementation is resolved through this directory's installed packages, not a workstation-specific `omp` binary, source checkout, or executable extraction. The opt-in SIWC route additionally loads the already-installed OAuth-only helper described below; it never loads the plugin's SG provider or transport.
 
 - `@oh-my-pi/pi-ai`: **19.2.0**
 - `@oh-my-pi/pi-coding-agent`: **19.2.0**
@@ -13,15 +13,49 @@ The native implementation is resolved through this directory's installed package
 
 Install with `bun install --frozen-lockfile --ignore-scripts`. Do not substitute an arbitrary global OMP package, relax the exact versions, regenerate the lockfile, or use an unlocked install for a comparison run. Upgrading any of these creates a different transport/catalog condition and requires new validation. The original installed CLI was independently identified as OMP 19.2.0, and its catalog advertised `openai-codex/gpt-6-astra` with text and image input.
 
-`gateway.ts` uses native `Settings.loadReadOnly`, `discoverAuthStorage`, `ModelRegistry`, and `createAuthGatewayRouter` for chat. Decisions uses the installed `resolveGatewayApiKey`, `buildGatewayApiKeyResolver`, and `withAuth` interfaces with the selected auth-provider identity. OMP handles stored-account selection, OAuth refresh and sibling rotation. The wrapper does not parse, export, copy, print, or remotely transmit OMP credential files or credential databases. A configured OMP broker is used through native discovery; an unavailable configured broker is an error, not permission to copy credentials or bypass discovery. Upstream credentials remain inside this local process and are never sent to DSH.
+`gateway.ts` uses native `Settings.loadReadOnly`, `discoverAuthStorage`, `ModelRegistry`, and `createAuthGatewayRouter` for chat. Decisions uses the installed `resolveGatewayApiKey`, `buildGatewayApiKeyResolver`, and `withAuth` interfaces with the selected auth-provider identity. OMP owns stored OAuth refresh. Legacy chat and Decisions retain their existing selection/rotation policy; opt-in SIWC resolves one native stored OAuth row without sibling rotation. The wrapper does not parse, export, copy, print, or remotely transmit OMP credential files or credential databases. A configured OMP broker is used through native discovery; an unavailable configured broker is an error, not permission to copy credentials or bypass discovery. Upstream credentials remain inside this local process and are never sent to DSH.
 
-The registry ignores local model overrides, uses a new private per-run catalog cache, and refreshes in **offline** mode. Chat selects exactly `openai-codex/gpt-6-astra`; Decisions resolves `registry.find('openai', 'gpt-6-luna-decisions')` because `getAll()` excludes judge models. The latter must have `api: openai-decisions`, wire `requestModelId: gpt-6-luna`, official `/v1` base URL and image input. No fuzzy model fallback or online catalog refresh is introduced. `ready.json` records resolved capacities, route state and catalog prices. These pins do not freeze upstream model weights, permissions, availability, allocation, or subscription limits.
+The registry ignores local model overrides, uses a new private per-run catalog cache, and refreshes in **offline** mode. Chat defaults to exactly `openai-codex/gpt-6-astra`; only `--main-model openai-siwc-sg/gpt-6-astra` selects SIWC. Decisions still resolves `registry.find('openai', 'gpt-6-luna-decisions')` because `getAll()` excludes judge models. The latter must have `api: openai-decisions`, wire `requestModelId: gpt-6-luna`, official `/v1` base URL and image input. No fuzzy model fallback or online catalog refresh is introduced. `ready.json` records resolved capacities, route state and catalog prices. These pins do not freeze upstream model weights, permissions, availability, allocation, or subscription limits.
 
 Why not the CLI gateway? In the examined version, `omp auth-gateway stdio` collects an SSE response into one output line after completion, destroying the T2 overlap window. `omp auth-gateway serve` requires a configured broker. The native router gives this wrapper real streaming without creating or modifying a broker or other OMP service.
 
 For benchmark chat generation the native router streams SSE and permits one upstream generation POST per downstream request. If the provider adapter tries to replay after emitting tool arguments, the gateway terminates that stream instead of appending the next attempt to the abandoned prefix. The ledger distinguishes dispatches, blocked replays and the first observed transport result. This does not disable credential refresh or change the Decisions route. A missing receipt cannot establish zero retries; a provider rejection is never converted into a completed tool call.
 
 Once HTTP headers have been sent, a local abort or a failed upstream read is a terminal `chat_request_aborted` or `chat_stream_interrupted` SSE error, respectively, if the client is still listening. There is no success finish or `[DONE]` frame. The ledger distinguishes these events from provider refusals and blocked replays; an interrupted consumer does not terminate other requests or the Bun server.
+
+## Opt-in SIWC: standard Responses, matched high effort
+
+`openai-siwc-sg` is **only the OMP OAuth credential namespace** here. Its suffix does not enable SG. The sole upstream main model remains `gpt-6-astra`; native OMP rebuilds that model for `api: openai-responses`, preserving the original Astra context/output capacities, input modalities, thinking capability and catalog prices. SIWC and Codex share the existing `codex-subscription` billing class. Catalog-equivalent token estimates are not a second model, a different subscription price, or an invoice.
+
+The only generation destination is **HTTPS `POST https://api.openai.com/v1/responses`**, using ordinary Responses JSON and standard Responses SSE. Native OMP supplies normal message/image/function-tool conversion; no SG system prompt, SG tool encoding, output stripping, SG adapter, WebSocket, polling, alternate endpoint or fallback route is installed. Generation requests require the exact URL/method and `redirect: error`; redirects cannot forward OAuth. A successful HTTP response must contain a standard Responses event stream. The gateway records the declared media type separately: a missing or incorrect label neither validates nor disqualifies the body. SSE observation preserves the original bytes and records only safe event counts/terminal status, not content.
+
+SIWC requires the operator's existing installed `~/.omp/plugins/node_modules/omp-codex-sg/src/siwc-auth.ts` helper (examined package **0.15.16**, whose manifest requires **Bun >=1.4.4**). The gateway loads only `createSiwcOAuth` and registers it with this gateway's native OMP OAuth registry before storage discovery. It does not load the extension entrypoint or `siwc.ts` SG adapter, read plugin configuration, start a login flow, or discover models online. If the helper or stored SIWC OAuth source is unavailable, startup fails rather than switching providers. Legacy startup does not load this optional helper.
+
+Native `storage.oauth.accounts` supplies a read-only account list; one active account (otherwise the first in native storage order) is selected once for the gateway lifetime. Every main request uses native `oauth.accessById` for **that exact row**, allowing normal expiry refresh but never a sibling credential. Account identifiers/tokens stay in process and are absent from artifacts. Request-time auth-recovery re-resolution and `limits.rotate` are blocked before any refresh/rotation, as is a second generation dispatch. Decisions receives the original storage and retains its distinct, already-working auth/readiness path.
+
+All SIWC requests use **`reasoning.effort: high` at the provider**. The local chat API defaults an omitted `reasoning_effort` to `high` and rejects a different explicit value before auth lookup; the final wire boundary also pins `high`, so native effort mapping cannot silently change the condition. `ready.json` and `/healthz` expose `main_reasoning_effort: high`, `main_auth_provider: openai-siwc-sg`, `main_api: openai-responses`, and `main_wire` (declared policy). Hosts must use `ready.model` and `ready.main_reasoning_effort` rather than infer either from the local DSH provider label `omp-codex`.
+
+SIWC wire shaping forces `store:false`, `stream:true`, and removes unsupported SIWC controls, including output/sampling limits, metadata, background/conversation state, cache-retention options, service tier and `stream_options`. Native Responses chaining is disabled for this process (`PI_OPENAI_STATEFUL=0`); any unexpected `previous_response_id` fails rather than dropping conversation history. Compaction triggers and hosted `tool_search` are rejected. A strict header allowlist keeps only OAuth authorization, JSON/SSE types and hashed session routing: no Codex, SG, organization, project, account, cookie or caller `Host` headers. Body `prompt_cache_key`, `session-id`, `session_id`, and `thread-id` share the same SHA-256-derived run/session key. The caller's arbitrary cache key is not forwarded, and cache keys are not logged. Native request compression is disabled before shaping so the final wire is ordinary JSON.
+
+The SIWC cache key is exactly **64 lowercase hex characters**, retaining the full 256-bit SHA-256 digest. Only the shared helper's `s1-` namespace prefix is omitted for SIWC: native OMP rewrites keys longer than 64 characters, so the old 67-character form could not survive the native router. The gateway overwrites the caller's key before native parsing, and the final body plus both session headers must carry this exact gateway-derived digest. Decisions retains its existing `s1-` key unchanged. The native-router regression asserts the exact body/header identity without increasing its timeout.
+
+For the real demo films, from `evaluation/harness2/model`, use a fresh existing private directory:
+
+```sh
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pyrualean-siwc.XXXXXXXX")"
+chmod 700 "$RUN_DIR"
+bun gateway.ts "$RUN_DIR" \
+  --main-model openai-siwc-sg/gpt-6-astra \
+  --decisions-auth-provider openai-sg \
+  --decisions-auth-origin https://api.openai.com
+```
+
+This keeps the verified `openai-sg` Platform Decisions credential separate from SIWC main inference. It does **not** trigger an inference probe. Only the evaluation owner may add `--probe-decisions` or send the authorized local multimodal probe/episodes. The local probe still targets `/v1/chat/completions`, with `model: openai-siwc-sg/gpt-6-astra`, `reasoning_effort: high`, and an ordinary `image_url` data-PNG block. Do not expose a raw `/v1/responses` route to DSH. Without `--main-model`, historical Codex experiments retain their original selection.
+
+For evidence, join request/result rows in `requests.jsonl` by `id`. SIWC request rows include `main_auth_provider` and `main_reasoning_effort`. Result rows add `wire:{schema,credential_namespace,api,protocol,method,url,model,reasoning_effort,images,http_status,response_format,response_status,sse_events}`. The effort and image count come from the **final serialized provider request**, not merely the client's requested values. `wire.response_status` records a validated standard terminal event (`completed`, `incomplete`, `failed`, or `error`); unobserved fields remain null. A real success requires `transport.dispatched_attempts:1`, `blocked_retries:0`, upstream HTTP 200, at least one validated Responses event, `response_status:completed`, and a completed local result. `main_wire` alone is policy, never proof of a request. There are no upstream tokens, authorization headers, account/credential identifiers, image bytes, prompt/tool text or raw errors in these receipts. Existing historical chat evidence below is not SIWC validation.
+
+SIWC receipts also include `stage`, `failure_stage`, and `error_code`. The stage advances through `native_route`, `oauth_resolve`, `native_encode`, `wire_prepare`, `upstream_dispatch`, `upstream_headers`, and `upstream_sse`; the first failed stage is retained even when the native router converts the exception into an HTTP-200 in-band error. Pre-wire failures leave wire model/URL/method and provider HTTP status null and actual dispatch count zero. `error_code` retains only a fixed allowlist of local/standard error codes; unknown codes stay null, and native exception messages, causes, headers and account context are never recorded. These categories distinguish a local/native construction failure from a provider rejection without making a second inference request.
+
 
 ## Start a new private gateway
 
@@ -43,7 +77,7 @@ The server binds **only `127.0.0.1`**, with an OS-assigned port. Its startup JSO
 
 | File | Meaning |
 | --- | --- |
-| `ready.json` | Chat endpoint/model, Decisions URL/model/auth-provider name and initial route/probe state, native version, capacities/prices, token-file path, ledger path, and PID |
+| `ready.json` | Exact main selector/endpoint, optional SIWC high-effort/wire policy, Decisions URL/model/auth-provider name and initial route/probe state, native version, capacities/prices, token-file path, ledger path, and PID |
 | `bearer.token` | Random per-run local gateway bearer; mode `0600`; not an OMP/provider token |
 | `requests.jsonl` | Request/result accounting without prompts, image bytes, authorization headers, or native account context |
 | `catalog.db` | Private native catalog cache, not a copied credential store |
@@ -120,7 +154,7 @@ Each validated Decisions request also records a gateway-computed `wire_context:{
 Deterministic offline checks (no auth discovery, billing, network or simulator) are:
 
 ```sh
-bun test gateway-policy.test.ts decisions.test.ts
+bun test gateway-policy.test.ts chat-transport.test.ts siwc.test.ts decisions.test.ts
 node --test usage.test.mjs
 ```
 
@@ -131,7 +165,7 @@ The real post-stage-A gate remains an authorized **multimodal** request using fr
 Use `cordis.patch.yml` as an operator provider overlay, before the product episode overlay. Select:
 
 - Provider: `omp-codex`
-- Model: `openai-codex/gpt-6-astra`
+- Model: this run's `ready.model` (`openai-codex/gpt-6-astra` by default, or the opt-in SIWC selector); reasoning effort: `ready.main_reasoning_effort` where present
 - `PYRUALEAN_MODEL_BASE_URL`: the `base_url` from this run's `ready.json`
 - `PYRUALEAN_MODEL_API_KEY`: contents of that ready file's `token_file`, read locally
 - **`PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS=1`** when composing with `dsh-pyrualean`, because the product overlay already installs `credentials-local`

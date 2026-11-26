@@ -1,0 +1,322 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import type { Model } from '@oh-my-pi/pi-ai'
+import type { AuthStorage } from '@oh-my-pi/pi-ai/auth-storage'
+import { registerOAuthProvider, type OAuthProviderInterface } from '@oh-my-pi/pi-ai/oauth'
+import { buildModel } from '@oh-my-pi/pi-catalog/build'
+import { toModelSpec } from '@oh-my-pi/pi-catalog/provider-models/bundled-references'
+import type { FetchImpl } from '@oh-my-pi/pi-utils'
+import type { ChatAttempt } from './chat-transport'
+import { GatewayError, MAX_BODY_BYTES, readJsonBody, sessionCacheKey } from './gateway-policy'
+
+export const SIWC_PROVIDER = 'openai-siwc-sg'
+export const SIWC_MODEL = 'gpt-6-astra'
+export const SIWC_BASE_URL = 'https://api.openai.com/v1'
+export const SIWC_RESPONSES_URL = `${SIWC_BASE_URL}/responses`
+export const SIWC_REASONING_EFFORT = 'high'
+export const SIWC_POLICY = Object.freeze({
+  schema: 'pyrualean-siwc-wire-v1', credential_namespace: SIWC_PROVIDER,
+  api: 'openai-responses', protocol: 'https-responses-sse', method: 'POST', url: SIWC_RESPONSES_URL,
+  model: SIWC_MODEL, reasoning_effort: SIWC_REASONING_EFFORT, redirect: 'error',
+  credential_policy: 'one_stored_oauth_account_no_rotation',
+})
+
+// Only the OAuth helper is loaded, never the plugin entrypoint, SG encoder or transport.
+// Register on THIS pi-ai instance: the plugin's own dependency can be another instance.
+// Runtime plugin loading: this optional user-installed module is absent on legacy-only hosts.
+export async function registerSiwcOAuth() {
+  const moduleUrl = pathToFileURL(join(homedir(), '.omp/plugins/node_modules/omp-codex-sg/src/siwc-auth.ts')).href
+  const { createSiwcOAuth } = await import(moduleUrl)
+  const oauth = createSiwcOAuth({
+    appName: 'omp-codex-sg', redirectPort: 1455, manualInputOnly: false,
+    alwaysDynamicClient: false, transport: 'http', baseUrl: SIWC_BASE_URL,
+  }) as Omit<OAuthProviderInterface, 'id'>
+  registerOAuthProvider({ ...oauth, id: SIWC_PROVIDER })
+}
+
+// Rebuild compat for the standard Responses API. Do not carry Codex transport
+// headers, account routing, SG behavior, or a zero-price plugin catalog across.
+export function siwcModel(reference: Model | undefined): Model<'openai-responses'> {
+  if (!reference || reference.provider !== 'openai-codex' || reference.id !== SIWC_MODEL ||
+      !reference.input.includes('image') || !reference.thinking?.efforts?.includes('high')) {
+    throw new GatewayError(503, 'siwc_model_unavailable')
+  }
+  return buildModel({
+    ...toModelSpec(reference), api: 'openai-responses', provider: SIWC_PROVIDER,
+    baseUrl: SIWC_BASE_URL, requestModelId: SIWC_MODEL, preferWebsockets: false,
+    headers: { 'Content-Encoding': 'identity' }, accountAccess: undefined,
+    compat: { statefulResponses: false, storeResponses: false },
+    remoteCompaction: undefined, serviceTiers: [], serviceTierCost: undefined, omitMaxOutputTokens: true,
+  })
+}
+
+// SIWC Preview's unsupported wire controls (not an SG prompt/output sanitizer).
+const forbiddenFields = [
+  'background', 'conversation', 'max_output_tokens', 'max_tool_calls', 'metadata', 'moderation',
+  'multi_agent', 'prompt', 'prompt_cache_retention', 'prompt_cache_options', 'safety_identifier',
+  'temperature', 'top_logprobs', 'top_p', 'truncation', 'user', 'service_tier', 'stream_options',
+  'previous_response_id', 'stream_id', 'generate', 'type',
+]
+const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+export function prepareSiwcChat(body: Record<string, any>, session: string) {
+  if (body.reasoning_effort !== undefined && body.reasoning_effort !== SIWC_REASONING_EFFORT) {
+    throw new GatewayError(400, 'siwc_requires_high_effort')
+  }
+  body.reasoning_effort = SIWC_REASONING_EFFORT
+  // Ignore caller cache keys. Retain all 256 hash bits, but omit the shared
+  // helper's s1- prefix: native OMP normalizes keys longer than 64 characters.
+  body.prompt_cache_key = sessionCacheKey(session).slice(3)
+}
+
+function imageCount(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + imageCount(item), 0)
+  if (!object(value)) return 0
+  if (value.type === 'input_image') return 1
+  return imageCount(value.content) + imageCount(value.output)
+}
+
+export type SiwcStage = 'native_route' | 'oauth_resolve' | 'native_encode' | 'wire_prepare' |
+  'upstream_dispatch' | 'upstream_headers' | 'upstream_sse'
+
+// Never persist an arbitrary error code: providers can put account context in
+// any field, including code. Unknown native/provider codes deliberately stay null.
+const knownErrorCodes = new Set([
+  'siwc_credential_namespace_mismatch', 'siwc_oauth_unavailable', 'siwc_request_scope_missing',
+  'siwc_destination_blocked', 'siwc_requires_plain_json', 'siwc_invalid_wire_request',
+  'siwc_stateful_request_blocked', 'siwc_unsupported_capability', 'siwc_cache_key_missing',
+  'siwc_redirect_blocked', 'siwc_requires_responses_sse', 'siwc_invalid_sse',
+  'siwc_sse_frame_too_large', 'siwc_incomplete_sse_frame', 'siwc_incomplete_sse_stream',
+  'body_too_large', 'invalid_json', 'invalid_api_key', 'insufficient_quota', 'model_not_found',
+  'rate_limit_exceeded', 'invalid_request_error', 'context_length_exceeded', 'server_error',
+])
+
+export interface SiwcWireReceipt {
+  schema: string
+  credential_namespace: string
+  api: string
+  protocol: string
+  stage: SiwcStage
+  failure_stage: SiwcStage | null
+  error_code: string | null
+  method: string | null
+  url: string | null
+  model: string | null
+  reasoning_effort: string | null
+  images: number | null
+  http_status: number | null
+  response_format: 'text/event-stream' | 'other' | null
+  response_status: 'completed' | 'incomplete' | 'failed' | 'error' | null
+  sse_events: number
+}
+
+export function createSiwcWireReceipt(): SiwcWireReceipt {
+  return { schema: SIWC_POLICY.schema, credential_namespace: SIWC_PROVIDER, api: SIWC_POLICY.api,
+    protocol: SIWC_POLICY.protocol, stage: 'native_route', failure_stage: null, error_code: null,
+    method: null, url: null, model: null, reasoning_effort: null,
+    images: null, http_status: null, response_format: null, response_status: null, sse_events: 0 }
+}
+
+export function recordSiwcFailure(receipt: SiwcWireReceipt, error?: unknown) {
+  receipt.failure_stage ??= receipt.stage
+  if (receipt.error_code === null && object(error) && typeof error.code === 'string' && knownErrorCodes.has(error.code)) {
+    receipt.error_code = error.code
+  }
+}
+
+// Observe only standard Responses framing and terminal status. Original SSE
+// bytes remain untouched; neither tool/text deltas nor reasoning are recoded.
+function observeSiwcSse(receipt: SiwcWireReceipt) {
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let pending = '', data = '', event = ''
+  function fail(code: string): never {
+    const error = new GatewayError(502, code)
+    recordSiwcFailure(receipt, error)
+    throw error
+  }
+  const frame = () => {
+    if (data) {
+      if (data.trim() !== '[DONE]') {
+        let value: unknown
+        try { value = JSON.parse(data) } catch { fail('siwc_invalid_sse') }
+        if (!object(value) || typeof value.type !== 'string' ||
+            (!value.type.startsWith('response.') && value.type !== 'error') || (event && event !== value.type)) {
+          fail('siwc_invalid_sse')
+        }
+        receipt.sse_events++
+        if (value.type === 'response.completed' || value.type === 'response.incomplete' || value.type === 'response.failed') {
+          const status = value.type.slice('response.'.length)
+          if (!object(value.response) || value.response.status !== status) fail('siwc_invalid_sse')
+          receipt.response_status = status as 'completed' | 'incomplete' | 'failed'
+          if (status !== 'completed') recordSiwcFailure(receipt, value.response.error)
+        } else if (value.type === 'error') {
+          receipt.response_status = 'error'
+          recordSiwcFailure(receipt, value.error ?? value)
+        }
+      }
+    }
+    data = ''; event = ''
+  }
+  const line = (value: string) => {
+    if (!value) frame()
+    else if (value.startsWith('data:')) data += `${value.slice(5).replace(/^ /, '')}\n`
+    else if (value.startsWith('event:')) event = value.slice(6).trim()
+    if (data.length + pending.length > MAX_BODY_BYTES) fail('siwc_sse_frame_too_large')
+  }
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(bytes, output) {
+      pending += decoder.decode(bytes, { stream: true })
+      let newline: number
+      while ((newline = pending.indexOf('\n')) >= 0) {
+        const next = pending.slice(0, newline).replace(/\r$/, '')
+        pending = pending.slice(newline + 1)
+        line(next)
+      }
+      if (pending.length + data.length > MAX_BODY_BYTES) fail('siwc_sse_frame_too_large')
+      output.enqueue(bytes)
+    },
+    flush() {
+      pending += decoder.decode()
+      if (pending || data || event) fail('siwc_incomplete_sse_frame')
+      if (!receipt.response_status) fail('siwc_incomplete_sse_stream')
+    },
+  })
+}
+
+export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init?: Parameters<FetchImpl>[1]) {
+  const request = new Request(input, init)
+  if (request.url !== SIWC_RESPONSES_URL || request.method !== 'POST') throw new GatewayError(502, 'siwc_destination_blocked')
+  if (request.headers.has('content-encoding') && request.headers.get('content-encoding') !== 'identity') {
+    throw new GatewayError(502, 'siwc_requires_plain_json')
+  }
+  const body = await readJsonBody(request)
+  if (!object(body) || body.model !== SIWC_MODEL || !Array.isArray(body.input)) throw new GatewayError(502, 'siwc_invalid_wire_request')
+  if (body.previous_response_id != null) throw new GatewayError(502, 'siwc_stateful_request_blocked')
+  for (const item of body.input) {
+    if (object(item) && item.type === 'compaction_trigger') throw new GatewayError(400, 'siwc_unsupported_capability')
+  }
+  if (Array.isArray(body.tools) && body.tools.some(tool => object(tool) && tool.type === 'tool_search')) {
+    throw new GatewayError(400, 'siwc_unsupported_capability')
+  }
+  for (const field of forbiddenFields) delete body[field]
+  body.store = false
+  body.stream = true
+  body.reasoning = { ...(object(body.reasoning) ? body.reasoning : {}), effort: SIWC_REASONING_EFFORT }
+  // The SIWC-only 64-character SHA-256 hex key survives native normalization.
+  if (typeof body.prompt_cache_key !== 'string' || !/^[a-f0-9]{64}$/.test(body.prompt_cache_key)) {
+    throw new GatewayError(502, 'siwc_cache_key_missing')
+  }
+  // An allowlist also excludes future Codex/SG/organization headers and Host
+  // overrides, rather than trusting a growing blacklist of account metadata.
+  const authorization = request.headers.get('authorization') ?? ''
+  if (!/^Bearer \S+$/.test(authorization)) throw new GatewayError(503, 'siwc_oauth_unavailable')
+  const headers = new Headers({ authorization })
+  headers.set('content-type', 'application/json')
+  headers.set('accept', 'text/event-stream')
+  headers.set('session-id', body.prompt_cache_key)
+  headers.set('session_id', body.prompt_cache_key)
+  headers.set('thread-id', body.prompt_cache_key)
+  return { body, init: { method: 'POST', headers, body: JSON.stringify(body), signal: request.signal,
+    redirect: 'error', credentials: 'omit' } satisfies RequestInit }
+}
+
+// Native AuthStorage owns all token access and refresh. Select one stored OAuth
+// row from its read-only account list once, then resolve ONLY that row for this
+// gateway's lifetime. No raw credential files, exports, account IDs or tokens
+// are retained in receipts. Decisions keeps the original, unwrapped storage.
+export interface SiwcTransport {
+  storage: AuthStorage
+  run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, operation: () => T) => T
+  fetch: FetchImpl
+}
+
+export function createSiwcTransport(storage: AuthStorage, implementation: FetchImpl = fetch): SiwcTransport {
+  const source = storage.keys.source(SIWC_PROVIDER, { env: 'aliases' })
+  if (!source?.concrete || source.kind !== 'oauth') throw new GatewayError(503, 'siwc_stored_oauth_required')
+  const accounts = storage.oauth.accounts(SIWC_PROVIDER)
+  const credentialId = (accounts.find(account => account.active) ?? accounts[0])?.credentialId
+  if (credentialId === undefined) throw new GatewayError(503, 'siwc_stored_oauth_required')
+  const scope = new AsyncLocalStorage<{ attempt: ChatAttempt; wire: SiwcWireReceipt; resolved: boolean }>()
+  const current = () => {
+    const state = scope.getStore()
+    if (!state) throw new GatewayError(502, 'siwc_request_scope_missing')
+    return state
+  }
+  const select: AuthStorage['keys']['getWithCredential'] = async (provider, _session, options) => {
+    const state = current()
+    state.wire.stage = 'oauth_resolve'
+    try {
+      if (provider !== SIWC_PROVIDER) throw new GatewayError(503, 'siwc_credential_namespace_mismatch')
+      if (state.resolved || options?.forceRefresh || state.attempt.hasDispatched()) state.attempt.blockRetry()
+      state.resolved = true
+      const access = await storage.oauth.accessById(provider, credentialId, {
+        ...options, baseUrl: SIWC_BASE_URL, modelId: SIWC_MODEL,
+      })
+      if (!access?.ok || access.credentialId !== credentialId || !access.accessToken || access.apiKey !== access.accessToken ||
+          (access.apiEndpoint !== undefined && access.apiEndpoint.replace(/\/+$/, '') !== SIWC_BASE_URL)) {
+        throw new GatewayError(503, 'siwc_oauth_unavailable')
+      }
+      state.wire.stage = 'native_encode'
+      return { apiKey: access.apiKey, oauthAccess: access.accessToken, credentialId }
+    } catch (error) {
+      recordSiwcFailure(state.wire, error)
+      throw error
+    }
+  }
+  // Preserve native namespaces and method receivers; override only request-time
+  // credential lookup/rotation on the main router, never the shared auth store.
+  const keys = new Proxy(storage.keys, { get(target, property) {
+    if (property === 'getWithCredential') return select
+    const value = Reflect.get(target, property, target)
+    return typeof value === 'function' ? value.bind(target) : value
+  } })
+  const limits = new Proxy(storage.limits, { get(target, property) {
+    if (property === 'rotate') return () => current().attempt.blockRetry()
+    const value = Reflect.get(target, property, target)
+    return typeof value === 'function' ? value.bind(target) : value
+  } })
+  const routerStorage = new Proxy(storage, { get(target, property) {
+    if (property === 'keys') return keys
+    if (property === 'limits') return limits
+    const value = Reflect.get(target, property, target)
+    return typeof value === 'function' ? value.bind(target) : value
+  } })
+  return {
+    storage: routerStorage,
+    run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, operation: () => T): T =>
+      scope.run({ attempt, wire, resolved: false }, operation),
+    fetch: (async (input, init) => {
+      const { attempt, wire, resolved } = current()
+      try {
+        if (attempt.hasDispatched()) attempt.blockRetry()
+        wire.stage = 'wire_prepare'
+        if (!resolved) throw new GatewayError(503, 'siwc_oauth_unavailable')
+        const prepared = await prepareSiwcWire(input, init)
+        Object.assign(wire, { method: 'POST', url: SIWC_RESPONSES_URL, model: prepared.body.model,
+          reasoning_effort: prepared.body.reasoning.effort, images: imageCount(prepared.body.input) })
+        // The gate counts actual HTTPS dispatches, not rejected URL/body attempts.
+        wire.stage = 'upstream_dispatch'
+        const response = await attempt.dispatch(implementation, SIWC_RESPONSES_URL, prepared.init)
+        wire.stage = 'upstream_headers'
+        wire.http_status = response.status
+        wire.response_format = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream'
+          ? 'text/event-stream' : 'other'
+        if (response.redirected || (response.status >= 300 && response.status < 400)) {
+          await response.body?.cancel().catch(() => {})
+          throw new GatewayError(502, 'siwc_redirect_blocked')
+        }
+        if (!response.ok) { recordSiwcFailure(wire); return response }
+        // Media type is evidence about headers, not proof of the wire format.
+        // Native Responses decodes the body; the observer requires a real terminal event.
+        if (!response.body) throw new GatewayError(502, 'siwc_requires_responses_sse')
+        wire.stage = 'upstream_sse'
+        return new Response(response.body.pipeThrough(observeSiwcSse(wire)), { status: response.status, headers: response.headers })
+      } catch (error) {
+        recordSiwcFailure(wire, error)
+        throw error
+      }
+    }) satisfies FetchImpl,
+  }
+}

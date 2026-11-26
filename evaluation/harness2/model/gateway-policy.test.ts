@@ -1,6 +1,6 @@
 import { test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, readJsonBody, sessionCacheKey } from './gateway-policy'
+import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, LEGACY_MAIN_SELECTOR, readJsonBody, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 
 const expected = Buffer.from('Bearer local-test-bearer-not-a-provider-credential')
 const request = (path: string, headers: HeadersInit = {}, method = 'POST') => new Request(`http://127.0.0.1${path}`, { method, headers })
@@ -33,7 +33,7 @@ test('bounded reader rejects malformed and oversized JSON, including chunked bod
 })
 
 test('CLI probing and chat-only operation require explicit opt-in; origin is not a destination override', () => {
-  assert.deepEqual(gatewayOptions([], {}), { directory: undefined, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false })
+  assert.deepEqual(gatewayOptions([], {}), { directory: undefined, mainModel: LEGACY_MAIN_SELECTOR, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false })
   const options = gatewayOptions(['--probe-decisions', '/tmp/private-fixture', '--allow-chat-only', '--decisions-auth-provider', 'platform-alias', '--decisions-auth-origin', 'https://api.openai.com'], {})
   assert.equal(options.probe, true)
   assert.equal(options.allowChatOnly, true)
@@ -42,6 +42,21 @@ test('CLI probing and chat-only operation require explicit opt-in; origin is not
   assert.equal(gatewayOptions([], { PYRUA_DECISIONS_AUTH_PROVIDER: 'openai' }).authProvider, 'openai')
   for (const args of [['--probe'], ['--decisions-auth-provider'], ['--decisions-auth-origin', 'https://api.openai.com'],
     ['--decisions-auth-provider', 'platform', '--decisions-auth-origin', 'https://proxy.example.invalid']]) {
+    assert.throws(() => gatewayOptions(args, {}), GatewayError)
+  }
+})
+
+test('main model selection is explicit, exact and independent of Decisions auth', () => {
+  const options = gatewayOptions(['--main-model', SIWC_MAIN_SELECTOR, '--decisions-auth-provider', 'openai-sg',
+    '--decisions-auth-origin', 'https://api.openai.com'], {})
+  assert.equal(options.mainModel, SIWC_MAIN_SELECTOR)
+  assert.equal(options.authProvider, 'openai-sg')
+  assert.equal(options.authOrigin, 'https://api.openai.com')
+  assert.equal(options.probe, false)
+  assert.equal(gatewayOptions(['--main-model', LEGACY_MAIN_SELECTOR], {}).mainModel, LEGACY_MAIN_SELECTOR)
+  assert.equal(gatewayOptions([], { PYRUA_MAIN_MODEL: SIWC_MAIN_SELECTOR }).mainModel, LEGACY_MAIN_SELECTOR)
+  for (const args of [['--main-model'], ['--main-model', 'gpt-6-astra'], ['--main-model', 'openai-sg/gpt-6-astra'],
+    ['--main-model', 'openai-siwc-sg/other'], ['--main-model', '--allow-chat-only']]) {
     assert.throws(() => gatewayOptions(args, {}), GatewayError)
   }
 })

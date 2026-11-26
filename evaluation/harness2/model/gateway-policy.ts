@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 
 export const MAX_BODY_BYTES = 32 * 1024 * 1024
+export const LEGACY_MAIN_SELECTOR = 'openai-codex/gpt-6-astra'
+export const SIWC_MAIN_SELECTOR = 'openai-siwc-sg/gpt-6-astra'
 export const safeId = (value: string | null) => value && /^[\w.:/-]{1,200}$/.test(value) ? value : null
 
 export class GatewayError extends Error {
@@ -64,27 +66,30 @@ export function gatewayOptions(args: string[], environment: Record<string, strin
   let directory: string | undefined
   let authProvider = environment.PYRUA_DECISIONS_AUTH_PROVIDER
   let authOrigin = environment.PYRUA_DECISIONS_AUTH_ORIGIN
+  let mainModel = LEGACY_MAIN_SELECTOR
   let probe = false, allowChatOnly = false
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]
     if (arg === '--probe-decisions') probe = true
     else if (arg === '--allow-chat-only') allowChatOnly = true
-    else if (arg === '--decisions-auth-provider' || arg === '--decisions-auth-origin') {
+    else if (arg === '--main-model' || arg === '--decisions-auth-provider' || arg === '--decisions-auth-origin') {
       const value = args[++index]
       if (!value || value.startsWith('--')) throw new GatewayError(400, 'invalid_gateway_option')
-      if (arg === '--decisions-auth-provider') authProvider = value
+      if (arg === '--main-model') mainModel = value
+      else if (arg === '--decisions-auth-provider') authProvider = value
       else authOrigin = value
     } else if (arg.startsWith('-') || directory !== undefined) throw new GatewayError(400, 'invalid_gateway_option')
     else directory = arg
   }
+  if (mainModel !== LEGACY_MAIN_SELECTOR && mainModel !== SIWC_MAIN_SELECTOR) throw new GatewayError(400, 'invalid_main_model')
   if (authProvider !== undefined && !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(authProvider)) throw new GatewayError(400, 'invalid_auth_provider')
   if (authOrigin !== undefined && (!authProvider || authOrigin !== 'https://api.openai.com')) throw new GatewayError(400, 'invalid_auth_origin')
-  return { directory, authProvider, authOrigin, probe, allowChatOnly }
+  return { directory, mainModel, authProvider, authOrigin, probe, allowChatOnly }
 }
 
 // Native chat errors can include upstream response bodies. Preserve successful
 // frames and real deltas, but replace error envelopes before they reach DSH.
-export function cleanChatErrors() {
+export function cleanChatErrors(onErrorCode?: (code: unknown) => void) {
   let pending = ''
   let errorEvent = false
   const cleanError = 'data: {"error":{"code":"upstream_error","message":"Upstream request failed"}}\n'
@@ -94,8 +99,11 @@ export function cleanChatErrors() {
     if (raw.startsWith('data:') && raw.slice(5).trim() !== '[DONE]') {
       try {
         const value = JSON.parse(raw.slice(5))
-        if (errorEvent || value?.error != null) raw = cleanError
-      } catch { raw = cleanError }
+        if (errorEvent || value?.error != null) {
+          onErrorCode?.(value?.error?.code ?? value?.code)
+          raw = cleanError
+        }
+      } catch { onErrorCode?.(undefined); raw = cleanError }
     }
     if (!raw.trim()) errorEvent = false
     output.enqueue(encoder.encode(raw))

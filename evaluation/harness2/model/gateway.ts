@@ -1,4 +1,4 @@
-// Run with: bun gateway.ts [new-private-output-directory] [--probe-decisions] [--allow-chat-only]
+// Run with: bun gateway.ts [new-private-output-directory] [--main-model openai-siwc-sg/gpt-6-astra] [--probe-decisions] [--allow-chat-only]
 // OMP owns credential selection/refresh; DSH owns the agent/tool loop.
 import { appendFileSync, chmodSync, closeSync, mkdtempSync, openSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,8 +12,9 @@ import { setLogForwarder } from '@oh-my-pi/pi-utils/logger'
 import { observedUsage, catalogEquivalentUsd, suppressUnknownUsage, chatUsageStream } from './usage.mjs'
 import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
-import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_BODY_BYTES, readJsonBody, safeId } from './gateway-policy'
+import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
+import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT } from './siwc'
 
 async function main() {
 const options = gatewayOptions(process.argv.slice(2), process.env)
@@ -32,16 +33,26 @@ setLogForwarder({
   emit(event) { record({ type: 'omp-log', at: event.timestamp.toISOString(), level: event.level }) },
   flush() {},
 })
+const useSiwc = options.mainModel === SIWC_MAIN_SELECTOR
+if (useSiwc) {
+  await registerSiwcOAuth()
+  // Native Responses chaining must not truncate input before SIWC wire shaping.
+  // This process serves one main route; Decisions does not use Responses state.
+  process.env.PI_OPENAI_STATEFUL = '0'
+}
 const settings = await Settings.loadReadOnly({ cwd: directory })
 const storage = await discoverAuthStorage(undefined, { settings, retryUnreachableBroker: false })
 const registry = new ModelRegistry(storage, undefined, {
   settings, ignoreLocalModelConfig: true, cacheDbPath: join(directory, 'catalog.db'),
 })
 await registry.refresh('offline')
-const selector = 'openai-codex/gpt-6-astra'
-const model = registry.getAvailableForProviders(new Set(['openai-codex']))
-  .find(candidate => `${candidate.provider}/${candidate.id}` === selector)
-if (!model || !model.input.includes('image')) throw new Error('OMP GPT-6 Astra vision route is unavailable')
+const selector = options.mainModel
+const model = useSiwc ? siwcModel(registry.find('openai-codex', 'gpt-6-astra')) :
+  registry.getAvailableForProviders(new Set(['openai-codex']))
+    .find(candidate => `${candidate.provider}/${candidate.id}` === selector)
+if (!model || !model.input.includes('image')) throw new GatewayError(503, 'main_vision_route_unavailable')
+const mainEvidence = useSiwc ? { main_reasoning_effort: SIWC_REASONING_EFFORT,
+  main_auth_provider: SIWC_POLICY.credential_namespace, main_api: SIWC_POLICY.api, main_wire: SIWC_POLICY } : {}
 // getAll() excludes judge models; resolve the pinned Decisions catalog row directly.
 const decisions = createDecisionsRoute({
   storage, model: registry.find('openai', 'gpt-6-luna-decisions'),
@@ -60,11 +71,12 @@ if (!decisions.available() && !options.allowChatOnly) {
 // recovery bypasses fetch; this model-local override does not touch auth or schema.
 const chatModel = { ...model, preferWebsockets: false }
 const chatTransport = createChatTransport()
+const siwcTransport = useSiwc ? createSiwcTransport(storage) : undefined
 const router = createAuthGatewayRouter({
-  storage,
+  storage: siwcTransport?.storage ?? storage,
   resolveModel: id => id === selector ? chatModel : undefined,
   listModels: () => [chatModel],
-  fetch: chatTransport.fetch,
+  fetch: siwcTransport?.fetch ?? chatTransport.fetch,
 })
 const prices = model.cost
 const billing = {
@@ -79,7 +91,7 @@ const server = Bun.serve({
   error() { return gatewayError(new GatewayError(502, 'gateway_request_failed')) },
   async fetch(request): Promise<Response> {
     const path = new URL(request.url).pathname
-    if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, gateway_session_id: gatewaySessionId, model: selector, billing,
+    if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, gateway_session_id: gatewaySessionId, model: selector, billing, ...mainEvidence,
       chat_transport: CHAT_TRANSPORT_POLICY,
       decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }, { headers: { 'cache-control': 'no-store' } })
     const denied = guardRequest(request, expectedAuthorization)
@@ -95,16 +107,22 @@ const server = Bun.serve({
     let body: any
     try { body = await readJsonBody(request) } catch (error) { return gatewayError(error) }
     if (body?.model !== selector || !Array.isArray(body.messages)) return gatewayError(new GatewayError(400, 'invalid_chat_request'))
+    if (useSiwc) {
+      try { prepareSiwcChat(body, `${gatewaySessionId}:${safeId(request.headers.get('x-dsh-session-id')) ?? gatewaySessionId}`) }
+      catch (error) { return gatewayError(error) }
+    }
     const id = randomUUID()
     const started = Date.now()
     const controller = new AbortController()
     const attempt = createChatAttempt(controller)
+    const wire = useSiwc ? createSiwcWireReceipt() : undefined
     active.add(controller)
     const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(300_000)])
     const attribution = requestAttribution(request.headers)
     const images = (body.messages ?? []).flatMap((message: any) => Array.isArray(message?.content) ? message.content : [])
       .filter((block: any) => block?.type === 'image_url').length
-    record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true, attribution })
+    record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true,
+      ...(useSiwc ? { main_reasoning_effort: SIWC_REASONING_EFFORT, main_auth_provider: SIWC_POLICY.credential_namespace } : {}), attribution })
     let usage: any = null
     let responseId: string | null = null
     let toolDeltas = 0
@@ -114,9 +132,11 @@ const server = Bun.serve({
     const finish = (status: string, httpStatus: number) => {
       if (finished) return
       finished = true
+      if (wire && status === 'completed' && wire.response_status !== 'completed') status = 'incomplete-stream'
+      if (wire && status !== 'completed') recordSiwcFailure(wire)
       active.delete(controller)
       record({ type: 'result', id, response_id: responseId, status, http_status: httpStatus,
-        transport: attempt.snapshot(),
+        transport: attempt.snapshot(), ...(wire ? { wire } : {}),
         elapsed_ms: Date.now() - started, first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
         first_tool_delta_ms: firstToolDeltaAt === null ? null : firstToolDeltaAt - started,
         tool_argument_deltas: toolDeltas, usage, usage_source: usage === null ? null : 'omp-provider-response',
@@ -135,10 +155,12 @@ const server = Bun.serve({
     try {
       // Request usage; do not synthesize or zero-fill counters if upstream omits them.
       if (body.stream === true) body.stream_options = { ...body.stream_options, include_usage: true }
-      const upstream = await chatTransport.run(attempt, () => router.route(new Request(request.url, {
+      const routeChat = () => router.route(new Request(request.url, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body), signal,
-      }), 'local-dsh'))
+      }), 'local-dsh')
+      const upstream = siwcTransport && wire ? await siwcTransport.run(attempt, wire, routeChat) :
+        await chatTransport.run(attempt, routeChat)
       if (attempt.retryBlocked()) {
         await upstream.body?.cancel().catch(() => {})
         finish('retry-blocked', 502)
@@ -155,7 +177,8 @@ const server = Bun.serve({
       if (!upstream.body) { finish('empty-response', upstream.status); return gatewayError(new GatewayError(502, 'chat_empty_response'), id) }
       if (!upstream.headers.get('content-type')?.includes('text/event-stream')) {
         const value = await readJsonBody(upstream)
-        if (!value || typeof value !== 'object' || 'error' in value) {
+        if (!value || typeof value !== 'object' || 'error' in value || (wire && wire.response_status !== 'completed')) {
+          if (wire) recordSiwcFailure(wire, value && typeof value === 'object' && 'error' in value ? value.error : undefined)
           finish('provider-error', 502)
           return gatewayError(new GatewayError(502, 'chat_upstream_failed'), id)
         }
@@ -167,7 +190,7 @@ const server = Bun.serve({
       let doneSeen = false
       let errorSeen = false
       headers.delete('content-length')
-      const reader = upstream.body.pipeThrough(cleanChatErrors()).pipeThrough(chatUsageStream((value: any) => {
+      const reader = upstream.body.pipeThrough(cleanChatErrors(wire ? code => recordSiwcFailure(wire, { code }) : undefined)).pipeThrough(chatUsageStream((value: any) => {
         errorSeen ||= value.error != null
         observe(value)
       }, () => { doneSeen = true })).getReader()
@@ -180,7 +203,8 @@ const server = Bun.serve({
         onCancel() { controller.abort() },
       })
       return new Response(stream, { status: upstream.status, headers })
-    } catch {
+    } catch (error) {
+      if (wire) recordSiwcFailure(wire, error)
       if (attempt.retryBlocked()) {
         finish('retry-blocked', 502)
         return gatewayError(new GatewayError(502, 'chat_retry_blocked'), id)
@@ -190,7 +214,7 @@ const server = Bun.serve({
     }
   },
 })
-const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, gateway_session_id: gatewaySessionId, model: selector,
+const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, gateway_session_id: gatewaySessionId, model: selector, ...mainEvidence,
   token_file: tokenFile, pid: process.pid, directory, ledger: join(directory, 'requests.jsonl'),
   chat_transport: CHAT_TRANSPORT_POLICY,
   omp_version: '19.2.0', input: model.input, context_window: model.contextWindow, max_tokens: model.maxTokens, billing,

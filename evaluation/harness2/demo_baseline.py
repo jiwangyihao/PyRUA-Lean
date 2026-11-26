@@ -48,10 +48,14 @@ def run(args):
     if gpu_uuid != args.gpu_uuid:
         raise ValueError('Wrong GPU')
     ready = json.loads(args.gateway.read_bytes())
+    model = ready['model']
+    effort = ready.get('main_reasoning_effort', args.effort)
     url = urlsplit(ready['base_url'])
     if (url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port or url.path != '/v1'
-            or url.query or url.fragment or url.username or url.password or ready['model'] != args.model):
+            or url.query or url.fragment or url.username or url.password or model != args.model):
         raise ValueError('Wrong gateway or model')
+    if effort != args.effort:
+        raise ValueError('Wrong gateway reasoning effort')
     key = Path(ready['token_file'])
     if key.is_symlink() or key.stat().st_mode & 0o077:
         raise ValueError('Insecure local gateway capability')
@@ -67,7 +71,7 @@ def run(args):
               'node': socket.gethostname(), 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
               'task': args.task, 'seed': args.seed, 'arm': 'original-1.0/cells', 'no_vla': True,
               'revision': commit, 'source_module_sha256': digest(Path(play.__file__)),
-              'model': args.model, 'reasoning_effort': args.effort, 'gpu_uuid': gpu_uuid,
+              'model': model, 'reasoning_effort': effort, 'gpu_uuid': gpu_uuid,
               'max_programs': args.turns, 'max_turns': args.turns, 'budget_s': args.budget_s,
               'gateway_session': ready['gateway_session_id'], 'started_unix_ns': time.time_ns(),
               'started_monotonic_ns': time.monotonic_ns()}
@@ -83,11 +87,11 @@ def run(args):
 
         def post(endpoint, body, timeout):
             nonlocal requests, terminal
-            if (endpoint != ready['base_url']+'/chat/completions' or body.get('model') != args.model
-                    or body.get('reasoning_effort') != args.effort or terminal is not None):
+            if (endpoint != ready['base_url']+'/chat/completions' or body.get('model') != model
+                    or body.get('reasoning_effort') != effort or terminal is not None):
                 raise StopTake('Unexpected or repeated request after terminal transport event')
             requests += 1
-            event('main_request_start', request=requests)
+            event('main_request_start', request=requests, model=model, reasoning_effort=effort)
             try:
                 response = client.post(endpoint, json=body, timeout=timeout)
             except httpx.RequestError as exc:
@@ -108,12 +112,12 @@ def run(args):
                   http_status=response.status_code, usage=payload.get('usage'))
             return response.status_code, payload
 
-        result = play.play_episode(cell, episode, arm='cells', model=args.model, reasoning_effort=args.effort,
+        result = play.play_episode(cell, episode, arm='cells', model=model, reasoning_effort=effort,
             runtime='openai', budget_s=args.budget_s, max_turns=args.turns, max_programs=args.turns,
             max_attempts=1, primitives='no-vla', robot='robocasa', rpent_root=str(args.rpent),
             base_url=ready['base_url'], boot_options={'env_only': True, 'memory_dir': str(memory),
             'robocasa_assets_path': str(args.assets)}, openai_options={'transport': post, 'retries': 0,
-            'extra_body': {'reasoning_effort': args.effort}, 'max_tokens': None,
+            'extra_body': {'reasoning_effort': effort}, 'max_tokens': None,
             'request_timeout_s': args.request_timeout_s})
     passed = (terminal is None and result.get('status') == 'completed' and result.get('environment_success') is True
               and (result.get('stateful_calls') or 0) > 0 and not result.get('generation', {}).get('errors'))

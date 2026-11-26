@@ -1,5 +1,7 @@
 # OMP supplies only the LLM transport. The official DSH parent/fork/tool loop is unchanged.
 # Set PYRUALEAN_MODEL_BASE_URL from the gateway's private ready.json.
+# Bind PYRUALEAN_MODEL_SELECTOR and optional PYRUALEAN_MODEL_REASONING_EFFORT from ready.json.
+# A ready-bound effort is the only offered level, including for child/prewriter requests.
 # Load PYRUALEAN_MODEL_API_KEY from ready.json's token_file; never log the local bearer.
 # Set PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS=1 when the episode overlay supplies credentials-local.
 # Optional PYRUALEAN_MODEL_EPISODE labels the ledger; DSH fork session IDs are automatic.
@@ -24,7 +26,7 @@
             apiKeyEnv: PYRUALEAN_MODEL_API_KEY
             baseURL: !!js process.env.PYRUALEAN_MODEL_BASE_URL
             defaultInput: [text, image]
-            reasoning: low
+            reasoning: !!js process.env.PYRUALEAN_MODEL_REASONING_EFFORT || 'low'
             timeoutMs: 300000
             streamIdleTimeoutMs: 300000
             compat:
@@ -34,12 +36,11 @@
               supportsStore: false
               maxTokensField: max_completion_tokens
             models:
-              - id: openai-codex/gpt-6-astra
+              - id: !!js process.env.PYRUALEAN_MODEL_SELECTOR || 'openai-codex/gpt-6-astra'
                 name: GPT-6 Astra via local OMP subscription
                 input: [text, image]
                 contextWindow: 922000
-                reasoningEfforts:
-                  low: low
-                  medium: medium
-                  high: high
-                  xhigh: xhigh
+                reasoningEfforts: !!js >
+                  process.env.PYRUALEAN_MODEL_REASONING_EFFORT
+                  ? { [process.env.PYRUALEAN_MODEL_REASONING_EFFORT]: process.env.PYRUALEAN_MODEL_REASONING_EFFORT }
+                  : { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' }

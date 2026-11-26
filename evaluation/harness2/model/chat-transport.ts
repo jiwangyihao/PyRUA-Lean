@@ -23,6 +23,8 @@ export interface ChatTransportReceipt {
 
 export interface ChatAttempt {
   retryBlocked: () => boolean
+  blockRetry: () => never
+  hasDispatched: () => boolean
   snapshot: () => ChatTransportReceipt
   dispatch: (implementation: FetchImpl, ...args: Parameters<FetchImpl>) => Promise<Response>
 }
@@ -31,19 +33,22 @@ export function createChatAttempt(controller: AbortController): ChatAttempt {
   let dispatched = 0, blocked = 0
   let firstHttpStatus: number | null = null
   let firstOutcome: 'not_dispatched' | 'pending' | 'response' | 'transport_error' = 'not_dispatched'
+  const blockRetry = (): never => {
+    blocked++
+    const error = new Error('chat_retry_blocked')
+    controller.abort(error)
+    throw error
+  }
   return {
     retryBlocked: () => blocked > 0,
+    blockRetry,
+    hasDispatched: () => dispatched > 0,
     snapshot: () => ({ ...CHAT_TRANSPORT_POLICY, dispatched_attempts: dispatched, blocked_retries: blocked,
       automatic_retries: 0, first_attempt_outcome: firstOutcome, first_http_status: firstHttpStatus,
       // A 200 before replay does not disclose why the provider/SDK abandoned it.
       upstream_failure_cause: null }),
     async dispatch(implementation: FetchImpl, input: Parameters<FetchImpl>[0], init?: Parameters<FetchImpl>[1]) {
-      if (dispatched) {
-        blocked++
-        const error = new Error('chat_retry_blocked')
-        controller.abort(error)
-        throw error
-      }
+      if (dispatched) blockRetry()
       if (controller.signal.aborted) throw new Error('chat_request_aborted')
       dispatched++
       firstOutcome = 'pending'

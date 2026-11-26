@@ -255,6 +255,9 @@ def run(args):
         if (endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1' or not endpoint.port
                 or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or endpoint.path != '/v1'):
             raise ValueError('Harness requires an authenticated loopback model gateway')
+        model = gateway["model"]
+        effort = gateway.get("main_reasoning_effort", "low")
+        record.update(model=model, main_reasoning_effort=effort)
         decisions = args.monitor != 'none' and args.system1_backend == 'openai-decisions'
         if decisions and (gateway.get('decisions_url') != gateway['base_url'] + '/decisions'
                           or not gateway.get('decisions_auth_provider')):
@@ -362,21 +365,25 @@ def run(args):
                    PYRUALEAN_ROBOT_TOKEN=robot_token,
                    PYRUALEAN_DSH_PTC_VARIANT=args.variant, PYRUALEAN_MODEL_API_KEY=token,
                    PYRUALEAN_MODEL_BASE_URL=gateway["base_url"],
+                   PYRUALEAN_MODEL_SELECTOR=model,
                    PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS="1",
                    PYRUALEAN_MODEL_EPISODE=args.episode,
                    PYRUALEAN_BENCH_TRACE=str(out / "trace.jsonl"),
                    PATH=str(args.node.parent)+":"+env.get("PATH", ""))
+        if "main_reasoning_effort" in gateway:
+            env.update(PYRUALEAN_MODEL_REASONING_EFFORT=effort,
+                       DSH_CODE_EVOLUTION_SUBAGENT_REASONING=effort)
         if decisions:
             env.update(DSH_PTC_SYSTEM1_BACKEND='openai-decisions', PYRUALEAN_DECISIONS_URL=gateway['decisions_url'])
         env.update(DSH_PTC_SYSTEM1_PROVIDER="omp-codex",
-                   DSH_PTC_SYSTEM1_MODEL="openai-codex/gpt-6-astra",
+                   DSH_PTC_SYSTEM1_MODEL=model,
                    DSH_PTC_SYSTEM1_OBSERVATION="text" if args.monitor == "text" else "vision",
                    DSH_PTC_SYSTEM1_ADMISSION="1" if args.monitor == "admission" else "0",
-                   DSH_PTC_SYSTEM1_REASONING="low",
+                   DSH_PTC_SYSTEM1_REASONING=effort,
                    DSH_CODE_EVOLUTION_LANGUAGE="python" if args.variant == "reg-py-json" else "typescript",
                    DSH_CODE_EVOLUTION_REPO_DIR=str((args.code_repo or controls / "code-repo").resolve()),
                    DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER="omp-codex",
-                   DSH_CODE_EVOLUTION_SUBAGENT_MODEL="openai-codex/gpt-6-astra",
+                   DSH_CODE_EVOLUTION_SUBAGENT_MODEL=model,
                    DSH_CODE_EVOLUTION_STREAMING="0" if args.evolution == "full" else "1",
                    DSH_CODE_EVOLUTION_LEGACY_BARRIERS="1" if args.evolution == "full" else "0")
         if candidate_wait is not None:
@@ -393,13 +400,14 @@ def run(args):
         } if repository.exists() else {}
         record["usage_before"] = sorted(path.name for path in (repository / ".evolution-audit").glob("usage-*.json"))
         command = [str(args.node), str(args.launch), "--ready-file", str(controls / "ready.json"),
-                   "--provider", "omp-codex", "--model", "openai-codex/gpt-6-astra",
-                   "--reasoning", "low", "--out", str(controls / "host-result.json"),
+                   "--provider", "omp-codex", "--model", model,
+                   "--reasoning", effort, "--out", str(controls / "host-result.json"),
                    "--home", str(controls / "dsh-home")]
         for patch in [Path(__file__).with_name("trace.patch.yml"), *args.patch]:
             command.extend(["--patch", str(patch.resolve())])
         save(out / "command.json", {"argv": command, "cwd": str(workspace),
-                                    "environment_keys": sorted(env), "model": "openai-codex/gpt-6-astra",
+                                    "environment_keys": sorted(env), "model": model,
+                                    "main_reasoning_effort": effort,
                                     **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {}),
                                     **({"stereo_observation": True,
                                         "snapshot_cameras": ["agentview", "wrist", "agentview_right"]} if stereo else {})})
