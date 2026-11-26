@@ -12,8 +12,8 @@ import pytest
 
 from mechanism import EXAMPLES, PUBLISH_SCRIPT, VARIANTS, controlled_prompt
 from round2_evolution import (
-    MODEL, evaluate_gates, fork_metrics, fresh_output, interval_union, make_plan,
-    observed_schema, parse_sse, schema_trace_provenance, strict_json, usage_metrics,
+    MODEL, CHAT_TRANSPORT_POLICY, apply_transport_receipt, chat_transport_receipt, evaluate_gates, fork_metrics, fresh_output, interval_union, make_plan,
+    observed_schema, parse_sse, schema_trace_provenance, single_attempt_completed, stream_attempt_counts, strict_json, usage_metrics,
 )
 
 
@@ -208,8 +208,10 @@ def test_malformed_arguments_are_not_repaired(arguments):
 def test_missing_terminator_and_token_limit_are_not_model_success():
     assert parse_sse(sse_tool(done=False), time.monotonic() + 30)["outcome"] == "incomplete_or_non_tool_response"
     assert parse_sse(sse_tool(finish="length"), time.monotonic() + 30)["outcome"] == "incomplete_or_non_tool_response"
-    with pytest.raises(TimeoutError):
-        parse_sse(sse_tool(), time.monotonic() - 1)
+    expired = parse_sse(sse_tool(), time.monotonic() - 1)
+    assert expired["outcome"] == "transport_or_stream_error"
+    assert expired["error_class"] == "TimeoutError"
+    assert expired["arguments"] is None
     with pytest.raises(ValueError):
         strict_json('{"value": NaN}')
 
@@ -308,6 +310,112 @@ def test_malformed_sse_and_late_deltas_do_not_masquerade_as_provider_errors():
     assert result["arguments"] is None
 
 
+def test_blocked_replay_retains_first_argument_fingerprint_without_provider_refusal():
+    partial = '{"code":"return 1","description":"Incomplete"' + " " * 255
+    stream = sse_events(dict(choices=[dict(index=0, delta=dict(tool_calls=[
+        dict(index=0, id="abandoned", function=dict(name="run_code", arguments=partial))]))]),
+        dict(error=dict(code="chat_retry_blocked", message="PRIVATE_DETAIL")))
+    result = parse_sse(stream, time.monotonic() + 30)
+    assert result["outcome"] == "transport_replay_blocked"
+    assert result["failure_code"] == "chat_retry_blocked"
+    assert result["blocked_replay_count"] == 1
+    assert result["provider_error_count"] == 0
+    assert result["refusal"] is False
+    assert result["sse_done"] is False
+    assert result["arguments_sha256"] == hashlib.sha256(partial.encode()).hexdigest()
+    assert result["arguments_json_valid"] is False
+    assert result["arguments"] is None
+    assert "PRIVATE_DETAIL" not in json.dumps(result)
+
+
+def test_disconnect_keeps_partial_evidence_and_never_credits_complete_json():
+    def disconnected():
+        yield from sse_tool(done=False)
+        raise ConnectionError("PRIVATE_DETAIL")
+    result = parse_sse(disconnected(), time.monotonic() + 30)
+    assert result["outcome"] == "transport_or_stream_error"
+    assert result["error_class"] == "ConnectionError"
+    assert result["arguments_json_valid"] is True
+    assert result["argument_bytes"] > 0
+    assert result["tool_argument_deltas"] == 2
+    assert result["arguments"] is None
+    assert "PRIVATE_DETAIL" not in json.dumps(result)
+
+
+def completed_transport():
+    return dict(observed=True, **CHAT_TRANSPORT_POLICY, dispatched_attempts=1, automatic_retries=0,
+                blocked_retries=0, first_attempt_outcome="response", first_http_status=200, status="completed")
+
+
+def test_transport_receipt_requires_identity_join_and_keeps_blocked_attempts(tmp_path):
+    ledger = tmp_path / "requests.jsonl"
+    gateway = dict(ledger=str(ledger))
+    request = dict(type="request", id="request1", model=MODEL, stream=True,
+                   attribution={"x-pyrua-request-id": "episode1"})
+    transport = completed_transport()
+    result = dict(type="result", id="request1", status="completed", transport=transport)
+    def persist(rows):
+        ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    persist([request, result])
+    receipt = chat_transport_receipt(gateway, "request1", "episode1")
+    assert single_attempt_completed(receipt)
+    assert receipt["result_sha256"]
+    for request_id, episode in [(None, "episode1"), ("request2", "episode1"), ("request1", "episode2")]:
+        unknown = chat_transport_receipt(gateway, request_id, episode)
+        assert unknown["automatic_retries"] is None
+        assert not single_attempt_completed(unknown)
+    result["status"] = "retry-blocked"
+    transport["blocked_retries"] = 1
+    transport["first_http_status"] = 429
+    persist([request, result])
+    blocked = chat_transport_receipt(gateway, "request1", "episode1")
+    assert blocked["observed"] is True
+    assert blocked["blocked_retries"] == 1
+    assert blocked["automatic_retries"] == 0
+    assert blocked["first_http_status"] == 429
+    assert blocked["upstream_failure_cause"] is None
+    assert not single_attempt_completed(blocked)
+    for rows in ([request], [request, result, result], [request, dict(result, transport={})]):
+        persist(rows)
+        unknown = chat_transport_receipt(gateway, "request1", "episode1")
+        assert unknown["automatic_retries"] is None
+        assert not single_attempt_completed(unknown)
+
+
+@pytest.mark.parametrize("wire_outcome,counter", [
+    ("provider_stream_error", "provider_stream_errors"),
+    ("stream_protocol_error", "stream_protocol_errors"),
+    ("malformed_arguments", "malformed_arguments"),
+])
+def test_blocked_retry_cannot_erase_prior_wire_fault_or_counter(tmp_path, wire_outcome, counter):
+    streams = {
+        "provider_stream_error": sse_events(dict(error=dict(message="PRIVATE_PROVIDER_DETAIL"))),
+        "stream_protocol_error": [b'data: {invalid-json}\n', b'\n'],
+        "malformed_arguments": sse_tool('{"code":"return 1","description":"Incomplete"'),
+    }
+    record = parse_sse(streams[wire_outcome], time.monotonic() + 30)
+    record.pop("arguments")
+    assert record["outcome"] == wire_outcome
+    ledger = tmp_path / "requests.jsonl"
+    request = dict(type="request", id="request1", model=MODEL, stream=True,
+                   attribution={"x-pyrua-request-id": "episode1"})
+    result = dict(type="result", id="request1", status="retry-blocked",
+                  transport=dict(completed_transport(), blocked_retries=1))
+    ledger.write_text(json.dumps(request) + "\n" + json.dumps(result) + "\n")
+    transport = chat_transport_receipt(dict(ledger=str(ledger)), "request1", "episode1")
+    apply_transport_receipt(record, transport)
+    assert record["outcome"] == "transport_replay_blocked"
+    assert record["wire_outcome"] == wire_outcome
+    assert record["transport_verdict"] == "replay_blocked"
+    assert record["transport"]["blocked_retries"] == 1
+    summary = stream_attempt_counts([record])
+    assert summary[counter] == 1
+    assert summary["wire_outcomes"] == {wire_outcome: 1}
+    assert summary["complete_valid_calls"] == 0
+    assert summary["passed"] is False
+    assert "PRIVATE_PROVIDER_DETAIL" not in json.dumps(record)
+
+
 def write_schema_trace(path, *, variant="reg-ts", evolution="none", parameters=None):
     if parameters is None:
         parameters = dict(type="object", properties={"code": {"type": "string"}, "description": {"type": "string"}},
@@ -361,7 +469,8 @@ def complete_gate_rows():
 def complete_stream_report():
     return dict(schema="pyrualean-round2-t2-stream-v1", passed=True, executed_generated_code=False, automatic_retries=0,
         attempts=[dict(index=index + 1, variant=variant, outcome="complete_valid_tool_call", sse_done=True,
-                       schema_valid=True, syntax_valid=True, finish_reason="tool_calls", executed=False)
+                       schema_valid=True, syntax_valid=True, finish_reason="tool_calls", executed=False,
+                       transport=completed_transport())
                   for index, variant in enumerate(list(VARIANTS) * 5)])
 
 
@@ -388,6 +497,15 @@ def test_claimed_smoke_pass_cannot_hide_a_failed_attempt():
     smoke["attempts"][2]["outcome"] = "http_error"
     result = evaluate_gates(complete_gate_rows(), smoke)
     assert result["gates"]["stream_json/10_sequential_actual_calls"] is False
+
+
+@pytest.mark.parametrize("transport", [None, {}, dict(automatic_retries=0),
+                                     dict(completed_transport(), blocked_retries=1),
+                                     dict(completed_transport(), observed=False)])
+def test_claimed_smoke_pass_cannot_hide_unknown_or_blocked_native_replay(transport):
+    smoke = complete_stream_report()
+    smoke["attempts"][0]["transport"] = transport
+    assert evaluate_gates(complete_gate_rows(), smoke)["gates"]["stream_json/10_sequential_actual_calls"] is False
 
 
 def test_new_output_paths_refuse_repository_or_existing_root(tmp_path):

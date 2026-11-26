@@ -6,6 +6,10 @@ Launch only after Main releases Stage A and stages the bound artifacts::
       --simulator-url URL --bridge-token-file CAPABILITY --gateway-ready READY.json \
       --packages PACKAGES --node NODE --model-patch MODEL.patch.yml --out NEW_ROOT
 
+Add --admission-only to preregister one independent TS/Python admission pair with
+the same prompts, budgets, authorization and gates, without repeating the other
+cases. Always use a new output root; prior cohorts remain unchanged.
+
 After collecting the owned bridge ledger locally, without contacting a simulator::
 
     python evaluation/harness2/round2_system1.py summarize --root NEW_ROOT \
@@ -642,10 +646,11 @@ def run(args):
     gateway_paths = args.gateway_ledger or [Path(gateway["ledger"])]
     episode_script = Path(__file__).with_name("episode.py").resolve()
     variants = args.variant or list(VARIANTS)
+    cases = ("admission",) if args.admission_only else CASES
     attempts = []
     label = (re.sub(r"[^A-Za-z0-9_-]", "-", out.name)[:32] or "t1-round2") + "-" + hashlib.sha256(str(out).encode()).hexdigest()[:8]
     for variant in variants:
-        for case in CASES:
+        for case in cases:
             index = len(attempts) + 1
             directory = f"{index:02d}-{case}-{variant}"
             prompt = case_prompt(case)
@@ -654,7 +659,7 @@ def run(args):
                              "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()})
     write_json(out / "preregistered.json", {"schema": SCHEMA, "task": "PrepareCoffee", "seed": args.seed,
                "budget_s": args.budget_s, "max_env_steps": args.max_env_steps, "max_main_turns": 40, "max_executions": 40, "no_vla": True,
-               "automatic_retries": 0, "attempts": attempts, "authorization": authorization,
+               "automatic_retries": 0, "cases": list(cases), "attempts": attempts, "authorization": authorization,
                "driver_sha256": sha256_file(Path(__file__)), "episode_sha256": sha256_file(episode_script),
                "model_patch_sha256": sha256_file(args.model_patch), "packages": str(args.packages.resolve()),
                "physical_contract": {"open_min_m": OPENING_MIN, "closed_max_m": CLOSED_MAX, "pose_tolerance_m": POSE_TOLERANCE_M, "action_steps": ACTION_STEPS},
@@ -699,6 +704,7 @@ def main(argv=None):
         launch.add_argument("--" + name, type=Path, required=True)
     launch.add_argument("--simulator-url", required=True)
     launch.add_argument("--variant", choices=VARIANTS, action="append", help="Default: both languages, TS then Python")
+    launch.add_argument("--admission-only", action="store_true", help="Preregister one independent admission pair in both languages; omit --variant")
     launch.add_argument("--seed", type=int, default=1)
     launch.add_argument("--budget-s", type=float, default=180)
     launch.add_argument("--max-env-steps", type=int, default=1200)
@@ -711,6 +717,8 @@ def main(argv=None):
     audit.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run":
+        if args.admission_only and args.variant:
+            parser.error("An admission-only pair requires both default variants; omit --variant")
         if not number(args.budget_s) or args.budget_s <= 0 or args.max_env_steps < ACTION_STEPS * 3:
             parser.error("Require a positive finite wall budget and >=240 environment steps")
         if args.variant and len(set(args.variant)) != len(args.variant):

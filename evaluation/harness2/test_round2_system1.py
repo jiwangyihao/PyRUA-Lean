@@ -122,6 +122,74 @@ def test_authorization_precedes_mkdir_and_dispatch(tmp_path, monkeypatch):
     assert not args.out.exists()
 
 
+@pytest.mark.parametrize("admission_only", [False, True])
+def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_path, monkeypatch, admission_only):
+    out = tmp_path / "independent"
+    ready = tmp_path / "ready.json"
+    ready.write_text(json.dumps({"ledger": str(tmp_path / "requests.jsonl")}), encoding="utf-8")
+    model_patch = tmp_path / "model.patch.yml"
+    model_patch.write_text("[]\n", encoding="utf-8")
+    authorized = []
+    launches = []
+    cases = ("admission",) if admission_only else DRIVER.CASES
+    expected = [(variant, case) for variant in DRIVER.VARIANTS for case in cases]
+
+    def authorize(path, **kwargs):
+        assert not out.exists()
+        authorized.append(path)
+        return {"schema": "pyrualean-round2-stage-b-v1"}
+
+    def launch(command, **kwargs):
+        assert len(authorized) == 1
+        manifest = json.loads((out / "preregistered.json").read_text())
+        assert [(item["variant"], item["case"]) for item in manifest["attempts"]] == expected
+        assert manifest["cases"] == list(cases)
+        assert manifest["automatic_retries"] == 0
+        assert manifest["budget_s"] == 180
+        assert manifest["max_env_steps"] == 1200
+        assert manifest["max_main_turns"] == manifest["max_executions"] == 40
+        assert manifest["no_vla"] is True
+        assert manifest["stage_c_authorized"] is False
+        spec = manifest["attempts"][len(launches)]
+        assert spec["prompt"] == DRIVER.case_prompt(spec["case"])
+        assert command[command.index("--extra-prompt") + 1] == spec["prompt"]
+        assert command[command.index("--monitor") + 1] == spec["monitor"]
+        assert command[command.index("--budget-s") + 1] == "180"
+        assert command[command.index("--max-env-steps") + 1] == "1200"
+        assert command[command.index("--evolution") + 1] == "none"
+        assert kwargs["check"] is False
+        launches.append(command)
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setitem(sys.modules, "round2_gate", SimpleNamespace(require_stage_b=authorize))
+    monkeypatch.setattr(DRIVER.subprocess, "run", launch)
+    argv = ["run", "--authorization", str(tmp_path / "authorization.json"),
+            "--bridge-token-file", str(tmp_path / "unused-capability"), "--gateway-ready", str(ready),
+            "--packages", str(tmp_path / "packages"), "--node", str(tmp_path / "node"),
+            "--model-patch", str(model_patch), "--out", str(out), "--simulator-url", "http://127.0.0.1:1"]
+    if admission_only:
+        argv.append("--admission-only")
+    assert DRIVER.main(argv) == 1
+    assert len(launches) == len(expected)
+    journal = [json.loads(line) for line in (out / "attempts.jsonl").read_text().splitlines()]
+    assert [item["event"] for item in journal] == ["start", "end"] * len(expected)
+    assert [item["exit_code"] for item in journal if item["event"] == "end"] == [7] * len(expected)
+    summary = json.loads((out / "summary.json").read_text())
+    assert [(item["variant"], item["case"]) for item in summary["attempts"]] == expected
+    assert summary["all_observed_gates_pass"] is False
+    assert summary["stage_c_authorized"] is False
+
+
+def test_admission_only_cannot_select_one_language(tmp_path, monkeypatch):
+    monkeypatch.setattr(DRIVER, "run", lambda args: pytest.fail("Invalid pair reached authorization or launch"))
+    argv = ["run", "--admission-only", "--variant", "reg-ts", "--simulator-url", "http://127.0.0.1:1"]
+    for name in ("authorization", "bridge-token-file", "gateway-ready", "packages", "node", "model-patch", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    with pytest.raises(SystemExit) as error:
+        DRIVER.main(argv)
+    assert error.value.code == 2
+
+
 def test_missing_physical_evidence_cannot_pass_monitor_accuracy(tmp_path):
     spec = {"directory": "normal", "episode": "fresh-normal", "case": "normal", "variant": "reg-ts"}
     report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])

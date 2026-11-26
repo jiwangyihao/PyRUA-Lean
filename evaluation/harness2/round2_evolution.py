@@ -44,6 +44,8 @@ WAIT_REDUCTION_MS = 250
 WAIT_REDUCTION_FRACTION = 0.10
 MAX_ARGUMENT_BYTES = 256 * 1024
 REPORT_SCHEMA = "pyrualean-round2-t2-gates-v1"
+CHAT_TRANSPORT_POLICY = dict(schema="pyrualean-chat-transport-v1", protocol="sse", max_dispatches=1,
+                             retry_policy="block_before_dispatch")
 
 
 def sha256(path: Path) -> str:
@@ -466,6 +468,7 @@ def evaluate_gates(rows: list[dict], stream_report: dict | None) -> dict:
         and all(row.get("outcome") == "complete_valid_tool_call" and row.get("sse_done") is True
                 and row.get("schema_valid") is True and row.get("syntax_valid") is True
                 and row.get("finish_reason") == "tool_calls" and row.get("executed") is False
+                and single_attempt_completed(row.get("transport"))
                 and row.get("index") == index + 1 for index, row in enumerate(attempts)))
     return dict(gates=gates, passed=all(gates.values()), comparisons=comparisons,
                 stage_c_authorized=False, scope="T2 only; Main must verify T1 gates and Stage-C benchmark eligibility separately")
@@ -603,16 +606,85 @@ def strict_json(text: str):
 class StreamProtocolError(ValueError):
     """Fixed diagnostic code only; never attach an upstream body or message."""
 
+def chat_transport_receipt(gateway: dict, request_id: str | None, episode: str) -> dict:
+    """Join the private ledger by exact request identity; never infer zero retries."""
+    unknown = dict(observed=False, automatic_retries=None, blocked_retries=None, dispatched_attempts=None)
+    if not request_id or not isinstance(gateway.get("ledger"), str):
+        return unknown
+    try:
+        rows = [row for row in jsonl(Path(gateway["ledger"])) if row.get("id") == request_id]
+    except (OSError, ValueError):
+        return unknown
+    requests = [row for row in rows if row.get("type") == "request"]
+    results = [row for row in rows if row.get("type") == "result"]
+    if len(requests) != 1 or len(results) != 1:
+        return unknown
+    request, result = requests[0], results[0]
+    if (request.get("model") != MODEL or request.get("stream") is not True
+            or request.get("attribution", {}).get("x-pyrua-request-id") != episode):
+        return unknown
+    transport = result.get("transport")
+    if not isinstance(transport, dict) or any(transport.get(key) != value for key, value in CHAT_TRANSPORT_POLICY.items()):
+        return unknown
+    counts = {key: transport.get(key) for key in ("automatic_retries", "blocked_retries", "dispatched_attempts")}
+    if any(type(value) is not int or value < 0 for value in counts.values()):
+        return unknown
+    if counts["dispatched_attempts"] > 1 or counts["automatic_retries"] != 0:
+        return unknown
+    status = result.get("status")
+    outcome, http_status = transport.get("first_attempt_outcome"), transport.get("first_http_status")
+    if (status not in {"completed", "provider-error", "empty-response", "incomplete-stream", "retry-blocked",
+                       "aborted", "stream-error", "cancelled", "gateway-error"}
+            or outcome not in {"not_dispatched", "pending", "response", "transport_error"}
+            or (http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599))):
+        return unknown
+    return dict(observed=True, **CHAT_TRANSPORT_POLICY, **counts, status=status,
+                first_attempt_outcome=outcome, first_http_status=http_status,
+                upstream_failure_cause=None, result_sha256=digest_json(result))
+
+
+def single_attempt_completed(receipt) -> bool:
+    return bool(isinstance(receipt, dict) and receipt.get("observed") is True
+                and all(receipt.get(key) == value for key, value in CHAT_TRANSPORT_POLICY.items())
+                and receipt.get("dispatched_attempts") == 1 and receipt.get("automatic_retries") == 0
+                and receipt.get("blocked_retries") == 0 and receipt.get("status") == "completed"
+                and receipt.get("first_attempt_outcome") == "response" and receipt.get("first_http_status") == 200)
+
+
+def apply_transport_receipt(record: dict, transport: dict) -> None:
+    # Transport can invalidate success, but must not erase an earlier wire fault.
+    record["wire_outcome"] = record["outcome"]
+    record["transport"] = transport
+    if transport.get("blocked_retries"):
+        record["transport_verdict"] = "replay_blocked"
+        record["outcome"] = "transport_replay_blocked"
+    elif single_attempt_completed(transport):
+        record["transport_verdict"] = "single_attempt_completed"
+    else:
+        record["transport_verdict"] = "single_attempt_failed" if transport.get("observed") else "unverified"
+        if record["wire_outcome"] == "complete_valid_tool_call":
+            record["outcome"] = "transport_integrity_unverified"
+
+
+def stream_attempt_counts(attempts: list[dict]) -> dict:
+    wire = Counter(row["wire_outcome"] for row in attempts)
+    return dict(passed=all(row["outcome"] == "complete_valid_tool_call" for row in attempts),
+                complete_valid_calls=sum(row["outcome"] == "complete_valid_tool_call" for row in attempts),
+                wire_outcomes=dict(wire), malformed_arguments=wire["malformed_arguments"],
+                provider_stream_errors=wire["provider_stream_error"],
+                stream_protocol_errors=wire["stream_protocol_error"])
+
+
 
 def parse_sse(lines, deadline: float) -> dict:
     """Consume SSE; retain argument fingerprints even when the stream fails."""
     calls, finish, usage, response_id = {}, None, None, None
     done, refusal, chunks, pending = False, False, 0, []
-    finish_count, done_count, provider_errors = 0, 0, 0
+    finish_count, done_count, provider_errors, blocked_replays = 0, 0, 0, 0
 
     def consume(data):
         nonlocal done, finish, usage, response_id, refusal, chunks
-        nonlocal finish_count, done_count, provider_errors
+        nonlocal finish_count, done_count, provider_errors, blocked_replays
         if data == "[DONE]":
             done_count += 1
             if done:
@@ -629,6 +701,10 @@ def parse_sse(lines, deadline: float) -> dict:
             raise StreamProtocolError("invalid_sse_envelope")
         chunks += 1
         if value.get("error") is not None:
+            error = value["error"]
+            if isinstance(error, dict) and error.get("code") == "chat_retry_blocked":
+                blocked_replays += 1
+                raise StreamProtocolError("chat_retry_blocked")
             provider_errors += 1
             raise StreamProtocolError("provider_stream_error")
         candidate_id = value.get("id")
@@ -681,6 +757,7 @@ def parse_sse(lines, deadline: float) -> dict:
                     raise StreamProtocolError("argument_bound_exceeded")
 
     failure = None
+    transport_error_class = None
     try:
         for raw in lines:
             if time.monotonic() > deadline:
@@ -703,8 +780,14 @@ def parse_sse(lines, deadline: float) -> dict:
             consume("\n".join(pending))
     except StreamProtocolError as error:
         failure = str(error)
+    except Exception as error:
+        # Preserve the first attempt's partial fingerprint on disconnect/deadline.
+        # The exception's body/message is never evidence-safe.
+        failure = "transport_or_stream_error"
+        transport_error_class = type(error).__name__
     result = dict(sse_done=done, sse_done_count=done_count, finish_reason=finish,
                   finish_reason_count=finish_count, provider_error_count=provider_errors,
+                  blocked_replay_count=blocked_replays,
                   refusal=refusal, chunks=chunks, response_id=response_id, usage=usage,
                   tool_call_count=len(calls), tool_argument_deltas=sum(call["deltas"] for call in calls.values()),
                   argument_boundary="gateway_chat_sse", upstream_sequence_gaps=None)
@@ -725,8 +808,10 @@ def parse_sse(lines, deadline: float) -> dict:
     else:
         args = None
     if failure:
-        return dict(result, outcome="provider_stream_error" if provider_errors else "stream_protocol_error",
-                    failure_code=failure, arguments=None)
+        outcome = ("transport_replay_blocked" if blocked_replays else "provider_stream_error" if provider_errors
+                   else "transport_or_stream_error" if transport_error_class else "stream_protocol_error")
+        return dict(result, outcome=outcome, failure_code=failure, arguments=None,
+                    **({"error_class": transport_error_class} if transport_error_class else {}))
     if not done or finish != "tool_calls" or refusal or len(calls) != 1:
         return dict(result, outcome="incomplete_or_non_tool_response", arguments=None)
     call = calls[0]
@@ -775,6 +860,8 @@ def stream_smoke(args) -> int:
             raise ValueError("Actual baseline/evolution argument schemas differ")
         schemas[variant] = candidate
     gateway = load(args.gateway_ready)
+    if gateway.get("chat_transport") != CHAT_TRANSPORT_POLICY:
+        raise ValueError("Stream check requires a fresh single-attempt SSE chat gateway")
     base = urlsplit(gateway["base_url"])
     if base.scheme != "http" or base.hostname not in {"127.0.0.1", "localhost", "::1"} or base.username or base.password or base.query or base.fragment:
         raise ValueError("Stream check requires the approved authenticated loopback gateway")
@@ -791,7 +878,8 @@ def stream_smoke(args) -> int:
     save(out / "authorization.json", receipt)
     plan = make_plan()["schema_smoke"]
     plan.update(schema="pyrualean-round2-t2-stream-plan-v1", release=release, model=MODEL,
-        automatic_retries=0, authorization_sha256=sha256(args.authorization), gateway_ready_sha256=sha256(args.gateway_ready),
+        driver_automatic_retries=0, chat_transport=CHAT_TRANSPORT_POLICY,
+        authorization_sha256=sha256(args.authorization), gateway_ready_sha256=sha256(args.gateway_ready),
         node_sha256=sha256(args.node), model_patch_sha256=sha256(args.model_patch),
         schema_sources=schema_evidence,
         schemas=schemas, source_sha256=sha256(Path(__file__)), validator_sha256=hashlib.sha256(VALIDATE_SCRIPT.encode()).hexdigest())
@@ -851,22 +939,27 @@ def stream_smoke(args) -> int:
                     record["code_sha256"] = hashlib.sha256(arguments["code"].encode()).hexdigest()
         except HTTPError as error:
             record.update(outcome="http_error", http_status=error.code)
+            request_id = error.headers.get("x-request-id", "")
+            if re.fullmatch(r"[\w.:/-]{1,200}", request_id):
+                record["gateway_request_id"] = request_id
         except Exception as error:
             # Error messages can contain provider bodies. Store class only.
             record.update(outcome="transport_or_stream_error", error_class=type(error).__name__)
+        transport = chat_transport_receipt(gateway, record.get("gateway_request_id"), label)
+        apply_transport_receipt(record, transport)
         record["elapsed_ms"] = (time.monotonic() - started) * 1000
         attempts.append(record)
         save(out / f"attempt-{index + 1:02d}.json", record)
         print(json.dumps({key: record[key] for key in ("index", "variant", "outcome")}), flush=True)
-    result = dict(schema="pyrualean-round2-t2-stream-v1", attempts=attempts, automatic_retries=0,
+    observed_transport = all(row["transport"]["observed"] for row in attempts)
+    result = dict(schema="pyrualean-round2-t2-stream-v1", attempts=attempts, driver_automatic_retries=0,
+        automatic_retries=sum(row["transport"]["automatic_retries"] for row in attempts) if observed_transport else None,
+        blocked_retries=sum(row["transport"]["blocked_retries"] for row in attempts) if observed_transport else None,
+        transport_receipts_complete=observed_transport,
         release_manifest_sha256=args.checksum_sha256, executed_generated_code=False,
-        passed=all(row["outcome"] == "complete_valid_tool_call" for row in attempts),
-        complete_valid_calls=sum(row["outcome"] == "complete_valid_tool_call" for row in attempts),
-        malformed_arguments=sum(row["outcome"] == "malformed_arguments" for row in attempts),
-        provider_stream_errors=sum(row["outcome"] == "provider_stream_error" for row in attempts),
-        stream_protocol_errors=sum(row["outcome"] == "stream_protocol_error" for row in attempts),
+        **stream_attempt_counts(attempts),
         evidence_sha256={path.name: sha256(path) for path in sorted(out.glob("*.json"))},
-        qualification="Ten sequential actual gateway requests (5 TS + 5 Python), fresh independent prompts; no tool execution, task-success claim, fallback, or retry. Only complete SSE + JSON + actual product-schema + language-syntax validation pass. No content/reasoning deltas persisted.")
+        qualification="Ten sequential actual gateway requests (5 TS + 5 Python), fresh independent prompts; no tool execution, task-success claim, fallback, or driver retry. Native replay is blocked before dispatch and fails the call; dispatched and blocked retries come from identity-joined gateway receipts, never assumed zero. Missing receipts remain unknown. Only single-attempt complete SSE + JSON + actual product-schema + language-syntax validation pass. No content/reasoning deltas persisted.")
     save(out / "stream-report.json", result)
     return 0 if result["passed"] else 1
 

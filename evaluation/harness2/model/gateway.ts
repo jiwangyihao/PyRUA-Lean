@@ -13,6 +13,7 @@ import { observedUsage, catalogEquivalentUsd, suppressUnknownUsage, chatUsageStr
 import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
 import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_BODY_BYTES, readJsonBody, safeId } from './gateway-policy'
+import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
 
 async function main() {
 const options = gatewayOptions(process.argv.slice(2), process.env)
@@ -53,10 +54,15 @@ if (!decisions.available() && !options.allowChatOnly) {
   closeSync(ledger)
   throw new GatewayError(503, 'decisions_unavailable_use_verified_auth_or_explicit_allow_chat_only')
 }
+// Keep all generation attempts at the supported fetch boundary. Native websocket
+// recovery bypasses fetch; this model-local override does not touch auth or schema.
+const chatModel = { ...model, preferWebsockets: false }
+const chatTransport = createChatTransport()
 const router = createAuthGatewayRouter({
   storage,
-  resolveModel: id => id === selector ? model : undefined,
-  listModels: () => [model],
+  resolveModel: id => id === selector ? chatModel : undefined,
+  listModels: () => [chatModel],
+  fetch: chatTransport.fetch,
 })
 const prices = model.cost
 const billing = {
@@ -72,6 +78,7 @@ const server = Bun.serve({
   async fetch(request): Promise<Response> {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, model: selector, billing,
+      chat_transport: CHAT_TRANSPORT_POLICY,
       decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }, { headers: { 'cache-control': 'no-store' } })
     const denied = guardRequest(request, expectedAuthorization)
     if (denied) return denied
@@ -89,6 +96,7 @@ const server = Bun.serve({
     const id = randomUUID()
     const started = Date.now()
     const controller = new AbortController()
+    const attempt = createChatAttempt(controller)
     active.add(controller)
     const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(300_000)])
     const attribution = requestAttribution(request.headers)
@@ -106,6 +114,7 @@ const server = Bun.serve({
       finished = true
       active.delete(controller)
       record({ type: 'result', id, response_id: responseId, status, http_status: httpStatus,
+        transport: attempt.snapshot(),
         elapsed_ms: Date.now() - started, first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
         first_tool_delta_ms: firstToolDeltaAt === null ? null : firstToolDeltaAt - started,
         tool_argument_deltas: toolDeltas, usage, usage_source: usage === null ? null : 'omp-provider-response',
@@ -124,10 +133,15 @@ const server = Bun.serve({
     try {
       // Request usage; do not synthesize or zero-fill counters if upstream omits them.
       if (body.stream === true) body.stream_options = { ...body.stream_options, include_usage: true }
-      const upstream = await router.route(new Request(request.url, {
+      const upstream = await chatTransport.run(attempt, () => router.route(new Request(request.url, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body), signal,
-      }), 'local-dsh')
+      }), 'local-dsh'))
+      if (attempt.retryBlocked()) {
+        await upstream.body?.cancel().catch(() => {})
+        finish('retry-blocked', 502)
+        return gatewayError(new GatewayError(502, 'chat_retry_blocked'), id)
+      }
       // Never forward native error bodies or provider/account-bearing headers.
       const headers = new Headers({ 'content-type': upstream.headers.get('content-type') ?? 'application/json',
         'x-request-id': id, 'x-pyrua-billing-mode': 'codex-subscription', 'cache-control': 'no-store' })
@@ -155,31 +169,20 @@ const server = Bun.serve({
         errorSeen ||= value.error != null
         observe(value)
       }, () => { doneSeen = true })).getReader()
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(output) {
-          try {
-            const next = await reader.read()
-            if (next.done) {
-              finish(errorSeen ? 'provider-error' : doneSeen ? 'completed' : 'incomplete-stream', upstream.status)
-              output.close()
-              return
-            }
-            firstChunkAt ??= Date.now()
-            output.enqueue(next.value) // Real deltas pass through without response-wide buffering.
-          } catch {
-            finish(signal.aborted ? 'aborted' : 'stream-error', upstream.status)
-            controller.abort()
-            output.error(new Error('Chat stream interrupted'))
-          }
+      const stream = chatResponseStream(reader, {
+        signal, attempt,
+        onEnd(status) {
+          finish(status === 'end' ? errorSeen ? 'provider-error' : doneSeen ? 'completed' : 'incomplete-stream' : status, upstream.status)
         },
-        async cancel(reason) {
-          controller.abort(reason)
-          finish('cancelled', upstream.status)
-          await reader.cancel(reason)
-        },
+        onChunk() { firstChunkAt ??= Date.now() },
+        onCancel() { controller.abort() },
       })
       return new Response(stream, { status: upstream.status, headers })
     } catch {
+      if (attempt.retryBlocked()) {
+        finish('retry-blocked', 502)
+        return gatewayError(new GatewayError(502, 'chat_retry_blocked'), id)
+      }
       finish(signal.aborted ? 'aborted' : 'gateway-error', signal.aborted ? 499 : 502)
       return Response.json({ error: { message: 'Native OMP request failed; inspect request status in the private ledger.', request_id: id } }, { status: signal.aborted ? 499 : 502 })
     }
@@ -187,6 +190,7 @@ const server = Bun.serve({
 })
 const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, model: selector,
   token_file: tokenFile, pid: process.pid, directory, ledger: join(directory, 'requests.jsonl'),
+  chat_transport: CHAT_TRANSPORT_POLICY,
   omp_version: '19.2.0', input: model.input, context_window: model.contextWindow, max_tokens: model.maxTokens, billing,
   decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }
 writeFileSync(join(directory, 'ready.json'), JSON.stringify(ready, null, 2) + '\n', { flag: 'wx', mode: 0o600 })

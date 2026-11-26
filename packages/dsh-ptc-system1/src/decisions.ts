@@ -205,12 +205,9 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
         }, body,
       }), signal)
       result = validateDecisionsResponse(await withAbort(responseJson(response, signal), signal), questions)
-      // Cross-question contradictions are model failures, not permission to invent a verdict.
-      if (admission) {
-        const probability = predicate(result.decision, 'admit_candidate')
-        const safe = choice(result.decision, 'admission_outcome') === 'admit_safe'
-        if (probability > 0.5 && !safe || probability < 0.5 && safe) return malformed()
-      } else {
+      // Admission is a conjunction, not an agreement test. Either negative signal
+      // denies dispatch; disagreement is still a complete, billable model judgment.
+      if (!admission) {
         const probability = predicate(result.decision, 'must_stop')
         const fault = choice(result.decision, 'fault_category') !== 'none'
         if (probability > 0.5 && !fault || probability < 0.5 && fault) return malformed()

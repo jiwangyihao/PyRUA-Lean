@@ -2,6 +2,8 @@
 
 This directory drives the **official DSH host** against a newly launched remote RoboCasa365 simulator. OMP supplies the local model transport only. Neither a learned VLA nor a substitute agent/tool loop is used.
 
+For the release-bound second audit, see [round-two mechanism results](round2-results.md) and [per-attempt evidence](round2-results.json). These are distinct from the original scored ablation.
+
 ## Safety and evidence boundaries
 
 - Start only newly authorized experiments. Do not discover, attach to, stop, or modify other jobs, mounts, or run directories.
@@ -74,6 +76,15 @@ ssh dag-gpu-9022 "curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 ssh -N -o ExitOnForwardFailure=yes \
   -L "127.0.0.1:$PORT:127.0.0.1:$PORT" dag-gpu-9022
 ```
+
+After `ssh -N` starts, verify the **local end of the tunnel** reaches the remote bridge from another terminal. A listening port alone is not readiness:
+
+```sh
+test "$(curl --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+  -X POST http://127.0.0.1:$PORT/rpc --data '{"op":"auth_probe"}')" = 401
+```
+
+If SSH exits 255 with `Exceeded MaxStartups`, the server refused the connection before authentication. Keep the failed attempts. Close only your completed study's unused SSH sessions; do not change server limits. Recover with one owner-private control socket (`ssh -NTM -S "$LOCAL/control.sock" ...`) and reuse it (`ssh -S "$LOCAL/control.sock" ...`) to inspect the owned remote episode directory and ledger. Recheck the HTTP response through that tunnel. Only start a fresh cohort after reconciling every prior attempt; never replay a physical action whose completion is uncertain.
 
 The bridge serializes stateful actions, exposes only the no-VLA backend allowlist, and permits pinned artifact reads without the action lock. `start` uses an exclusive new episode directory; `close` drains only the simulator resources it created. Never replay an uncertain robot effect automatically.
 
@@ -208,6 +219,12 @@ Arms:
 The full-trigger comparator is a legacy **schedule on the same safe executor**, not an unsafe bit-for-bit old plugin. Every arm/language has its own external code repository. Natural-policy episodes may emit no declarations: that is an inactive mechanism, not evidence that parallel forks helped.
 
 `mechanism.py` now delegates to the round-two controlled driver below. Older Python-only mechanism artifacts remain immutable; the new driver does not resume them or update historical reports.
+
+### Round-two System 1 admission pair
+
+To isolate a **new** paired check without replaying the four already measured monitor cases, use `round2_system1.py run --admission-only`. Supply the same `--authorization`, staged `--packages` and `--node`, `--gateway-ready`, `--model-patch`, `--simulator-url` and owner-private `--bridge-token-file` as the full protocol; `--out` must be a fresh child of the authorized episode directory. Both TS and Python are registered before either starts. `--variant` is incompatible with this mode. No filter changes a prompt, admission threshold, wait, or action budget.
+
+After both attempts end, copy the owned bridge ledger locally. `round2_system1.py summarize --root "$PAIR" --bridge-ledger "$LEDGER" --gateway-ledger "$GATEWAY_LEDGER" --output "$NEW_RESULT"` joins dispatches to physical work. An SSE/HTTP completion, a candidate, a denial, and a completed speculative execution are separate events. An admission-only pair cannot authorize the formal ablation.
 
 ### Round-two T2 Stage-B protocol
 

@@ -108,11 +108,30 @@ test('Decisions maps calibrated positive evidence, not incomplete progress or di
 })
 
 test('admission requires calibrated probability and safe outcome without weakening denials', async t => {
-  for (const [probability, outcome, expected] of [[0.75, 'admit_safe', true], [0.74, 'admit_safe', false], [0.1, 'unsafe_action', false], [0.1, 'insufficient_evidence', false]]) {
+  for (const [probability, outcome, expected] of [[0.75, 'admit_safe', true], [0.74, 'admit_safe', false], [0.13, 'admit_safe', false], [0.99, 'unsafe_action', false], [0.1, 'unsafe_action', false], [0.1, 'insufficient_evidence', false]]) {
     const f = evaluatorFixture(t, { answers: { admit_candidate: probability, admission_outcome: outcome } })
     const result = await f.evaluator.evaluateAdmission(admissionInput(f.agent))
     assert.equal(result.admit, expected)
     assert.equal(result.actualJudgment, true)
+    assert.equal(f.session.snapshotEvents().at(-1).data.status, 'completed')
+  }
+})
+
+test('admission API refusal is not retried, rerouted, or turned into a model admission', async t => {
+  for (const refused of ADMISSION_QUESTIONS) {
+    const f = evaluatorFixture(t, { response: call => {
+      const value = payload(call.body.questions)
+      value.answers = value.answers.map(answer => answer.name === refused.name
+        ? { type: 'refusal', name: answer.name, reason: 'PRIVATE_REFUSAL_PROSE' } : answer)
+      return Response.json(value)
+    } })
+    await assert.rejects(f.evaluator.evaluateAdmission(admissionInput(f.agent)), /^Error: System 1 Decisions inference failed$/)
+    assert.equal(f.calls.length, 1)
+    const end = f.session.snapshotEvents().at(-1).data
+    assert.equal(end.status, 'error')
+    assert.equal(end.rawDecision, undefined)
+    assert.equal(end.response, '')
+    assert.doesNotMatch(JSON.stringify(end), /PRIVATE_REFUSAL_PROSE/)
   }
 })
 
@@ -165,15 +184,13 @@ test('Decisions preserves independent choice confidence and selection probabilit
   assert.deepEqual(actual.probabilities, choice.probabilities)
 })
 
-test('contradictory cross-question answers reject rather than silently falling back to chat or safe verdicts', async t => {
-  for (const [admission, answers] of [
-    [false, { must_stop: 0.95, fault_category: 'none' }],
-    [false, { must_stop: 0.01, fault_category: 'safety_violation' }],
-    [true, { admit_candidate: 0.99, admission_outcome: 'unsafe_action' }],
-    [true, { admit_candidate: 0.01, admission_outcome: 'admit_safe' }],
+test('contradictory monitor answers fail closed rather than silently continuing', async t => {
+  for (const answers of [
+    { must_stop: 0.95, fault_category: 'none' },
+    { must_stop: 0.01, fault_category: 'safety_violation' },
   ]) {
     const f = evaluatorFixture(t, { answers })
-    await assert.rejects(admission ? f.evaluator.evaluateAdmission(admissionInput(f.agent)) : f.evaluator.evaluate(monitorInput(f.agent)), /Decisions inference failed/)
+    await assert.rejects(f.evaluator.evaluate(monitorInput(f.agent)), /Decisions inference failed/)
     assert.equal(f.calls.length, 1)
     assert.equal(f.session.snapshotEvents().at(-1).data.status, 'error')
   }

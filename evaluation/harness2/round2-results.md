@@ -1,0 +1,50 @@
+# Round two: mechanism acceptance (no VLA)
+
+**Stage C is not authorized.** Passing a transport probe, executing a program, and satisfying the simulator task are three different outcomes. The original [scored study](report.md) is unchanged. This record describes complete, separately preregistered mechanism cohorts, not a new success-rate benchmark.
+
+[Machine-readable results](round2-results.json) include per-attempt outcomes, exact release digests and SHA-256 references to private source receipts. Paths in that file are relative to `raw_evidence_root`. The historical frozen candidate (`c3c727782504…`), the intervening wire revision, and the recovered candidate (`edfde5812f9a…`) are distinct. Do not combine the best cells across releases into a passing result.
+
+## Stage A and assembly
+
+On the recovered candidate, `round2_release.py prepare` built all three packages, tested their compiled output, verified the coordinator snapshot sources and staged the tested binaries. Passed: 125 host, 71 System 1, 174 Code Evolution, 24 gateway, and 5 observer tests. Project-root pytest: 628 passed, 2 skipped, 27 subtests passed. The skips are not included as passes. Exact compiler/test logs are indexed in `stage_a.suites`. See [release commands](README.md#round-two-test-freeze-and-verify-before-a-new-run) for the required interpreters, source binding and gateway startup.
+
+| Scope | Implementation and corresponding executable evidence |
+|---|---|
+| T1-1/2 | `packages/dsh-ptc-system1/src/{context,decisions,monitor}.ts`; `tests/{context,decisions,monitor}.test.mjs` in that package; `evaluation/harness2/model/decisions.test.ts`. Native prefix, pending call, historical judgments and images are distinguished from current evidence. |
+| T1-3/5 | `packages/dsh-ptc-system1/src/admission.ts`, `packages/dsh-pyrualean/src/{index,extensions}.ts`; `admission.test.mjs`, `hooks.test.mjs`, `vision-integration.test.mjs`. Skips do not add inbox messages. An actual dispatch must pass the fresh clock, execution budget and surface checks. |
+| T1-4/X-2 | `integrations/dsh-sdk-coordinator/`, `evaluation/harness2/{round2_release,round2_gate,stage_runtime}.py`; project-root pytest includes the coordinator integration. Stage B refuses a changed source tree or runtime. |
+| T2-1/2/3 | `packages/dsh-code-evolution/src/{execution,source-analysis,contract}.ts`; `authoring.test.mjs`, `primitive-contract.test.mjs`, `protocol.test.mjs`. Language-native declarations and the catalog change authoring, not the `run_code` parameter schema. |
+| T2-4/5 | `packages/dsh-code-evolution/src/{assembly,metering,planner,stream}.ts`; `metering.test.mjs`, `planner-repair-evidence.test.mjs`, `stream.test.mjs`. Count normal completion separately from entry or creation of a coroutine. Forward public spec/intent, not private reasoning. |
+
+## Stage B: simulator and model evidence
+
+**Transport interruption.** Before resuming, all six local entries were `infrastructure_error`, with **zero remote episode directories and zero remote ledger rows**. The replacement tunnel reached the same owned bridge (HTTP 401 without the capability). Preserve those six pre-start outcomes separately; they are not six physical failures, and the recovered cohort is not a replay of robot actions.
+
+### System 1
+
+The recovered cohort had six preregistered attempts: normal movement, nonattainment, and admission for each language. All six completed. In the two normal cases the monitor let the motion proceed; in the two induced nonattainment cases a real monitor verdict stopped the program. The independent action joins, no-VLA check, observation-only prewrite filter and absence of host-skip inbox noise passed. Earlier candidate failures remain in `system1[0:2]` of the JSON.
+
+Ten image-bearing monitor requests went through OMP's `openai-sg` binding to `gpt-6-luna`; all ten were below one second (274–937 ms). The gateway health probe returned HTTP 200 in 923 ms; it is **not** an eleventh monitor sample. On admission, the TS attempt had no model request. The Python attempt sent **15 images**, returned HTTP 200 in **340 ms**, and reported **17,502 input / 0 output tokens** (`requests.jsonl`, ID `001de6f7-7d66-4b2d-ba7e-fe26cea42729`). The gateway request and visible history joined, but the tested host did not record an actual admission verdict or dispatch. Aggregate admission latency and context coverage are therefore not passes for both languages. Missing charge or per-role accounting is unknown, never zero.
+
+Both admission attempts started three action-eligible prewrites. TS timed out waiting for all three; Python timed out on two. For the remaining Python candidate the recorded predicate probability was **0.13** with category `admit_safe`. Admission requires **both** probability ≥0.75 and `admit_safe`: this is a model **denial**, not a provider refusal and not a grant. The old decoder treated the combination as an error. The correction accounts for a valid negative judgment without changing the physical dispatch rule. No historical verdict was relabeled. The original recovered cohort had **0 actual admission verdicts and 0 executed candidates**. A source fix or a replay cannot prove live acceptance.
+
+### Code Evolution
+
+Natural `PrepareCoffee`, separate private cold/warm repositories on the recovered release; no extra authoring prompt:
+
+| Language | Cold declarations / forks | Cold / warm physical calls | Warm unchanged-version entries / normal completions |
+|---|---:|---:|---:|
+| TS | 1 / 1 | 25 / 33 | 4 / 4 |
+| Python | 1 / 1 | 34 / 24 | 15 / 15 |
+
+All four episodes completed without a recorded tool-call error; **none satisfied the simulator task**. Natural activation and runtime reuse passed; task efficacy did not follow. The earlier frozen natural cohort is retained, not replaced.
+
+On the frozen **controlled** TS pair, cold exposed child wait was **22,694 ms full vs 12,173 ms streaming** (10,521 ms, 46.4% lower). Both cold and both warm arms executed one physical call with zero tool-call errors. Each warm arm recorded four same-version completions. Each TS cold arm also recorded a signature repair, so the separate no-excess-repair gate failed. The comparison changes the DAG schedule as well as triggering; one pair is not a general speed estimate.
+
+On the frozen controlled Python pair, full/cold executed one motion; streaming/cold, streaming/warm and full/warm ended in planner errors before motion. There is no measured Python wait reduction or controlled warm completion for those cells. The runtime regressions distinguish an unawaited coroutine, an exceptional await and a normal return. Planner regressions distinguish negative prose about a dependency from an actual dependency/import change. A typed new repair event is evidence for that attempt only, not proof of a historic unlogged cancellation cause.
+
+**Ten-call stream check.** The frozen run issued five TS and five Python requests in alternating order. Calls 1–5 were complete and valid; calls 6–10 ended in `transport_or_stream_error`. No measured malformed argument and no generated code executed. That is **5/10 valid, not 10/10**. The client requested no retries; this old wire does not establish provider-internal retry counts or a specific cause for the five failures. Schema equality alone cannot pass this gate. See [protocol and CLI](README.md#round-two-t2-stage-b-protocol).
+
+## Decision for the benchmark
+
+The frozen and recovered results independently leave Stage B open: a real dispatched speculative candidate, complete per-role evidence, the controlled Python comparison, and a fully valid ten-call stream were not jointly demonstrated. Do not run the T3 formal ablation or infer efficacy from the old 0/18 set. Any new verification belongs to a new release and preregistration; retain every failure, never use a rejected response to move the robot, and keep the simulator verdict separate from mechanism success.
