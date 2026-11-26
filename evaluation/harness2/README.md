@@ -279,6 +279,8 @@ To isolate a **new** paired check without replaying the four already measured mo
 
 For a separately preregistered timing study, `run --admission-only --candidate-wait-ms 6000` sets the hard post-program join cap for both languages (range `0..15000`, default `2000`). The initial window depends on predecessor overlap; only recent public output before that cutoff can extend it once within the cap. Author and episode deadlines, fresh state, the Decisions conjunction and serial dispatch gates are unchanged. Use the preregistration, episode metadata and native `candidate-wait` events to distinguish requested bounds, actual waits, declines and timeouts. A missing event is not a zero-duration successful wait.
 
+For a directly recorded admission episode, `episode.py` also accepts `--prewrite-timeout-ms` (positive milliseconds, admission only). This bounds the background author, not the post-program join. Pass both flags to reproduce a timing pair; for example, `--monitor admission --candidate-wait-ms 8000 --prewrite-timeout-ms 25000`. Both explicit values are recorded in `command.json` and `episode.json`. Omitting the author deadline leaves the plugin configuration unchanged.
+
 After both attempts end, copy the owned bridge ledger locally. `round2_system1.py summarize --root "$PAIR" --bridge-ledger "$LEDGER" --gateway-ledger "$GATEWAY_LEDGER" --output "$NEW_RESULT"` joins dispatches to physical work. An SSE/HTTP completion, a candidate, a denial, and a completed speculative execution are separate events. An admission-only pair cannot authorize the formal ablation.
 
 ### Round-two T2 Stage-B protocol
