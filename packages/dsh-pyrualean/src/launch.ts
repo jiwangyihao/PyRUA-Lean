@@ -102,6 +102,9 @@ export async function launchEpisode(options: LaunchOptions, signal?: AbortSignal
   await writeFile(stateFile, JSON.stringify({ startup_verified: false, mode: ready.mode, episode_id: ready.episode_id, session_id: sessionId }), { flag: 'wx', mode: 0o600 })
   const harness = new DeepSeekHarness({
     profile: 'sdk-minimal',
+    // A cold shared-filesystem profile can exceed the SDK's 10 s default.
+    // This wait still consumes the existing policy time; it never extends it.
+    initializeTimeoutMs: Math.max(1, Math.min(60_000, clock.deadline() - Date.now())),
     // Operator patches may add a provider; the product overlay is last and pins execution policy.
     patches: [...options.patches, fileURLToPath(new URL('../cordis.patch.yml', import.meta.url))],
     dshHome: home, processCwd: workspace, cwd: workspace, provider: options.provider, model: options.model,
