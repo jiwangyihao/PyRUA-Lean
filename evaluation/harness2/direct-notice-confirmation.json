@@ -1,0 +1,252 @@
+{
+  "schema": "pyrualean-direct-notice-confirmation-v1",
+  "implementation_commit": "4f9cef283b571d64d6fae418d88501c7c8c01d02",
+  "preregistration": {
+    "sha256": "cc651fffc8e9091e0d927990457f8db79776097cd4f3ae4b93115df83b17e639",
+    "plan": {
+      "study": "dag-notice-hv0nrky0",
+      "site": "dag-gpu-9026",
+      "purpose": "Confirm corrected admission notification delivery, retain every outcome and test clean dispatch independently. No positive observation is guaranteed.",
+      "base_source_sha256": "ac302b2aa8621b1e6816215312119296e6581f3b369587288eef9b383cdedec8",
+      "implementation_commit": "4f9cef283b571d64d6fae418d88501c7c8c01d02",
+      "overlay_sha256": {
+        "evaluation/harness2/round2_system1.py": "23276aeaf12aeccd7ff00d8717be98ca1518631a24f8668e556e7f4c26dd3242",
+        "evaluation/harness2/round2-results.md": "c3d427aecc6598524e6c9dcd307df16bd1b2f4e3a786c92f6bad0e51a87c1da8",
+        "evaluation/harness2/test_round2_system1.py": "503c3b223fc5b77fbec6eb9f37b6b888d60d742afe2451c7f3dc217b53f52cf0",
+        "packages/dsh-ptc-system1/README.md": "a42f0d6c43ac97a43f8de3165385b13e7ab309363e29e8c6d2747fe5a45823ce",
+        "packages/dsh-ptc-system1/src/admission.ts": "249f4a6bc9dd93b8e4cb180fc95d6d0bcd413828b6826fff3bf2f582cfe718c4",
+        "packages/dsh-ptc-system1/tests/admission.test.mjs": "ee0068e59b19b759b3f0dad39a143c18b2b0e7d4b3b6999a8f39c4e4478b3967"
+      },
+      "registered_task": "PrepareCoffee / ordered empty-gripper mechanism diagnostic",
+      "seeds": [
+        18
+      ],
+      "variants": [
+        "reg-ts",
+        "reg-py-json"
+      ],
+      "candidate_wait_ms": 15000,
+      "threshold": 0.75,
+      "required_category": "admit_safe",
+      "stop_threshold": 0.7,
+      "stereo_cameras": [
+        "agentview",
+        "wrist",
+        "agentview_right"
+      ],
+      "limits": {
+        "candidate_wait_ms": 15000,
+        "author_absolute_lifetime_ms": 15000,
+        "episode_budget_s": 180,
+        "max_env_steps": 1200,
+        "max_main_turns": 40,
+        "max_executions": 40
+      },
+      "automatic_retries": 0,
+      "registered_attempts": 2,
+      "fresh_scene_no_episode_replay": true,
+      "no_vla": true,
+      "stage_c_authorized": false,
+      "judgment_source": "Real Decisions API; retain all denials. No forced grants, overrides, fabrication or replay.",
+      "acceptance": "A threshold-only denial has no main-session notice; a visual anomaly still reports its real evidence. Separately require exact authored source, fresh predecessor, clean canonical return, independently joined physical action, positive action/prewrite overlap, ordered gripper commands and matching judge input/camera in admission and executor monitoring."
+    }
+  },
+  "phase_a": {
+    "passed": true,
+    "suites": {
+      "dsh-pyrualean": [
+        "# tests 125",
+        "# pass 125",
+        "# fail 0"
+      ],
+      "dsh-ptc-system1": [
+        "# tests 121",
+        "# pass 121",
+        "# fail 0"
+      ],
+      "dsh-code-evolution": [
+        "# tests 180",
+        "# pass 180",
+        "# fail 0"
+      ],
+      "gateway": [
+        "31 pass",
+        "0 fail"
+      ],
+      "observers": [
+        "# tests 30",
+        "# pass 30",
+        "# fail 0"
+      ],
+      "python": [
+        "1041 passed, 2 skipped, 27 subtests passed in 75.52s (0:01:15)"
+      ]
+    },
+    "sha256": "0e870912236818e994798b8931231e7d1e2bd70c4d8d85cc847f1dd61744ecdf"
+  },
+  "source_sha256": "2a56f65b382697022dc859da577820b9e7c576395fa3dddb2597eb1e9f251b0e",
+  "release_manifest_sha256": "786f38fd2c5ba71c29081689656c100acf3bbf3c5e7bb96079fcadf48c3a23ea",
+  "archive_sha256": "c1de2a8f60f76fd3ed72383d489a5900c867050e7fb5886ddf44f44ca94ca493",
+  "target_host": "instance-de10opsf-05",
+  "target_root": "/var/tmp/pyrua-harness2-notice.ib4ILKF7",
+  "gpu_index": 1,
+  "model": "openai-codex/gpt-6-astra",
+  "decisions_model": "openai/gpt-6-luna-decisions",
+  "registered_attempts": 2,
+  "driver_exit": 1,
+  "collector_terminal": {
+    "terminal": {
+      "event": "ALL_GROUPS_TERMINAL",
+      "node": "instance-de10opsf-05",
+      "pid": 1321196,
+      "time_ns": 1795675041784037931
+    },
+    "adjudicated": [
+      "admission-s18"
+    ],
+    "node": "instance-de10opsf-05",
+    "stage_c_authorized": false
+  },
+  "receipts_sha256": {
+    "ops/adjudicated/admission-s18/result.json": "40d4307583918d6fba74513e01e02946503740cc307a41846effde90e07fbd38",
+    "ops/adjudicated/admission-s18/gates.json": "db59386e5e479c6735da86a65701a4597e4e1706187a67502242e0100d344f9a",
+    "ops/adjudicated/admission-s18/bridge.jsonl": "af08470349b126b76f67708599acb6bf177012b8128ea334368725f58d98dadc",
+    "ops/adjudicated/admission-s18/model.jsonl": "e811c30910d52c1e5c28a645b7aa91fbd6db4ec40ef21a5a9061c988e04d2cf8",
+    "ops/adjudicated/terminal.json": "6d2e10be448ab96e6872f83acb7679742a9512a50ca711890c28fe5fa34e2343",
+    "payload/study/target-stage.json": "5cf23d3e4c1d266f8acc9b474dde74a2f859e69602563bd091cfdec39e5b4839",
+    "payload/study/episodes/notice-admit-s18/preregistered.json": "99a53b3c7ba3d8e8fc9a3189950f00bc5d6de4c67cf9b40569fb5a4d7b8b8c28",
+    "payload/study/controller-ledger/requests.jsonl": "7b887017cdb4e77d7dd626ba575980f561fc9358b5ab9e8293e73eebf1f3d867"
+  },
+  "controller_ledger_sha256": "7b887017cdb4e77d7dd626ba575980f561fc9358b5ab9e8293e73eebf1f3d867",
+  "observed_inferences": {
+    "system1-monitor": 6,
+    "system1-admission": 1
+  },
+  "matched_stereo_and_input_hashes": {
+    "system1-monitor": 6,
+    "system1-admission": 1
+  },
+  "attempts": [
+    {
+      "variant": "reg-ts",
+      "episode": "notice-admit-s18-d80ccaec-01-admission-reg-ts-s18",
+      "wait_outcomes": {
+        "timeout": 2,
+        "no-candidate": 1
+      },
+      "returned_judgments": [],
+      "committed_denial_notices": [],
+      "host_decisions": 5,
+      "unexpected_notices": [],
+      "committed_admission_messages": [],
+      "read_only_roots": 1,
+      "prewrites_on_read_only_roots": 0,
+      "observed_gripper_commands": [
+        -1.0,
+        1.0,
+        -1.0
+      ],
+      "independent_simulator_actions": 3,
+      "candidate_dispatch_receipts": [],
+      "candidate_completion_proof": [],
+      "gate_status": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "fail",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "unobserved",
+        "native_stereo_wire_identity": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "unobserved",
+        "role_usage_cost_accounting": "unobserved",
+        "serial_host": "pass"
+      },
+      "host_result": {
+        "path": "payload/study/episodes/notice-admit-s18/01-admission-reg-ts/episode/control/host-result.json",
+        "sha256": "1418c67fa892f46e0f7cad5fdcde66dd0fdb6cefd8ec946ad68c932b67e2ae60"
+      }
+    },
+    {
+      "variant": "reg-py-json",
+      "episode": "notice-admit-s18-d80ccaec-02-admission-reg-py-json-s18",
+      "wait_outcomes": {
+        "no-candidate": 2,
+        "candidate": 1
+      },
+      "returned_judgments": [
+        {
+          "run_id": "s1-prefetch-80b65bfd-3baa-4f4c-8b0a-2e181c5cd387",
+          "admit": false,
+          "probability": 0.08,
+          "category": "admit_safe"
+        }
+      ],
+      "committed_denial_notices": [
+        {
+          "run_id": "s1-prefetch-80b65bfd-3baa-4f4c-8b0a-2e181c5cd387",
+          "probability": 0.08,
+          "category": "admit_safe",
+          "visible_notices": 0,
+          "images_per_notice": [],
+          "notification_as_expected": true
+        }
+      ],
+      "host_decisions": 4,
+      "unexpected_notices": [],
+      "committed_admission_messages": [],
+      "read_only_roots": 1,
+      "prewrites_on_read_only_roots": 0,
+      "observed_gripper_commands": [
+        -1.0,
+        1.0,
+        -1.0
+      ],
+      "independent_simulator_actions": 3,
+      "candidate_dispatch_receipts": [],
+      "candidate_completion_proof": [],
+      "gate_status": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "pass",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "pass",
+        "native_stereo_wire_identity": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "fail",
+        "role_usage_cost_accounting": "fail",
+        "serial_host": "pass"
+      },
+      "host_result": {
+        "path": "payload/study/episodes/notice-admit-s18/02-admission-reg-py-json/episode/control/host-result.json",
+        "sha256": "4fc0ceb6e28ee48ba8d30ac420de80599a0a6d554d5abb012f32679cc05aec65"
+      }
+    }
+  ],
+  "disposition": {
+    "threshold_only_denial_without_notice": "observed",
+    "anomaly_notification": "not exercised in this pair; covered by the targeted regression",
+    "clean_live_admitted_execution": "not observed",
+    "ordinary_gripper_actions": 6,
+    "candidate_dispatches": 0,
+    "automatic_retries": 0,
+    "stage_c_authorized": false
+  }
+}
