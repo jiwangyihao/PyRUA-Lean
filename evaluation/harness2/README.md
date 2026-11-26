@@ -465,6 +465,16 @@ configuration. RoboDojo uses the frozen RGB adapter: depth and simulator-supplie
 camera matrices remain disabled; its documented `camera_meta` derives calibration
 from fixed camera parameters and robot state, not privileged depth observations.
 
+Hosted RoboDojo clients set Kit's `/structuredLog/enable=false` in each episode's
+private `scripts/eval_policy.sh`, before startup. This prevents the detached
+`omni.telemetry.transmitter` from outliving the worker without weakening descendant
+cleanup checks. Shared scripts and installations are never modified; unsupported
+`KIT_ARGS` initializers and shared script targets fail before launch. See the
+[vendor telemetry controls](https://docs.omniverse.nvidia.com/kit/docs/carbonite/latest/docs/structuredlog/OmniTelemetry.html).
+Deploy this operational repair through a newly qualified immutable source snapshot
+for unused attempts only. Preserve older unscored outcomes, retry limits, and the
+full scientific denominator; a cleanup repair does not authorize replay or regrading.
+
 ### Autonomous, data-only collection
 
 A collection plan pins the controller ledger, frozen source, gateway, verifier

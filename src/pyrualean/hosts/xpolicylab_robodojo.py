@@ -243,6 +243,22 @@ def _site() -> tuple[str | None, str | None]:
     return (str(common) if common.is_dir() else None), (str(server) if server.is_dir() else None)
 
 
+def _disable_telemetry(bench: Path, source: Path) -> None:
+    """Keep Kit's detached telemetry transmitter out of the owned episode tree."""
+    script = bench / "scripts" / "eval_policy.sh"
+    upstream = source / "scripts" / "eval_policy.sh"
+    if not script.resolve().is_relative_to(bench.resolve()) or script.samefile(upstream):
+        raise ValueError("Telemetry configuration requires a private client script")
+    text = script.read_text(encoding="utf-8")
+    assignments = list(re.finditer(r'^KIT_ARGS=(.*)$', text, re.MULTILINE))
+    disabled = '" --/structuredLog/enable=false"'
+    if len(assignments) != 1 or assignments[0].group(1) not in ('""', disabled):
+        raise RuntimeError("Unsupported RoboDojo KIT_ARGS initializer; telemetry was not configured")
+    assignment = assignments[0]
+    if assignment.group(1) != disabled:
+        script.write_text(text[:assignment.start(1)] + disabled + text[assignment.end(1):], encoding="utf-8")
+
+
 def _import_server(bench: Path) -> None:
     """Make XPolicyLab's policy server importable here, with a websockets it can run on."""
 
@@ -366,6 +382,7 @@ def boot(
     source = _source_root(source_root)
     xpolicylab = _xpolicylab_root(xpolicylab_root, source)
     bench = lay_out(out_dir / "bench", source, xpolicylab, depth=depth, suite=cell.suite)
+    _disable_telemetry(bench, source)
     _import_server(bench)
     bridge = Bridge()
     port = _free_port()

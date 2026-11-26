@@ -1237,6 +1237,42 @@ def test_the_host_switches_depth_on_in_its_own_copy_of_the_config(tmp_path):
     assert yaml.safe_load((plain / "env_cfg" / "arx_x5.yml").read_text()) == top
 
 
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+def test_telemetry_configuration_never_mutates_a_shared_script(tmp_path, alias):
+    from pyrualean.hosts import xpolicylab_robodojo as xhost
+
+    source = tmp_path / "source"
+    bench = tmp_path / "bench"
+    for root in (source, bench):
+        (root / "scripts").mkdir(parents=True)
+    upstream = source / "scripts" / "eval_policy.sh"
+    original = '#!/bin/bash\nKIT_ARGS=""\n'
+    upstream.write_text(original)
+    private = bench / "scripts" / "eval_policy.sh"
+    if alias == "symlink":
+        private.symlink_to(upstream)
+    else:
+        private.hardlink_to(upstream)
+    with pytest.raises(ValueError, match="private client script"):
+        xhost._disable_telemetry(bench, source)
+    assert upstream.read_text() == original
+
+
+@pytest.mark.parametrize("initializer", ['KIT_ARGS=""\nKIT_ARGS=""\n', 'KIT_ARGS="vendor options"\n', '# no initializer\n'])
+def test_changed_vendor_launcher_is_rejected_without_partial_configuration(tmp_path, initializer):
+    from pyrualean.hosts import xpolicylab_robodojo as xhost
+
+    source = tmp_path / "source"
+    bench = tmp_path / "bench"
+    for root in (source, bench):
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts" / "eval_policy.sh").write_text(initializer)
+    with pytest.raises(RuntimeError, match="Unsupported RoboDojo KIT_ARGS initializer"):
+        xhost._disable_telemetry(bench, source)
+    assert (source / "scripts" / "eval_policy.sh").read_text() == initializer
+    assert (bench / "scripts" / "eval_policy.sh").read_text() == initializer
+
+
 def test_the_host_picks_one_layout_the_way_xpolicylab_does(tmp_path):
     from pyrualean.hosts import xpolicylab_robodojo as xhost
     from pyrualean.hosts.rpent_robodojo import Cell
