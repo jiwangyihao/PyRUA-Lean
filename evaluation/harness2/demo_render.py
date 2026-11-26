@@ -1,0 +1,1091 @@
+"""Faithful, local-only Chinese paired-take renderer (Pillow + ffmpeg/ffprobe).
+
+Usage: demo_render.py PLAN_JSON OUTPUT.mp4 [--receipt PATH] [--font CJK_FONT]
+Both outputs must be fresh. Acceptance filenames must start with acceptance-;
+acceptance is explicitly a no-model engineering check, not a policy comparison.
+
+Paths in plans are relative to the plan; image/evidence paths are relative to the
+containing take. Times are integer node-monotonic nanoseconds, never RPC arrival
+or simulator time. Each take has its own origin. All source elapsed time is mapped
+continuously at one shared rate; an optional common focus interval runs at 1x.
+Only past observed images are shown, without temporal interpolation or cropping.
+The receipt includes source hashes, the exact rational replay map, selected-frame
+runs, ffprobe facts, and an explicitly pending human visual-QA checklist.
+
+Normalizer evidence contract (all modes):
+  verification = {schema:"pyrua-demo-verification-v1", real_capture:true,
+    clock:"node_monotonic_ns", capture:{path,sha256}, normal_model_run:false}
+capture points to deployed frames.jsonl with sibling camera.json. Image hashes,
+dimensions, camera-header episode/boot_id, native-operation clocks and all raw
+in-range observations are checked. A first image carried to started_ns retains
+capture_mono_ns <= started_ns; every other frame keeps its original timestamp.
+Every event cites source:{path,sha256}; values are displayed only after event end.
+Acceptance requires model/effort "none" and only action/disturbance events.
+
+Formal modes set normal_model_run:true and cite verification.qualification with
+{path,sha256}. Qualification schema is pyrua-demo-model-qualification-v1 with
+matching episode/arm/task/seed/model/effort/boot_id/no_vla, started_ns/ended_ns
+enclosing the take, qualified:true, environment_success:true,
+host_status:"completed", transport_terminal:null, positive actual_requests and
+stateful_calls, and source:{path,sha256} pointing to the raw result. That last
+source path is relative to the qualification JSON. Native baseline receipts
+(pyrua-demo-native-qualification-v1) are accepted with their original field names.
+Formal event sources identify one exact record: source.pointer is an RFC6901
+JSON pointer (default root); JSONL additionally needs a 1-based source.line.
+The selected record must match episode, kind, start_ns, end_ns and value (including
+absence). early_stop/admit/reuse/disturbance require source outcomes respectively
+stopped/admitted/completed_hit/applied. Forks copy their source outcome explicitly.
+Provided fork_id/artifact_id/version_sha256/fork_name/code_name must also match.
+Both arms need measured main/action intervals. Async admission needs actual
+foreground / prewrite-or-fork overlap and an admitted harness event.
+
+Early-stop pairs need exactly one source-backed physical disturbance on each
+side, with physical:true and identical disturbance_spec:{operation,target,
+parameters,trigger}; operation/target are nonempty strings, parameters/trigger
+nonempty objects. The harness stop must follow its applied disturbance.
+
+Evolution segments declare phase:"cold" then one or more phase:"warm". Cold
+requires at least two distinct fork_id values with outcome:"completed" and
+positive interval overlap; each binds artifact_id and a lowercase 64-hex
+version_sha256. Warm uses distinct seeds without changing task/model/effort and
+requires outcome:"completed_hit", positive integer value, and artifact/version
+identical to a completed cold fork. Normalized warm events carry that outcome.
+Unsupported or hash-correct but mismatched formal records are rejected; these
+additional formal gates do not alter the no-model engineering input contract.
+Hashed provenance is attribution, not independent proof of a model's quality;
+the receipt deliberately leaves human visual/evidence review pending.
+
+No capture assets belong in this source directory. Rendering is opt-in; importing
+this module does not invoke ffmpeg, inspect a robot, or make a network request.
+"""
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_right
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+
+NS = 1_000_000_000
+FPS = 30
+WIDTH, HEIGHT = 1920, 1080
+MODES = {"acceptance", "early_stop", "async_admission", "evolution"}
+KINDS = {"main", "action", "prewrite", "fork", "decision", "admit", "early_stop",
+         "disturbance", "reuse", "tokens"}
+LABELS = {"main": "主模型", "action": "动作", "prewrite": "预写", "fork": "分支",
+          "decision": "决策", "admit": "接纳", "early_stop": "提前结束",
+          "disturbance": "扰动", "reuse": "复用", "tokens": "token"}
+COLORS = {"main": "#a2a9b7", "action": "#46cb83", "prewrite": "#58a6ff",
+          "fork": "#58a6ff"}
+PANEL_X = (24, 972)
+PANEL_W = 924
+FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+)
+
+
+class InputError(ValueError):
+    """An input cannot support a faithful, attributable rendering."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise InputError(message)
+
+
+def digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _bad_constant(value: str) -> None:
+    raise InputError(f"Non-finite JSON number: {value}")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def read_json(path: Path) -> dict:
+    with path.open(encoding="utf-8") as stream:
+        value = json.load(stream, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+    require(isinstance(value, dict), f"Expected JSON object: {path}")
+    return value
+
+
+def text(value: Any, name: str) -> str:
+    require(isinstance(value, str) and bool(value.strip()), f"{name} must be nonempty text")
+    require(all(ord(c) >= 32 for c in value), f"{name} contains control characters")
+    return value
+
+
+def integer(value: Any, name: str, minimum: int = 0) -> int:
+    require(type(value) is int and value >= minimum, f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def number(value: Any, name: str, positive: bool = False) -> Fraction:
+    require(type(value) in (int, float) and math.isfinite(value), f"{name} must be finite")
+    result = Fraction(str(value))
+    require(result > 0 if positive else result >= 0, f"{name} is out of range")
+    return result
+
+
+def local_path(parent: Path, value: Any, name: str) -> Path:
+    raw = text(value, name)
+    require("://" not in raw, f"{name} must be a local path")
+    path = Path(raw).expanduser()
+    return (path if path.is_absolute() else parent / path).resolve(strict=True)
+
+
+def ratio(value: Fraction | int) -> dict:
+    value = Fraction(value)
+    return {"numerator": value.numerator, "denominator": value.denominator}
+
+
+@dataclass(frozen=True)
+class Frame:
+    mono_ns: int
+    capture_mono_ns: int
+    main: Path
+    wrist: Path
+    main_sha256: str
+    wrist_sha256: str
+    main_size: tuple[int, int]
+    wrist_size: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Event:
+    index: int
+    kind: str
+    start_ns: int
+    end_ns: int
+    label: str
+    value: int | float | None
+    raw: dict
+
+
+@dataclass
+class Take:
+    path: Path
+    sha256: str
+    raw: dict
+    frames: list[Frame]
+    events: list[Event]
+    sources: list[dict] | None = None
+
+    @property
+    def started_ns(self) -> int:
+        return self.raw["started_ns"]
+
+    @property
+    def duration_ns(self) -> int:
+        return self.raw["ended_ns"] - self.started_ns
+
+
+@dataclass(frozen=True)
+class Span:
+    source_start_ns: Fraction
+    source_end_ns: Fraction
+    rate: Fraction
+    first_frame: int
+    frame_count: int
+    focus: bool = False
+
+    def source_at(self, frame: int) -> Fraction:
+        require(self.first_frame <= frame < self.first_frame + self.frame_count,
+                "Frame outside replay span")
+        return min(self.source_end_ns,
+                   self.source_start_ns + Fraction((frame - self.first_frame) * NS, FPS) * self.rate)
+
+    def receipt(self) -> dict:
+        exact_seconds = (self.source_end_ns - self.source_start_ns) / NS / self.rate
+        return {"first_frame": self.first_frame, "stop_frame_exclusive": self.first_frame + self.frame_count,
+                "source_start_ns": ratio(self.source_start_ns), "source_end_ns": ratio(self.source_end_ns),
+                "speed": ratio(self.rate), "focus": self.focus,
+                "continuous_rule": "min(source_end_ns, source_start_ns + (frame-first_frame)*1e9/30*speed)",
+                "rounding_hold_s": ratio(Fraction(self.frame_count, FPS) - exact_seconds)}
+
+
+@dataclass
+class Segment:
+    title: str
+    left: Take
+    right: Take
+    spans: list[Span]
+    first_frame: int
+    terminal_frame: int
+    phase: str | None = None
+
+    @property
+    def duration_ns(self) -> int:
+        return max(self.left.duration_ns, self.right.duration_ns)
+
+
+@dataclass
+class Plan:
+    path: Path
+    sha256: str
+    raw: dict
+    segments: list[Segment]
+    intro_frames: int
+    outro_frames: int
+    frame_count: int
+
+
+def make_spans(duration_ns: int, speed: Fraction, focus: Any,
+               first_frame: int = 0) -> list[Span]:
+    require(duration_ns > 0 and speed > 0, "Duration and playback speed must be positive")
+    cuts = [(Fraction(0), Fraction(duration_ns), speed, False)]
+    if focus is not None:
+        require(isinstance(focus, list) and len(focus) == 2, "focus_s must be [start,end]")
+        a, b = (number(value, "focus_s") * NS for value in focus)
+        require(0 <= a < b <= duration_ns, "focus_s is outside the common source interval")
+        cuts = [(Fraction(0), a, speed, False), (a, b, Fraction(1), True),
+                (b, Fraction(duration_ns), speed, False)]
+    result = []
+    for start, end, rate, is_focus in cuts:
+        if start == end:
+            continue
+        frames = math.ceil((end - start) * FPS / (NS * rate))
+        result.append(Span(start, end, rate, first_frame, frames, is_focus))
+        first_frame += frames
+    return result
+
+
+def observed_index(offsets_ns: list[int], elapsed_ns: Fraction | int) -> int:
+    """-1 means no past observation: never borrow a future first frame."""
+    return bisect_right(offsets_ns, elapsed_ns) - 1
+
+
+def union_elapsed(events: list[Event], kind: str, started_ns: int,
+                  elapsed_ns: Fraction | int) -> Fraction:
+    """Per-kind union, not a sum that double-counts concurrent calls."""
+    end = started_ns + elapsed_ns
+    intervals = sorted((e.start_ns, min(e.end_ns, end)) for e in events
+                       if e.kind == kind and e.start_ns < end and e.end_ns > e.start_ns)
+    total, previous_end = Fraction(0), Fraction(started_ns)
+    for a, b in intervals:
+        total += max(Fraction(0), b - max(a, previous_end))
+        previous_end = max(previous_end, b)
+    return total
+
+
+def current_elapsed(events: list[Event], kind: str, absolute_ns: Fraction | int) -> Fraction:
+    intervals = sorted((e.start_ns, e.end_ns) for e in events if e.kind == kind and e.start_ns < e.end_ns)
+    merged: list[list[int]] = []
+    for a, b in intervals:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    for a, b in merged:
+        if a <= absolute_ns < b:
+            return Fraction(absolute_ns - a)
+    return Fraction(0)
+
+
+def pack_lanes(events: list[Event]) -> tuple[dict[int, int], int]:
+    ends: list[int] = []
+    result = {}
+    for event in sorted(events, key=lambda e: (e.start_ns, e.end_ns, e.index)):
+        lane = next((i for i, end in enumerate(ends) if end <= event.start_ns), len(ends))
+        end = max(event.start_ns + 1, event.end_ns)
+        if lane == len(ends):
+            ends.append(end)
+        else:
+            ends[lane] = end
+        result[event.index] = lane
+    return result, max(1, len(ends))
+
+
+def load_take(path: Path) -> Take:
+    from PIL import Image
+
+    raw = read_json(path)
+    require(raw.get("schema") == "pyrua-demo-take-v1", f"Wrong take schema: {path}")
+    for key in ("episode", "arm", "task", "model", "effort", "boot_id"):
+        text(raw.get(key), key)
+    require(raw["arm"] in {"baseline", "harness"}, "Unknown take arm")
+    integer(raw.get("seed"), "seed")
+    require(raw.get("no_vla") is True, "Every take must explicitly declare no_vla:true")
+    start = integer(raw.get("started_ns"), "started_ns")
+    end = integer(raw.get("ended_ns"), "ended_ns")
+    require(end > start, "Take must have a positive measured duration")
+    frames_raw = raw.get("frames")
+    require(isinstance(frames_raw, list) and bool(frames_raw), "Take requires observed camera pairs")
+    frames = []
+    previous = start - 1
+    image_info = {}
+    for item in frames_raw:
+        require(isinstance(item, dict), "Invalid frame record")
+        timestamp = integer(item.get("mono_ns"), "frame mono_ns")
+        require(start <= timestamp <= end and timestamp > previous, "Frames must be ordered within the take")
+        captured = integer(item.get("capture_mono_ns", timestamp), "capture_mono_ns")
+        require(captured == timestamp or (not frames and timestamp == start and captured <= start),
+                "Only the first past observation may be carried to the take boundary")
+        paths = [local_path(path.parent, item.get(camera), camera) for camera in ("main", "wrist")]
+        require(paths[0] != paths[1], "Main and wrist must be distinct camera image files")
+        for image_path in paths:
+            if image_path not in image_info:
+                with Image.open(image_path) as image:
+                    require(not getattr(image, "is_animated", False), "Frame assets must be still images")
+                    require(image.width > 0 and image.height > 0, "Empty camera image")
+                    size = image.size
+                    image.verify()
+                image_info[image_path] = (digest(image_path), size)
+        frames.append(Frame(timestamp, captured, *paths, image_info[paths[0]][0], image_info[paths[1]][0],
+                            image_info[paths[0]][1], image_info[paths[1]][1]))
+        previous = timestamp
+    events_raw = raw.get("events")
+    require(isinstance(events_raw, list), "Take events must be a list (empty is allowed)")
+    events = []
+    for index, item in enumerate(events_raw):
+        require(isinstance(item, dict) and item.get("kind") in KINDS, "Unknown event kind")
+        a = integer(item.get("start_ns"), "event start_ns")
+        b = integer(item.get("end_ns"), "event end_ns")
+        require(start <= a <= b <= end, "Events must be measured within their take")
+        label = text(item.get("label"), "event label")
+        value = item.get("value")
+        if value is not None:
+            require(type(value) in (int, float) and math.isfinite(value), "Event value must be finite numeric")
+        for key in ("code_name", "fork_name"):
+            if key in item:
+                text(item[key], key)
+        events.append(Event(index, item["kind"], a, b, label, value, item))
+    return Take(path, digest(path), raw, frames, events)
+
+
+def load_plan(path: Path) -> Plan:
+    path = path.resolve(strict=True)
+    raw = read_json(path)
+    require(raw.get("schema") == "pyrua-demo-edit-v1", "Wrong plan schema")
+    require(raw.get("mode") in MODES, "Unknown plan mode")
+    text(raw.get("title"), "title")
+    require(type(raw.get("fps")) is int and raw["fps"] == FPS, "Only fps:30 is supported")
+    speed = number(raw.get("speed"), "speed", positive=True)
+    intro = math.ceil(number(raw.get("intro_s"), "intro_s") * FPS)
+    outro = math.ceil(number(raw.get("outro_s"), "outro_s") * FPS)
+    entries = raw.get("segments")
+    require(isinstance(entries, list) and bool(entries), "Plan needs at least one paired segment")
+    cursor, segments = intro, []
+    for entry in entries:
+        require(isinstance(entry, dict), "Invalid segment")
+        title = text(entry.get("title"), "segment title")
+        left = load_take(local_path(path.parent, entry.get("left"), "left"))
+        right = load_take(local_path(path.parent, entry.get("right"), "right"))
+        require(left.raw["arm"] == "baseline" and right.raw["arm"] == "harness",
+                "Pair order must be baseline left, harness right")
+        require(left.path != right.path and left.raw["episode"] != right.raw["episode"],
+                "Pair requires two separate recorded takes")
+        for key in ("task", "seed", "model", "effort", "no_vla"):
+            require(left.raw[key] == right.raw[key], f"Pair mismatch: {key}")
+        for take in (left, right):
+            validate_evidence(take, raw["mode"])
+        for camera in ("main_size", "wrist_size"):
+            sizes = {getattr(frame, camera) for take in (left, right) for frame in take.frames}
+            require(len(sizes) == 1, f"Pair must have stable matching {camera}")
+        spans = make_spans(max(left.duration_ns, right.duration_ns), speed, entry.get("focus_s"), cursor)
+        terminal = spans[-1].first_frame + spans[-1].frame_count
+        segments.append(Segment(title, left, right, spans, cursor, terminal, entry.get("phase")))
+        cursor = terminal + 1  # One explicit endpoint sample, not another interval of source time.
+    if raw["mode"] != "acceptance":
+        validate_formal_segments(segments, raw["mode"])
+    return Plan(path, digest(path), raw, segments, intro, outro, cursor + outro)
+
+
+def camera_box(x: int, camera: str) -> tuple[int, int, int, int]:
+    return (x + 16, 226, x + 908, 626) if camera == "main" else (x + 16, 658, x + 304, 836)
+
+
+def event_caption(event: Event, absolute_ns: Fraction | int) -> str:
+    names = [event.raw[key] for key in ("fork_name", "code_name") if key in event.raw]
+    caption = " / ".join(names + [event.label])
+    if event.value is not None and event.end_ns <= absolute_ns:
+        caption += f" · 测量值={event.value}（该事件）"
+    return f"{LABELS[event.kind]} · {caption}"
+
+
+class Painter:
+    def __init__(self, plan: Plan, font_path: Path):
+        from PIL import Image, ImageDraw, ImageFont
+
+        self.Image, self.ImageDraw = Image, ImageDraw
+        self.plan = plan
+        self.fonts = {size: ImageFont.truetype(str(font_path), size) for size in (13, 16, 18, 20, 24, 28, 32, 40, 52)}
+        masks = [self.fonts[24].getmask(c) for c in "工程验收无模型录制左右"]
+        signatures = {(mask.size, bytes(mask)) for mask in masks}
+        require(len(signatures) == len(masks), "Selected font lacks required distinct Chinese glyphs")
+        self.offsets = {take.path: [f.mono_ns - take.started_ns for f in take.frames]
+                        for segment in plan.segments for take in (segment.left, segment.right)}
+        self.groups = [("实测动作", {"action"}), ("标注事件", {"disturbance"})] if self.acceptance else [
+            ("主模型", {"main"}), ("动作", {"action"}), ("预写", {"prewrite"}), ("分支", {"fork"}),
+            ("事件", KINDS - {"main", "action", "prewrite", "fork"})]
+        self.lanes = {}
+        for segment in plan.segments:
+            for take in (segment.left, segment.right):
+                for label, kinds in self.groups:
+                    lanes, count = pack_lanes([e for e in take.events if e.kind in kinds])
+                    require(count <= 10, "More than ten overlapping timeline lanes; input cannot fit faithfully")
+                    self.lanes[take.path, label] = (lanes, count)
+
+    @property
+    def acceptance(self) -> bool:
+        return self.plan.raw["mode"] == "acceptance"
+
+    def line(self, draw, xy, content: str, size: int = 20, color: str = "#e6edf3",
+             width: int | None = None) -> None:
+        font = self.fonts[size]
+        if width is not None and font.getlength(content) > width:
+            lo, hi = 0, len(content)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.getlength(content[:mid] + "…") <= width:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            content = content[:lo] + "…"
+        draw.text(xy, content, font=font, fill=color, anchor="lt")
+
+    @lru_cache(maxsize=16)
+    def fitted_image(self, path: Path, sha256: str, width: int, height: int):
+        require(digest(path) == sha256, f"Camera asset changed after validation: {path}")
+        with self.Image.open(path) as source:
+            image = source.convert("RGB")
+        scale = min(width / image.width, height / image.height)
+        size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+        return image.resize(size, self.Image.Resampling.LANCZOS)
+
+    def camera(self, canvas, draw, box, frame: Frame | None, camera: str) -> None:
+        x0, y0, x1, y1 = box
+        draw.rectangle(box, fill="#000000")
+        if frame is None:
+            self.line(draw, (x0 + 20, y0 + (y1 - y0) // 2), "尚无已观测图像", 20, "#a2a9b7")
+            return
+        image = self.fitted_image(getattr(frame, camera), getattr(frame, camera + "_sha256"), x1 - x0, y1 - y0)
+        canvas.paste(image, (x0 + (x1 - x0 - image.width) // 2, y0 + (y1 - y0 - image.height) // 2))
+
+    def timeline(self, draw, take: Take, x: int, elapsed_ns: Fraction, common_ns: int) -> None:
+        start_x, end_x = x + 100, x + 900
+        width = end_x - start_x
+        def position(offset):
+            return start_x + float(Fraction(offset, common_ns)) * width
+        shown = min(elapsed_ns, take.duration_ns)
+        absolute = take.started_ns + shown
+        for row, (label, kinds) in enumerate(self.groups):
+            y = 866 + row * 27
+            self.line(draw, (x + 16, y + 2), label, 16, "#a2a9b7")
+            draw.rectangle((start_x, y, position(take.duration_ns), y + 21), fill="#283142")
+            lanes, count = self.lanes[take.path, label]
+            for event in take.events:
+                if event.kind not in kinds or event.start_ns > absolute:
+                    continue
+                left = position(event.start_ns - take.started_ns)
+                right = position(min(event.end_ns, absolute) - take.started_ns)
+                top = y + lanes[event.index] * 21 / count
+                color = COLORS.get(event.kind, "#e8b365")
+                draw.rectangle((left, top, max(left + 1, right), top + 21 / count - 1), fill=color)
+            cursor = position(shown)
+            draw.line((cursor, y - 1, cursor, y + 22), fill="#ffffff", width=2)
+        tick_y = 1004
+        for offset in (0, common_ns // 2, common_ns):
+            px = position(offset)
+            self.line(draw, (min(px, end_x - 70), tick_y), f"{offset / NS:.1f}s", 13, "#a2a9b7")
+        if elapsed_ns >= take.duration_ns:
+            self.line(draw, (x + 16, 1030), "已结束 · 轴上结束后空白不计为等待", 16, "#e8b365", PANEL_W - 32)
+        else:
+            self.line(draw, (x + 16, 1030), "各层独立；重叠可并行，不相加为总时间", 16, "#a2a9b7", PANEL_W - 32)
+
+    def panel(self, canvas, draw, segment: Segment, take: Take, side: int,
+              elapsed_ns: Fraction) -> tuple[int, bool]:
+        x = PANEL_X[side]
+        draw.rounded_rectangle((x, 140, x + PANEL_W, 1056), radius=12, fill="#17202f")
+        ended = elapsed_ns >= take.duration_ns
+        shown = min(elapsed_ns, take.duration_ns)
+        index = observed_index(self.offsets[take.path], shown)
+        frame = take.frames[index] if index >= 0 else None
+        role = ("录制 A", "录制 B")[side] if self.acceptance else ("Baseline · 原版", "Harness · 增强")[side]
+        self.line(draw, (x + 16, 151), role + (" · 已结束" if ended else ""), 28,
+                  "#e8b365" if ended else "#e6edf3", 440)
+        self.line(draw, (x + 460, 156), f"本 take 墙钟 {float(shown / NS):.1f} / {take.duration_ns / NS:.1f}s",
+                  20, width=448)
+        self.line(draw, (x + 16, 193), "主相机 · 原始观测全幅适配（不裁剪）", 18, "#a2a9b7", 860)
+        self.camera(canvas, draw, camera_box(x, "main"), frame, "main")
+        self.line(draw, (x + 16, 635), "腕部相机 · 独立保留区域", 18, "#a2a9b7", 300)
+        self.camera(canvas, draw, camera_box(x, "wrist"), frame, "wrist")
+        sx, sw = x + 324, 580
+        if frame is None:
+            observation = "尚无观测；不提前展示未来帧"
+        else:
+            age = (take.started_ns + shown - frame.capture_mono_ns) / NS
+            offset = (frame.capture_mono_ns - take.started_ns) / NS
+            when = f"起点前 {-offset:.2f}s" if offset < 0 else f"{offset:.2f}s"
+            observation = f"实拍于 {when} · 观测龄 {float(age):.2f}s"
+        self.line(draw, (sx, 636), observation, 18, "#a2a9b7", sw)
+        self.line(draw, (sx, 663), "本 take：累计 / 当前连续段（实测并集）", 16, "#a2a9b7", sw)
+        timer_kinds = ("action",) if self.acceptance else ("main", "action", "prewrite", "fork")
+        for row, kind in enumerate(timer_kinds):
+            total = union_elapsed(take.events, kind, take.started_ns, shown) / NS
+            current = current_elapsed(take.events, kind, take.started_ns + shown) / NS if not ended else Fraction(0)
+            self.line(draw, (sx, 688 + row * 24), f"{LABELS[kind]}  {float(total):.2f}s / {float(current):.2f}s",
+                      18, COLORS.get(kind, "#e6edf3"), sw)
+        absolute = take.started_ns + shown
+        seen = [e for e in take.events if (e.start_ns if e.kind in COLORS else e.end_ns) <= absolute]
+        if seen:
+            mechanism = {"early_stop": "early_stop", "async_admission": "admit", "evolution": "reuse"}.get(self.plan.raw["mode"])
+            if self.plan.raw["mode"] == "evolution" and segment.phase == "cold":
+                mechanism = "fork"
+            relevant = [e for e in seen if e.kind == mechanism]
+            recent = max(relevant or seen, key=lambda e: (e.start_ns, e.index))
+            self.line(draw, (sx, 790), event_caption(recent, absolute), 16, "#e8b365", sw)
+            named = [e for e in seen if e.kind in {"prewrite", "fork"}]
+            if named:
+                self.line(draw, (sx, 814), event_caption(max(named, key=lambda e: (e.start_ns, e.index)), absolute),
+                          16, "#58a6ff", sw)
+        elif self.acceptance:
+            self.line(draw, (sx, 735), "仅展示实拍动作 / 静止保持；不评估策略", 18, "#e8b365", sw)
+        if not ended and not any(e.start_ns <= take.started_ns + shown < e.end_ns for e in take.events):
+            idle = "当前无活动状态标注；画面按最后观测保持" if self.acceptance else "当前无活动状态标注（不推断为模型等待）"
+            self.line(draw, (sx, 841), idle, 13, "#a2a9b7", sw)
+        self.timeline(draw, take, x, elapsed_ns, segment.duration_ns)
+        return index, ended
+
+    def frame(self, segment: Segment, elapsed_ns: Fraction, rate: Fraction,
+              focus: bool = False) -> tuple[Any, list[tuple[int, bool]]]:
+        canvas = self.Image.new("RGB", (WIDTH, HEIGHT), "#0d1420")
+        draw = self.ImageDraw.Draw(canvas)
+        title = "工程验收·无模型 — " + self.plan.raw["title"] if self.acceptance else self.plan.raw["title"]
+        self.line(draw, (24, 14), title, 32, "#e8b365" if self.acceptance else "#e6edf3", 1860)
+        meta = segment.left.raw
+        self.line(draw, (24, 58), f"{segment.title} · {meta['task']} · seed={meta['seed']} · no-VLA", 24, width=1840)
+        mode = "非策略比较；无模型成功或收益结论" if self.acceptance else f"model={meta['model']} · effort={meta['effort']}"
+        self.line(draw, (24, 99), mode, 18, "#a2a9b7", 1140)
+        playback = "共同焦点 1×" if focus else f"共同播放 {float(rate):g}×"
+        self.line(draw, (1180, 99), f"{playback} · 共同源时间 {float(elapsed_ns / NS):.2f}s", 20, width=710)
+        selected = [self.panel(canvas, draw, segment, take, side, elapsed_ns)
+                    for side, take in enumerate((segment.left, segment.right))]
+        self.line(draw, (24, 1061), "墙钟来自各 take 的节点单调钟；无新观测保持上次实拍图，不推断中间运动；结束后冻结计时。",
+                  13, "#a2a9b7", 1860)
+        return canvas, selected
+
+    def card(self, outro: bool):
+        canvas = self.Image.new("RGB", (WIDTH, HEIGHT), "#0d1420")
+        draw = self.ImageDraw.Draw(canvas)
+        heading = "工程验收·无模型" if self.acceptance else self.plan.raw["title"]
+        self.line(draw, (100, 210), heading, 52, "#e8b365" if self.acceptance else "#e6edf3", 1720)
+        if self.acceptance:
+            lines = ["真实录制 / 静止保持 · 仅核对采集、对时、排版与导出", "不是模型演示、策略比较、成功率或反事实收益证据"]
+        else:
+            lines = ["相同任务 / seed / model / effort；每段独立配对，no-VLA", "仅显示来源中已有的事件与测量；不外推速度收益或成功率"]
+        lines += ["共同墙钟起点、共同播放速度；焦点区间双方均为 1×", "不跳过等待，不补造机器人运动；无新观测时保持已观测图像",
+                  "已结束的一侧冻结本 take 计时，不把结束后的画面保持算作等待"]
+        if outro:
+            lines += ["实测数字作用域：该 take / 该事件；并行状态计时不可直接相加", "证据来源、完整标签与逐段回放映射见同名 receipt；人工视觉 QA 尚待确认"]
+            if not self.acceptance:
+                last = self.plan.segments[-1]
+                lines.append(f"末段各 take 实测墙钟：Baseline {last.left.duration_ns / NS:.2f}s；Harness {last.right.duration_ns / NS:.2f}s")
+                mechanism = {"early_stop": "early_stop", "async_admission": "admit", "evolution": "reuse"}[self.plan.raw["mode"]]
+                measured = [e for e in last.right.events if e.kind == mechanism]
+                if measured:
+                    lines.append("末段 Harness · " + event_caption(max(measured, key=lambda e: e.end_ns), last.right.raw["ended_ns"]))
+        for row, line in enumerate(lines):
+            self.line(draw, (100, 340 + row * 65), line, 28, "#a2a9b7", 1720)
+        return canvas
+
+
+def source_snapshot(take: Take) -> dict:
+    return {"path": str(take.path), "sha256": take.sha256, "normalized": take.raw,
+            "verified_sources": take.sources,
+            "frames": [{"index": i, "mono_ns": f.mono_ns, "capture_mono_ns": f.capture_mono_ns,
+                        "main": str(f.main), "wrist": str(f.wrist),
+                        "main_sha256": f.main_sha256, "wrist_sha256": f.wrist_sha256,
+                        "main_size": list(f.main_size), "wrist_size": list(f.wrist_size)}
+                       for i, f in enumerate(take.frames)],
+            "metric_sources": [{"event_index": e.index, "kind": e.kind, "label": e.label,
+                                "value": e.value, "scope": "this event in this take",
+                                "start_ns": e.start_ns, "end_ns": e.end_ns,
+                                "source": e.raw.get("source")}
+                               for e in take.events if e.value is not None]}
+
+
+def add_run(runs: list[dict], frame: int, selected: tuple[int, bool]) -> None:
+    index, ended = selected
+    if (runs and runs[-1]["observation_index"] == index and runs[-1]["ended"] == ended
+            and runs[-1]["stop_frame_exclusive"] == frame):
+        runs[-1]["stop_frame_exclusive"] = frame + 1
+    else:
+        runs.append({"first_frame": frame, "stop_frame_exclusive": frame + 1,
+                     "observation_index": index, "ended": ended})
+
+
+def encode(plan: Plan, painter: Painter, destination: Path, ffmpeg: str) -> tuple[list[str], list[dict]]:
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+               "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{WIDTH}x{HEIGHT}",
+               "-framerate", str(FPS), "-i", "pipe:0", "-an", "-c:v", "libx264",
+               "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(FPS),
+               "-movflags", "+faststart", "-f", "mp4", str(destination)]
+    maps = []
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors) as process:
+            assert process.stdin is not None
+            try:
+                if plan.intro_frames:
+                    image = painter.card(False).tobytes()
+                    for _ in range(plan.intro_frames):
+                        process.stdin.write(image)
+                for segment in plan.segments:
+                    runs: list[list[dict]] = [[], []]
+                    for span in segment.spans:
+                        for frame in range(span.first_frame, span.first_frame + span.frame_count):
+                            image, selected = painter.frame(segment, span.source_at(frame), span.rate, span.focus)
+                            process.stdin.write(image.tobytes())
+                            for side in (0, 1):
+                                add_run(runs[side], frame, selected[side])
+                    last = segment.spans[-1]
+                    image, selected = painter.frame(segment, Fraction(segment.duration_ns), last.rate, last.focus)
+                    process.stdin.write(image.tobytes())
+                    for side in (0, 1):
+                        add_run(runs[side], segment.terminal_frame, selected[side])
+                    maps.append({"title": segment.title, "first_frame": segment.first_frame,
+                                 "terminal_endpoint_hold_frame": segment.terminal_frame,
+                                 "source_duration_ns": segment.duration_ns,
+                                 "spans": [span.receipt() for span in segment.spans],
+                                 "left": source_snapshot(segment.left), "right": source_snapshot(segment.right),
+                                 "observation_runs": {"left": runs[0], "right": runs[1]}})
+                if plan.outro_frames:
+                    image = painter.card(True).tobytes()
+                    for _ in range(plan.outro_frames):
+                        process.stdin.write(image)
+                process.stdin.close()
+                status = process.wait()
+            except BaseException as exc:
+                process.kill()
+                process.wait()
+                if isinstance(exc, BrokenPipeError):
+                    errors.seek(0)
+                    raise InputError("ffmpeg stopped: " + errors.read().decode("utf-8", "replace")) from exc
+                raise
+            errors.seek(0)
+            require(status == 0, "ffmpeg failed: " + errors.read().decode("utf-8", "replace"))
+    return command, maps
+
+
+def probe_clip(path: Path, ffprobe: str, expected_frames: int) -> tuple[list[str], dict]:
+    command = [ffprobe, "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(path)]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    facts = json.loads(result.stdout)
+    streams = facts.get("streams", [])
+    require(len(streams) == 1 and streams[0].get("codec_type") == "video", "Clip must contain one video stream")
+    video = streams[0]
+    expected = {"codec_name": "h264", "pix_fmt": "yuv420p", "width": WIDTH, "height": HEIGHT}
+    for key, value in expected.items():
+        require(video.get(key) == value, f"ffprobe {key}: expected {value}, got {video.get(key)}")
+    for key in ("r_frame_rate", "avg_frame_rate"):
+        require(Fraction(video.get(key, "0/1")) == FPS, f"ffprobe {key} is not 30 fps")
+    require(int(video.get("nb_read_frames", -1)) == expected_frames, "Encoded frame count differs from replay map")
+    return command, facts
+
+
+def fresh_path(path: Path) -> Path:
+    path = path.expanduser().absolute()
+    path = path.parent.resolve(strict=True) / path.name
+    require(not os.path.lexists(path), f"Output already exists (never overwritten): {path}")
+    return path
+
+
+def check_output_name(mode: str, output: Path) -> None:
+    require(output.suffix.lower() == ".mp4", "Output must have an .mp4 extension")
+    if mode == "acceptance":
+        require(output.name.startswith("acceptance-"), "Engineering checks require an acceptance- filename")
+        require(not re.search(r"(?:^|[^a-z0-9])t[123](?:[^a-z0-9]|$)", output.stem, re.I),
+                "Acceptance must not use official-looking T1/T2/T3 filenames")
+
+
+def confirm_inputs_unchanged(plan: Plan) -> None:
+    require(digest(plan.path) == plan.sha256, "Plan changed during rendering")
+    checked = set()
+    for segment in plan.segments:
+        for take in (segment.left, segment.right):
+            require(digest(take.path) == take.sha256, f"Take changed during rendering: {take.path}")
+            validate_evidence(take, plan.raw["mode"])
+            for frame in take.frames:
+                for camera in ("main", "wrist"):
+                    path = getattr(frame, camera)
+                    if path not in checked:
+                        require(digest(path) == getattr(frame, camera + "_sha256"), f"Image changed during rendering: {path}")
+                        checked.add(path)
+
+
+def render(plan_path: Path, output: Path, receipt_path: Path | None = None,
+           font_path: Path | None = None) -> dict:
+    output = fresh_path(output)
+    receipt_path = fresh_path(receipt_path if receipt_path is not None else output.with_name(output.name + ".receipt.json"))
+    require(output != receipt_path, "Clip and receipt paths must differ")
+    plan = load_plan(plan_path)
+    check_output_name(plan.raw["mode"], output)
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    require(ffmpeg is not None and ffprobe is not None, "Install ffmpeg and ffprobe locally")
+    if font_path is None:
+        font_path = next((Path(p) for p in FONT_CANDIDATES if Path(p).is_file()), None)
+    require(font_path is not None, "No Chinese font found; supply --font CJK_FONT")
+    font_path = font_path.expanduser().resolve(strict=True)
+    painter = Painter(plan, font_path)
+    font_sha256 = digest(font_path)
+    with tempfile.TemporaryDirectory(prefix=".demo-render-", dir=output.parent) as working:
+        temporary_clip = Path(working) / "encoded.mp4"
+        encode_command, maps = encode(plan, painter, temporary_clip, ffmpeg)
+        probe_command, facts = probe_clip(temporary_clip, ffprobe, plan.frame_count)
+        confirm_inputs_unchanged(plan)
+        require(digest(font_path) == font_sha256, "Display font changed during rendering")
+        clip_sha256 = digest(temporary_clip)
+        receipt = {
+            "schema": "pyrua-demo-render-receipt-v1", "mode": plan.raw["mode"],
+            "engineering_only": plan.raw["mode"] == "acceptance",
+            "output": str(output), "clip_sha256": clip_sha256, "clip_bytes": temporary_clip.stat().st_size,
+            "plan": {"path": str(plan.path), "sha256": plan.sha256, "normalized": plan.raw},
+            "renderer": {"path": str(Path(__file__).resolve()), "sha256": digest(Path(__file__)),
+                         "font": str(font_path), "font_sha256": font_sha256},
+            "video": {"width": WIDTH, "height": HEIGHT, "fps": FPS, "frame_count": plan.frame_count,
+                      "duration_s": ratio(Fraction(plan.frame_count, FPS)),
+                      "intro_frames": plan.intro_frames, "outro_frames": plan.outro_frames},
+            "encode_command": encode_command,
+            "probe": {"command": probe_command, "input_sha256": clip_sha256, "facts": facts,
+                      "note": "Probed private temporary clip; publication uses a hard link to identical bytes."},
+            "replay": {"frame_ranges": "zero-based, stop exclusive", "source_unit": "elapsed nanoseconds from each take.started_ns",
+                       "sampling": "latest frame with mono_ns <= take.started_ns + min(common_elapsed_ns,take_duration_ns); -1 is black",
+                       "timers": "clamped at own take end; per-state interval unions, never sums of overlapping calls",
+                       "no_temporal_interpolation": True, "segments": maps},
+            "layout": {"left": {camera: camera_box(PANEL_X[0], camera) for camera in ("main", "wrist")},
+                       "right": {camera: camera_box(PANEL_X[1], camera) for camera in ("main", "wrist")},
+                       "fit": "full aspect ratio, letterboxed, no crop; no HUD drawn inside camera rectangles",
+                       "timeline_colors": {"main": "grey", "action": "green", "prewrite/fork": "blue"}},
+            "qa": {"ffprobe": "passed", "visual_review": "pending human review",
+                   "required_visual_checks": ["Chinese glyphs legible; no truncated critical labels",
+                                              "Both main views preserve full gripper/scene; wrist stays in reserved area",
+                                              "No future observation, fabricated motion, or missing wait interval",
+                                              "Overlapping timeline lanes visible; focus and rate labels correct",
+                                              "Finished side visibly ended, not counted as waiting",
+                                              "Acceptance has no model/policy/comparative benefit claims"],
+                   "metric_source_location": "replay.segments[].{left,right}.{normalized.events,metric_sources}",
+                   "claims": "Only supplied measured events and node-clock durations; no speedup, success-rate, or counterfactual estimates"}}
+        with tempfile.TemporaryDirectory(prefix=".demo-receipt-", dir=receipt_path.parent) as receipt_work:
+            temporary_receipt = Path(receipt_work) / "receipt.json"
+            with temporary_receipt.open("x", encoding="utf-8") as stream:
+                json.dump(receipt, stream, ensure_ascii=False, allow_nan=False, indent=2)
+                stream.write("\n")
+            published = []
+            try:
+                for source, destination in ((temporary_clip, output), (temporary_receipt, receipt_path)):
+                    os.link(source, destination)  # Atomic no-clobber publication; no shell interpolation.
+                    published.append((source, destination))
+            except BaseException:
+                for source, destination in published:
+                    if destination.exists() and os.path.samestat(source.stat(), destination.lstat()):
+                        destination.unlink()
+                raise
+    return {"output": str(output), "receipt": str(receipt_path), "clip_sha256": clip_sha256,
+            "frames": plan.frame_count, "visual_qa": "pending"}
+
+
+def verified_source(take: Take, reference: Any, name: str) -> dict:
+    require(isinstance(reference, dict), f"{name} needs a local path/sha256 evidence reference")
+    expected = reference.get("sha256")
+    require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) is not None,
+            f"{name} needs a lowercase SHA-256")
+    path = local_path(take.path.parent, reference.get("path"), name)
+    require(path != take.path, f"{name} cannot cite the normalized take itself")
+    require(path.is_file() and digest(path) == expected, f"{name} source digest mismatch: {path}")
+    return {"path": str(path), "sha256": expected}
+
+
+def selected_source_record(path: Path, reference: dict) -> dict:
+    with path.open(encoding="utf-8") as stream:
+        if "line" in reference:
+            wanted = integer(reference["line"], "source.line", 1)
+            selected = next((line for index, line in enumerate(stream, 1) if index == wanted), None)
+            require(selected is not None, "Source line does not exist")
+            record = json.loads(selected, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+        else:
+            record = json.load(stream, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+    pointer = reference.get("pointer", "")
+    require(isinstance(pointer, str) and (pointer == "" or pointer.startswith("/")),
+            "source.pointer must be an RFC6901 JSON pointer")
+    for token in pointer.split("/")[1:]:
+        require(re.search(r"~(?![01])", token) is None, "Invalid JSON pointer escape")
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(record, dict):
+            require(key in record, "Source pointer key does not exist")
+            record = record[key]
+        elif isinstance(record, list):
+            require(re.fullmatch(r"0|[1-9][0-9]*", key) is not None and int(key) < len(record),
+                    "Source pointer array index does not exist")
+            record = record[int(key)]
+        else:
+            raise InputError("Source pointer traverses a non-container")
+    require(isinstance(record, dict), "Source selector must identify one event record")
+    return record
+
+
+def same_json(left: Any, right: Any) -> bool:
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def verified_event_source(take: Take, event: Event) -> dict:
+    reference = event.raw.get("source")
+    source = verified_source(take, reference, f"events[{event.index}].source")
+    record = selected_source_record(Path(source["path"]), reference)
+    expected = {"episode": take.raw["episode"], "kind": event.kind,
+                "start_ns": event.start_ns, "end_ns": event.end_ns}
+    for key, value in expected.items():
+        require(type(record.get(key)) is type(value) and record[key] == value,
+                f"Formal event source mismatch: {key}")
+    measured = record.get("value")
+    if event.value is None:
+        require(measured is None, "Formal event omits the source measurement")
+    else:
+        require(type(measured) in (int, float) and math.isfinite(measured) and measured == event.value,
+                "Formal event source mismatch: value")
+    outcomes = {"early_stop": "stopped", "admit": "admitted", "reuse": "completed_hit", "disturbance": "applied"}
+    if event.kind in outcomes:
+        outcome = outcomes[event.kind]
+        require(record.get("outcome") == outcome and event.raw.get("outcome", outcome) == outcome,
+                f"Formal {event.kind} source does not prove outcome:{outcome}")
+    if event.kind == "fork":
+        text(event.raw.get("outcome"), "fork outcome")
+        require(event.raw["outcome"] == record.get("outcome"), "Fork outcome differs from its source")
+    for key in ("fork_id", "artifact_id", "version_sha256", "fork_name", "code_name"):
+        if key in event.raw:
+            text(event.raw[key], key)
+            require(event.raw[key] == record.get(key), f"Formal event source mismatch: {key}")
+    if event.kind == "disturbance":
+        require(event.raw.get("physical") is True and record.get("physical") is True,
+                "Disturbance requires an actually applied physical operation")
+        spec = event.raw.get("disturbance_spec")
+        require(isinstance(spec, dict), "Physical disturbance requires disturbance_spec")
+        for key in ("operation", "target"):
+            text(spec.get(key), f"disturbance_spec.{key}")
+        for key in ("parameters", "trigger"):
+            require(isinstance(spec.get(key), dict) and bool(spec[key]), f"disturbance_spec.{key} must be nonempty")
+        require(same_json(spec, record.get("disturbance_spec")), "Physical disturbance spec differs from source")
+    if event.kind == "reuse":
+        integer(event.value, "completed reuse hits", 1)
+        text(event.raw.get("artifact_id"), "reuse artifact_id")
+        require(isinstance(event.raw.get("version_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", event.raw["version_sha256"]) is not None,
+                "Completed reuse must identify an exact version_sha256")
+    for key in ("line", "pointer"):
+        if key in reference:
+            source[key] = reference[key]
+    return source
+
+
+def validate_formal_segments(segments: list[Segment], mode: str) -> None:
+    """Cross-take constraints; called only after each event's source is bound."""
+    if mode == "early_stop":
+        for segment in segments:
+            disturbances = [[e for e in take.events if e.kind == "disturbance"] for take in (segment.left, segment.right)]
+            require(all(len(events) == 1 for events in disturbances),
+                    "Early-stop pairs require exactly one measured physical disturbance per side")
+            left, right = (events[0] for events in disturbances)
+            require(same_json(left.raw["disturbance_spec"], right.raw["disturbance_spec"]),
+                    "Early-stop pair physical disturbances are not matched")
+            require(any(e.kind == "early_stop" and e.start_ns >= right.end_ns for e in segment.right.events),
+                    "Harness early stop must follow the measured physical disturbance")
+    if mode != "evolution":
+        return
+    require(len(segments) >= 2 and segments[0].phase == "cold"
+            and all(segment.phase == "warm" for segment in segments[1:]),
+            "Evolution requires an initial phase:cold followed by phase:warm segments")
+    cold = segments[0]
+    forks = [e for e in cold.right.events if e.kind == "fork" and e.raw.get("outcome") == "completed"]
+    require(len(forks) >= 2, "Cold evolution requires at least two genuinely completed forks")
+    versions, fork_ids = set(), set()
+    for event in forks:
+        fork_id = text(event.raw.get("fork_id"), "completed fork_id")
+        require(fork_id not in fork_ids, "Completed cold forks must have distinct identities")
+        fork_ids.add(fork_id)
+        artifact = text(event.raw.get("artifact_id"), "completed fork artifact_id")
+        version = event.raw.get("version_sha256")
+        require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{64}", version) is not None,
+                "Completed cold forks must identify exact version_sha256 values")
+        versions.add((artifact, version))
+    require(any(max(a.start_ns, b.start_ns) < min(a.end_ns, b.end_ns)
+                for index, a in enumerate(forks) for b in forks[index + 1:]),
+            "Cold completed forks must have measured temporal overlap")
+    seeds = {cold.left.raw["seed"]}
+    for warm in segments[1:]:
+        require(warm.left.raw["seed"] not in seeds, "Warm evolution must use a distinct seed")
+        seeds.add(warm.left.raw["seed"])
+        for key in ("task", "model", "effort"):
+            require(warm.left.raw[key] == cold.left.raw[key], f"Evolution changes {key} across seeds")
+        hits = [e for e in warm.right.events if e.kind == "reuse"]
+        require(bool(hits), "Warm evolution requires completed reuse hits")
+        for event in hits:
+            integer(event.value, "warm completed hits", 1)
+            require(event.raw.get("outcome") == "completed_hit"
+                    and (event.raw.get("artifact_id"), event.raw.get("version_sha256")) in versions,
+                    "Warm hit must complete against an unchanged cold artifact version")
+
+
+def validate_capture(take: Take, reference: dict) -> list[dict]:
+    capture = verified_source(take, reference, "verification.capture")
+    capture_path = Path(capture["path"])
+    header_path = capture_path.parent / "camera.json"
+    header = read_json(header_path)
+    require(header.get("schema") == "pyrua-demo-camera-v1", "Capture needs a deployed camera.json header")
+    for key in ("episode", "boot_id"):
+        require(header.get(key) == take.raw[key], f"Camera header mismatch: {key}")
+    text(header.get("host"), "camera host")
+    require(integer(header.get("mono_ns"), "camera header mono_ns") <= take.started_ns,
+            "Camera was initialized after the take started")
+    rows = {}
+    previous = -1
+    with capture_path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+            require(isinstance(row, dict) and row.get("event") in {"reset", "step"},
+                    f"Unexpected capture row at {capture_path}:{line_number}")
+            timestamp = integer(row.get("mono_ns"), "capture mono_ns")
+            require(timestamp > previous, "Raw capture timestamps must be strictly increasing")
+            previous = timestamp
+            require(isinstance(row.get("physics_begin"), dict) and isinstance(row.get("physics_return"), dict),
+                    "Capture row lacks native-operation clock boundaries")
+            a = integer(row["physics_begin"].get("mono_ns"), "physics_begin.mono_ns")
+            b = integer(row["physics_return"].get("mono_ns"), "physics_return.mono_ns")
+            require(a <= b <= timestamp, "Capture is not timestamped after its native operation")
+            rows[timestamp] = row
+    expected = [timestamp for timestamp in rows if take.started_ns <= timestamp <= take.raw["ended_ns"]]
+    earlier = [timestamp for timestamp in rows if timestamp < take.started_ns]
+    if earlier and (not expected or expected[0] > take.started_ns):
+        expected.insert(0, max(earlier))
+    require([frame.capture_mono_ns for frame in take.frames] == expected,
+            "Normalized take must preserve every in-range observation and the latest available pre-start pair")
+    for frame in take.frames:
+        row = rows[frame.capture_mono_ns]
+        views = row.get("views")
+        require(isinstance(views, dict), "Capture row lacks paired views")
+        for camera in ("main", "wrist"):
+            view = views.get(camera)
+            require(isinstance(view, dict), f"Capture row lacks {camera}")
+            source_path = local_path(capture_path.parent, view.get("path"), f"capture {camera}")
+            require(view.get("sha256") == getattr(frame, camera + "_sha256"), "Normalized image differs from recorded image")
+            require((view.get("width"), view.get("height")) == getattr(frame, camera + "_size"),
+                    "Normalized image dimensions differ from capture metadata")
+            require(digest(source_path) == view["sha256"], f"Raw camera image changed: {source_path}")
+    return [capture, {"path": str(header_path.resolve()), "sha256": digest(header_path)}]
+
+
+def validate_qualification(take: Take, reference: dict) -> list[dict]:
+    proof = verified_source(take, reference, "verification.qualification")
+    proof_path = Path(proof["path"])
+    qualification = read_json(proof_path)
+    native = qualification.get("schema") == "pyrua-demo-native-qualification-v1"
+    require(native or qualification.get("schema") == "pyrua-demo-model-qualification-v1",
+            "Unknown model qualification schema")
+    for key in ("episode", "task", "seed", "model", "boot_id", "no_vla"):
+        require(qualification.get(key) == take.raw[key], f"Qualification identity mismatch: {key}")
+    effort_key = "reasoning_effort" if native else "effort"
+    require(qualification.get(effort_key) == take.raw["effort"], "Qualification effort mismatch")
+    expected_arm = "original-1.0/cells" if native else take.raw["arm"]
+    require(qualification.get("arm") == expected_arm and (not native or take.raw["arm"] == "baseline"),
+            "Qualification arm mismatch")
+    require(qualification.get("qualified") is True and qualification.get("environment_success") is True
+            and qualification.get("host_status") == "completed" and "transport_terminal" in qualification
+            and qualification["transport_terminal"] is None,
+            "Formal modes require a genuine normal qualified run, not a transport failure or camera check")
+    integer(qualification.get("actual_requests"), "qualification actual_requests", 1)
+    integer(qualification.get("stateful_calls"), "qualification stateful_calls", 1)
+    a_key, b_key = ("started_monotonic_ns", "ended_monotonic_ns") if native else ("started_ns", "ended_ns")
+    a = integer(qualification.get(a_key), a_key)
+    b = integer(qualification.get(b_key), b_key)
+    require(a <= take.started_ns < take.raw["ended_ns"] <= b, "Take clocks fall outside the qualified run")
+    if native:
+        source = {"path": qualification.get("original_result"), "sha256": qualification.get("result_sha256")}
+    else:
+        source = qualification.get("source")
+    require(isinstance(source, dict), "Qualification must cite a raw result source")
+    source = dict(source)
+    source["path"] = str(local_path(proof_path.parent, source.get("path"), "qualification source"))
+    raw_result = verified_source(take, source, "qualification source")
+    require(raw_result["path"] != proof["path"], "Qualification cannot cite itself")
+    return [proof, raw_result]
+
+
+def validate_evidence(take: Take, mode: str) -> None:
+    verification = take.raw.get("verification")
+    require(isinstance(verification, dict) and verification.get("schema") == "pyrua-demo-verification-v1",
+            "Take needs normalizer verification: pyrua-demo-verification-v1")
+    require(verification.get("real_capture") is True and verification.get("clock") == "node_monotonic_ns",
+            "Take must bind real node-monotonic camera evidence")
+    sources = validate_capture(take, verification.get("capture"))
+    if mode == "acceptance":
+        require(take.raw["model"] == "none" and take.raw["effort"] == "none"
+                and verification.get("normal_model_run") is False,
+                "Acceptance is an explicit no-model engineering check")
+        require(all(e.kind in {"action", "disturbance"} for e in take.events),
+                "No synthetic model, decision, admission, early-stop, reuse or token events in acceptance")
+    else:
+        require(take.raw["model"].lower() not in {"none", "mock", "fixture", "synthetic"}
+                and verification.get("normal_model_run") is True,
+                "Formal modes require normal real-model evidence on both arms")
+        sources += validate_qualification(take, verification.get("qualification"))
+        require(any(e.kind == "main" and e.end_ns > e.start_ns for e in take.events)
+                and any(e.kind == "action" and e.end_ns > e.start_ns for e in take.events),
+                "Formal takes need measured model and action intervals")
+        if take.raw["arm"] == "harness" and mode != "evolution":
+            mechanism = {"early_stop": "early_stop", "async_admission": "admit"}[mode]
+            require(any(e.kind == mechanism for e in take.events), f"Missing genuine {mechanism} evidence")
+            if mode == "async_admission":
+                blue = [e for e in take.events if e.kind in {"prewrite", "fork"}]
+                foreground = [e for e in take.events if e.kind in {"main", "action"}]
+                require(any(max(a.start_ns, b.start_ns) < min(a.end_ns, b.end_ns)
+                            for a in blue for b in foreground),
+                        "Async admission needs measured preparation/foreground overlap")
+    for event in take.events:
+        source = (verified_source(take, event.raw.get("source"), f"events[{event.index}].source")
+                  if mode == "acceptance" else verified_event_source(take, event))
+        sources.append(source)
+    if take.sources is not None:
+        require(take.sources == sources, "Evidence changed during rendering")
+    take.sources = sources
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path, help="pyrua-demo-edit-v1 JSON; take paths are relative to it")
+    parser.add_argument("output", type=Path, help="fresh .mp4; acceptance requires an acceptance- filename")
+    parser.add_argument("--receipt", type=Path, help="fresh JSON receipt (default OUTPUT.mp4.receipt.json)")
+    parser.add_argument("--font", type=Path, help="Chinese-capable TrueType/OpenType font; auto-detect Noto/WenQuanYi otherwise")
+    args = parser.parse_args()
+    try:
+        result = render(args.plan, args.output, args.receipt, args.font)
+    except (InputError, OSError, ImportError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
+        parser.exit(2, f"demo_render: {exc}\n")
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

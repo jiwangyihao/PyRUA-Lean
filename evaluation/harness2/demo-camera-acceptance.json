@@ -1,0 +1,127 @@
+{
+  "schema": "pyrua-demo-instrumentation-evidence-v1",
+  "scope": "Engineering check only. No real model inference in the clip; none of the three requested comparisons is qualified.",
+  "source_checkpoint_commit": "1bdcb1462d48059c23c3909567c1c5920ff3f81e",
+  "node": "dag-gpu-9026",
+  "directory": "/var/tmp/pyrua-harness2-demos",
+  "manifest_sha256": "84504a7f3257aeb65c5c14e73baa5b591ecf0819fef7de13dc64271812646745",
+  "engineering_acceptance": {
+    "status": "verified_non_policy_clip",
+    "counts_as_requested_demo": false,
+    "node": "dag-gpu-9026",
+    "file": "engineering/camera-dfdbbsji-b/acceptance-camera-clock.mp4",
+    "sha256": "8c1b9e23f3ad1d5122c0b799513a9a9802898128426d43a22e7b6e1e0b8ff266",
+    "duration_s": 5.2,
+    "video": {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "codec": "h264",
+      "pix_fmt": "yuv420p",
+      "frames": 156,
+      "duration_s": 5.2
+    },
+    "raw_inputs_on_node": "/var/tmp/pyrua-demo-camera.DFdbBsJI/reset-aware",
+    "render_receipt": "engineering/camera-dfdbbsji-b/acceptance-camera-clock.receipt.json",
+    "render_receipt_sha256": "a7cbdbd4db22c0f03b576fae89ce834bd9dd0b3daabcdd3d30fa0fd14f206456",
+    "decoded_qa": "engineering/camera-dfdbbsji-b/visual-qa.json",
+    "decoded_qa_sha256": "9d8ed0241d799bbc43e52ea5b05cb203fcd04aec2818f89c91a65f58d1c5fed7",
+    "inspection_sheet": "engineering/camera-dfdbbsji-b/inspection-sheet.jpg",
+    "inspection_sheet_sha256": "da27bcae79da4645bc0480c13d0affe36baebe304cf246fe59b909cb133ffc57",
+    "model_requests": 0
+  },
+  "decoded_qa": {
+    "schema": "pyrua-demo-decoded-qa-v1",
+    "purpose": "engineering-only; no model, task-success or comparative performance claim",
+    "clip": "acceptance-camera-clock.mp4",
+    "clip_sha256": "8c1b9e23f3ad1d5122c0b799513a9a9802898128426d43a22e7b6e1e0b8ff266",
+    "render_receipt_sha256": "a7cbdbd4db22c0f03b576fae89ce834bd9dd0b3daabcdd3d30fa0fd14f206456",
+    "generator_sha256": "f28219b4a3aa171df28176703399e0347dd7c74fb9a1c486dcc5883c6bdaa512",
+    "remote_capture_root": "/var/tmp/pyrua-demo-camera.DFdbBsJI/reset-aware",
+    "video": {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "codec": "h264",
+      "pix_fmt": "yuv420p",
+      "frames": 156,
+      "duration_s": 5.2
+    },
+    "all_frames_decoded": true,
+    "black_frame_test": {
+      "scale": [
+        320,
+        180
+      ],
+      "black_luma_cutoff": 16,
+      "reject_near_black_fraction": 0.98,
+      "maximum_observed_near_black_fraction": 0.236441,
+      "minimum_observed_mean_luma": 22.32,
+      "black_frames": 0
+    },
+    "visual_inspection": {
+      "sample_frames": [
+        0,
+        18,
+        36,
+        57,
+        73,
+        98,
+        129,
+        155
+      ],
+      "sheet": "inspection-sheet.jpg",
+      "sheet_sha256": "da27bcae79da4645bc0480c13d0affe36baebe304cf246fe59b909cb133ffc57",
+      "method": "Decoded actual MP4 and inspected title, action, hold, end and closing frames; no black sampled picture or overlap of HUD text with either native camera region.",
+      "scope": "QA of engineering layout/codec and camera/clock capture only, not of any official comparison."
+    },
+    "publication": {
+      "real_camera": true,
+      "boot_id": "3c68a4a3-7425-4490-b1f7-c54489bc6de0",
+      "one_action_per_side": true,
+      "model_requests": 0,
+      "official_film": false
+    },
+    "measurements": {
+      "baseline": {
+        "step_count": 24,
+        "initial_opening_m": 0.04106655918645479,
+        "final_opening_m": 0.07870739402463053,
+        "camera_pairs_including_all_bootstrap_resets": 26,
+        "sha256_of_motion_receipt": "da7a77734899a44daaac4d84683e2e285f025cc8d5d843baaa540cc5ca9ccd14"
+      },
+      "harness": {
+        "step_count": 24,
+        "initial_opening_m": 0.04106655918645479,
+        "final_opening_m": 0.07870739402463053,
+        "camera_pairs_including_all_bootstrap_resets": 26,
+        "sha256_of_motion_receipt": "c44ef6e84567e45a25c42c9aef17141702a76c3c57b8f0ba4abc4632f86ddeba"
+      }
+    }
+  },
+  "recovery": {
+    "file": "evidence/demo-dw2puu70/cooldown-recovery.json",
+    "sha256": "a6b4cce9984e57038f86759358d438123e691164f2f8abc88817fbc8e7133845",
+    "first_upstream_http_status": 429,
+    "seconds_since_baseline_request": 2486.008,
+    "automatic_retries": 0
+  },
+  "requested_films_produced": 0,
+  "control_and_node_verified_files": 37,
+  "renderer_used_sha256": "f28219b4a3aa171df28176703399e0347dd7c74fb9a1c486dcc5883c6bdaa512",
+  "delivered_source_sha256": {
+    "demo_camera.py": "f8e43284f0170c37d8dc17a50b6b6266fc8ba30c7feb78b3cc89372ee84108ad",
+    "demo_motion_check.py": "93910dde8f242cd16d6be42a0abe07cc44d8af4614833f0e730069768202d710",
+    "demo_check_edit.py": "16f3e4250745d102b2f48a3e96ec1ac7e6c278cb3ac2049ccd4c73803d2fe340",
+    "demo_render.py": "aa813d09191c750422875c29e14186f768e1b2e4cc184375c832964a1e8422e3",
+    "demo_render_test.py": "099079337412c4a5e644823cda4cfb4d0c097cca794995f512a500fc092c4375"
+  },
+  "unit_tests": {
+    "command": "python -m unittest evaluation.harness2.demo_render_test",
+    "summary": [
+      "Ran 19 tests in 0.003s",
+      "",
+      "OK"
+    ]
+  }
+}
