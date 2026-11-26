@@ -73,6 +73,22 @@ For TS, the gateway recorded one model POST and blocked an attempted replay on f
 
 The new prewriter retained the bounded public submission context and actual images. In the fresh seed-2/3 TS/Python admission pairs, **one actual grant caused an independently observed gripper closure**, with matching candidate code, fresh predecessor state and 6,099 ms measured predecessor/prewrite overlap. That program did **not** complete cleanly. The post-action monitor's predicate was 0.38 and its plurality category `target_mismatch_or_drift`; the existing host consistency rule triggered a fail-closed stop. The action is not replayed and the error is not reclassified as a complete program. The Python quartet had not been dispatched on the controller when execution moved to DAG.
 
+## Direct DAG release: Python handoff and initial admission timings
+
+[Direct-DAG receipts](direct-dag-results.json) place the coordinator, native DSH and simulator on `dag-gpu-9026`, with a matched owned GPU process on B20Z device 1. The SDK's `landlock-run` reported partial enforcement and passed the actual workspace-write/control-write check. Only the authenticated OMP model transport stayed on the controller. The initial native-loader packaging failure produced no episode model requests or robot actions; it is not counted as a successful deployment.
+
+**T2-4 passed for the Python streaming cold/warm path.** At seed 2 the streaming executor accepted the original flight (`handoff=true`, three declarations and one improvement), with no additional child or repair. The warm streaming repository recorded four entries and four normal unchanged-version completions, including a physical action.
+
+| Direct controlled cold | Full | Streaming |
+|---|---:|---:|
+| Exposed child wait (ms) | 22,344 | 7,177 |
+| Children started / completed | 4 / 4 | 4 / 4 |
+| Child/parent generation overlap (ms) | 0 | 5,762 |
+
+The separate full/warm control stopped before motion when an upstream replay was blocked; it did not pass. This one paired timing is not an efficacy estimate.
+
+At the standard 2,000 ms post-program wait, the four direct admission attempts at seeds 4 and 5 produced six author timeouts and three terminal no-candidate responses; none reached a live admission judgment. The eligible author requests were cut off after approximately 8.2–9.4 s total. This site changes predecessor latency, not the safety threshold. Keep these attempts separate from any later timing study.
+
 ## Decision for the benchmark
 
-Stage B remains incomplete at this cutover. One real speculative physical action is stronger evidence than a denial, but not a clean completed speculative program. The earlier Python quartet showed reuse and lower wait but excess cold forks; the TS full/stream comparison was incomplete. The ten-call wire gate passed. Do not pool controller and direct-DAG releases, replay a started action, or infer efficacy from mechanism diagnostics.
+Stage B remains incomplete. The actual Python streaming handoff and warm reuse are now demonstrated without excess forks. The ten-call wire check previously passed. The direct full/warm control and a clean model-admitted speculative execution have not both been demonstrated on this release. Do not pool releases, replay a physical action, or open formal T3 ablations from partial evidence.

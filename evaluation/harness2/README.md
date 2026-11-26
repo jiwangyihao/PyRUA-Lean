@@ -41,6 +41,8 @@ python3 -B "$E/dag_gateway.py" export --ready "$STUDY/gateway/ready.json"   --ph
 
 The wheelhouse is the ten hash-pinned, CPython-3.10-compatible PTC distributions; packing produces an inventory, archive SHA256 and independent bootstrap/manifest pins. Transfer the archive, both sidecars, `dag_bundle.py`, and the safe gateway metadata through verified SSH. Copy **only this gateway's random local capability** via SSH stdin to an exclusive `0600` file outside the target study, source and workspaces. The simulator uses a different, target-generated capability. Use `umask 077` and private (`0700`) parent directories on both machines.
 
+Native compatibility is checked through the official SDK → DSH boot → Cordis loader entry point. Finding a `.node` file or loading it by absolute path is insufficient: its own resolver must see the tested platform dependency. The bundle recreates pnpm's shared fallback only for names and exact targets already in the reachable graph, without a global `NODE_PATH`. A no-model `sdk-minimal` session can also verify the real working-directory RPC before any simulator episode.
+
 Forward **only** the controller gateway. With a dedicated SSH control socket on the controller:
 
 ```sh
