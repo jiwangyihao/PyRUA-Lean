@@ -274,9 +274,13 @@ def _pid_identity(pid):
 
 def _children(pid):
     result = set()
-    for path in Path(f"/proc/{pid}/task").glob("*/children"):
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            result.update(int(value) for value in path.read_text().split())
+    try:
+        for path in Path(f"/proc/{pid}/task").glob("*/children"):
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                result.update(int(value) for value in path.read_text().split())
+    except (FileNotFoundError, ProcessLookupError):
+        # The task directory can disappear during iteration; retain earlier children.
+        pass
     return result
 
 

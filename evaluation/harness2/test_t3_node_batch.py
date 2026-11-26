@@ -798,3 +798,33 @@ def test_local_storage_reserve_stops_before_launch(make_plan, checkpoint_factory
     assert worker(plan, checkpoint).run() == 2
     assert pool.episodes() == []
     assert checkpoint.state["events"][-1]["reason"] == "hard_storage_stop"
+
+
+@pytest.mark.parametrize("reader_name", ["batch", "episode"])
+@pytest.mark.parametrize("error_type", [FileNotFoundError, ProcessLookupError, PermissionError])
+@pytest.mark.parametrize("partial", [False, True])
+def test_task_directory_exit_race_preserves_children_and_ownership_errors(
+        tmp_path, monkeypatch, reader_name, error_type, partial):
+    from evaluation.harness2 import t3_episode as episode
+
+    reader = batch.children if reader_name == "batch" else episode._children
+    pid = 2147483647
+    task_root = Path(f"/proc/{pid}/task")
+    children_file = tmp_path / "children"
+    children_file.write_text("991000001 991000002\n")
+    original_glob = Path.glob
+
+    def disappearing_directory(path, pattern):
+        if path != task_root or pattern != "*/children":
+            yield from original_glob(path, pattern)
+            return
+        if partial:
+            yield children_file
+        raise error_type("task-directory iteration interrupted")
+
+    monkeypatch.setattr(Path, "glob", disappearing_directory)
+    if error_type is PermissionError:
+        with pytest.raises(PermissionError):
+            reader(pid)
+    else:
+        assert reader(pid) == ({991000001, 991000002} if partial else set())

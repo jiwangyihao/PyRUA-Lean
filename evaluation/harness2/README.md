@@ -420,6 +420,12 @@ checks are observations, not exclusive leases: shared workloads can still consum
 memory after admission. Any relocation needs stopped ownership and explicitly
 rebound, unused attempt specifications; valid policy outcomes remain non-retryable.
 
+If a process exits while `/proc/PID/task` is being enumerated, keep descendants
+already discovered and let the existing subreaper observation reconcile adoption.
+Only `FileNotFoundError` and `ProcessLookupError` are handled at this boundary;
+other exceptions retain their failure behavior. Publish repaired source snapshots
+for future plans rather than modifying the code of running or archived attempts.
+
 ### Candidate results are not scientific acceptance
 
 `T3_EXECUTION_TERMINAL`, `T3_ARCHIVE_READY` and `T3_BATCH_COMPLETE` are operational
