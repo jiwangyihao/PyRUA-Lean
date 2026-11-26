@@ -515,3 +515,39 @@ attempts remain untouched, as do ledgers, receipts, capabilities, checkpoints,
 runtimes and keyrings. Links are never traversed. Interrupted quarantines remain
 for explicit recovery; missing original-member proof refuses reclamation rather
 than trusting a self-consistent but corrupted staging copy.
+
+After `reclaim` has completed, a separately authorized final step can remove the
+two large controller copies: the exact configured node export and the retained
+local wire ciphertext. Both must be inside the explicit study root:
+
+```sh
+python evaluation/harness2/t3_retention.py reclaim-local \
+  --config "$RETENTION_CONFIG" --study-root "$STUDY_ROOT"
+```
+
+This publishes an independent original-bound proof and durable intent before
+quarantining either file. It freshly verifies the remote episode/wire archives,
+preserves restore locations, indexes and small receipts, and refuses ambiguous
+interruptions or replacement. Completed repeats verify preserved metadata and
+remote hashes without requiring evicted large files. Source-based `retain` and
+`reclaim` still require their original inputs; restore those inputs before using
+them again after local finalization. Historical v1 acceptance is not upgraded or
+silently accepted by the v2 custody gate.
+
+For a finite explicitly listed set, `t3_custody_queue.py` consumes an authorization,
+accepted ledger and exact manual/collector source descriptors. Its module
+docstring defines `t3-custody-plan-v1`:
+
+```sh
+python evaluation/harness2/t3_custody_queue.py --plan "$CUSTODY_PLAN" \
+  --state "$NEW_PRIVATE_CUSTODY_STATE" --concurrency 1
+```
+
+All listed collectors must durably settle before custody starts. Only the exact
+accepted execution is eligible, including valid environment failures. The queue
+runs `retain`, `reclaim`, then `reclaim-local`, with bounded staging reservations,
+filesystem headroom checks, immutable source/config bindings and durable phase
+diagnostics. It never schedules models, changes scientific credit or retries a
+settled safety refusal. Completed local eviction is revalidated on restart.
+Unaccepted entries remain ineligible. Exit 0 means only the listed eligible
+custody work completed, not that the benchmark or frozen matrix is complete.

@@ -5,6 +5,7 @@ Controller CLI::
 
     python t3_retention.py retain --config retention.json
     python t3_retention.py reclaim --config retention.json
+    python t3_retention.py reclaim-local --config retention.json --study-root /study
 
 The JSON configuration (schema t3-retention-config-v1) requires case_id,
 execution_id, retention_id (fresh operation identity), accepted (existing ledger),
@@ -52,11 +53,21 @@ immutable. The accepted ledger, gateway journal, capabilities, inputs, runtime,
 checkpoints, and every other attempt are never modified. The node archive retains
 its existing postflight verification level; this tool does not claim it restored
 that archive on the controller. _node is the internal SSH transport endpoint.
+
+reclaim-local is finalization, only AFTER a completed reclaim. It revalidates both
+remote ciphertexts and the original-member wire restoration, publishes durable
+original-bound small proof and an immutable intent, then removes ONLY the local
+wire ciphertext and configured original node export inside the explicit study.
+Its completed receipt supports repeat verification without those large files;
+an interrupted operation is never resumed automatically. Restore the originals
+from the receipt's remote locations/index before using retain or reclaim again.
+No missing-file fallback is added to either source-based command.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import os
@@ -204,7 +215,7 @@ def file_record(fd):
                 sha256=digest.hexdigest(), bytes=size)
 
 
-def reject_mounts(fd):
+def reject_mounts(fd, *, boundary=None, descendants=True):
     # st_dev alone misses bind mounts on the same filesystem. Never descend into
     # a mounted input/runtime tree, even if its bytes appeared in the source index.
     target = os.readlink(f"/proc/self/fd/{fd}")
@@ -216,7 +227,9 @@ def reject_mounts(fd):
         fields = row.split()
         require(len(fields) >= 7, "unknown_mount_ownership", target)
         mounted = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
-        require(mounted != root and not mounted.is_relative_to(root), "unsafe_source_mount", str(mounted))
+        require(not (mounted == root or (descendants and mounted.is_relative_to(root))
+                     or (boundary is not None and mounted.is_relative_to(boundary) and root.is_relative_to(mounted))),
+                "unsafe_source_mount", str(mounted))
 
 
 def tree(directory, *, links=False):
@@ -307,8 +320,8 @@ def config(value):
     return value
 
 
-def load_acceptance(cfg):
-    """Bind previously accepted bytes; do not recompute or change scientific judgment."""
+def acceptance_metadata(cfg):
+    """Revalidate the accepted row and preserved originals, never scientific judgment."""
     with pf.regular(cfg["accepted"]) as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
         rows = pf.json_lines(stream.read(), "accepted ledger")
@@ -319,8 +332,8 @@ def load_acceptance(cfg):
     require(accepted.get("case", {}).get("case_id") == cfg["case_id"]
             and accepted.get("execution_id") == cfg["execution_id"] and accepted.get("status") == "valid"
             and type(accepted.get("environment_success")) is bool, "not_accepted", "Case, execution, valid status and genuine bool")
-    raw = {key: pf.read_bytes(cfg[key]) for key in ("postflight", "archive_receipt", "node_export")}
-    verification, archive, exported = (pf.parse(raw[key], key) for key in ("postflight", "archive_receipt", "node_export"))
+    raw = {key: pf.read_bytes(cfg[key]) for key in ("postflight", "archive_receipt")}
+    verification, archive = (pf.parse(raw[key], key) for key in ("postflight", "archive_receipt"))
     pointer = accepted.get("evidence", {}).get("controller_postflight")
     require(pf.same(pointer, dict(path=cfg["postflight"], sha256=pf.sha(raw["postflight"]))),
             "postflight_binding", "Accepted original verification receipt")
@@ -339,9 +352,27 @@ def load_acceptance(cfg):
     require(accepted["evidence"].get("gateway_pending") is False
             and pf.same(accepted["evidence"].get("archive"), archive)
             and pf.same(verification.get("archive"), archive)
-            and verification.get("archive_receipt_sha256") == pf.sha(raw["archive_receipt"])
-            and verification.get("node_export_sha256") == pf.sha(raw["node_export"]),
-            "archive_binding", "Accepted/postflight/export/archive bindings differ")
+            and verification.get("archive_receipt_sha256") == pf.sha(raw["archive_receipt"]),
+            "archive_binding", "Accepted/postflight/archive bindings differ")
+    require(archive.get("source") == cfg["episode"] and archive.get("recipient_fingerprint") == cfg["recipient"],
+            "archive_binding", "Source or pinned recipient differs")
+    under(archive["archive"], cfg["node_archive_parent"], direct=True)
+    binding = dict(case_id=cfg["case_id"], execution_id=cfg["execution_id"], status="valid",
+                   environment_success=accepted["environment_success"], accepted_sha256=pf.sha(pf.encoded(accepted)),
+                   normalized_outcome_sha256=verification["normalized_outcome_sha256"],
+                   postflight_sha256=pf.sha(raw["postflight"]), archive_receipt_sha256=pf.sha(raw["archive_receipt"]),
+                   node_export_sha256=verification["node_export_sha256"],
+                   source_verification_sha256=verification["source_verification_sha256"], archive=archive)
+    return dict(binding=binding, accepted=accepted, verification=verification, raw=raw)
+
+
+def load_acceptance(cfg):
+    """Source-based operations deliberately require the original, complete node export."""
+    acceptance = acceptance_metadata(cfg)
+    raw, verification = acceptance["raw"], acceptance["verification"]
+    raw["node_export"] = pf.read_bytes(cfg["node_export"])
+    require(pf.sha(raw["node_export"]) == verification["node_export_sha256"], "archive_binding", "Original node export hash")
+    exported, archive = pf.parse(raw["node_export"], "node export"), acceptance["binding"]["archive"]
     require(exported.get("schema") == "t3-node-export-v1" and exported.get("case_id") == cfg["case_id"]
             and exported.get("execution_id") == cfg["execution_id"]
             and pf.unblob(exported.get("archive_receipt"), "archive receipt") == raw["archive_receipt"],
@@ -351,16 +382,8 @@ def load_acceptance(cfg):
     pf.archive_binding(archive, pf.parse(original_raw, "original outcome"), original_raw, evidence_raw)
     source_raw = pf.unblob(exported["source_verification"], "source verification")
     require(pf.sha(source_raw) == verification.get("source_verification_sha256"), "export_binding", "Source verification")
-    require(archive.get("source") == cfg["episode"] and archive.get("recipient_fingerprint") == cfg["recipient"],
-            "archive_binding", "Source or pinned recipient differs")
-    under(archive["archive"], cfg["node_archive_parent"], direct=True)
-    binding = dict(case_id=cfg["case_id"], execution_id=cfg["execution_id"], status="valid",
-                   environment_success=accepted["environment_success"], accepted_sha256=pf.sha(pf.encoded(accepted)),
-                   normalized_outcome_sha256=verification["normalized_outcome_sha256"],
-                   postflight_sha256=pf.sha(raw["postflight"]), archive_receipt_sha256=pf.sha(raw["archive_receipt"]),
-                   node_export_sha256=pf.sha(raw["node_export"]), source_verification_sha256=pf.sha(source_raw), archive=archive)
-    return dict(binding=binding, accepted=accepted, verification=verification, exported=exported,
-                raw=raw, original_raw=original_raw, evidence_raw=evidence_raw)
+    return dict(acceptance, exported=exported, original_raw=original_raw, evidence_raw=evidence_raw,
+                ownership_raw=pf.unblob(exported["files"]["owned-processes.json"], "ownership"))
 
 
 def journal(root, execution):
@@ -597,9 +620,7 @@ def remove_tree(source, snapshot, quarantine, before_remove=None):
         parent.check()
 
 
-def reclaim_node(cfg, request):
-    retained_node(cfg, request)
-    original_archive(cfg, request["binding"])
+def node_reclamation_records(cfg, request):
     base = Path(cfg["node_receipts_parent"]) / (cfg["retention_id"] + ".reclaim")
     intent = dict(schema="t3-node-reclamation-intent-v1", binding=request["binding"],
                   retention_sha256=request["retention_sha256"], controller_intent_sha256=request["intent_sha256"],
@@ -608,6 +629,25 @@ def reclaim_node(cfg, request):
                   ("node_work_parent", "node_archive_parent", "node_receipts_parent")})
     complete = dict(schema="t3-node-reclamation-v1", intent_sha256=pf.sha(pf.encoded(intent)),
                     execution_id=cfg["execution_id"], case_id=cfg["case_id"], source=cfg["episode"], source_deleted=True)
+    return base, intent, complete
+
+
+def verify_reclaimed_node(cfg, request):
+    """Read-only finalization prerequisite; never turn a missing receipt into deletion."""
+    original_archive(cfg, request["binding"])
+    base, intent, complete = node_reclamation_records(cfg, request)
+    require(pf.read_bytes(Path(str(base) + ".intent.json")) == pf.encoded(intent)
+            and pf.read_bytes(Path(str(base) + ".json")) == pf.encoded(complete)
+            and not os.path.lexists(cfg["episode"])
+            and not os.path.lexists(Path(cfg["node_work_parent"]) / (".reclaim-" + cfg["retention_id"])),
+            "node_reclamation_unverified", cfg["episode"])
+    return complete
+
+
+def reclaim_node(cfg, request):
+    retained_node(cfg, request)
+    original_archive(cfg, request["binding"])
+    base, intent, complete = node_reclamation_records(cfg, request)
     done = Path(str(base) + ".json")
     if done.exists():
         require(pf.same(pf.parse(pf.read_bytes(done), "node reclamation"), complete)
@@ -636,6 +676,8 @@ def node_action(action, request, stream):
         if action == "verify":
             original_archive(cfg, binding)
             return retained_node(cfg, request)
+        if action == "verify-reclaimed":
+            return verify_reclaimed_node(cfg, request)
         if action == "reclaim":
             return reclaim_node(cfg, request)
         if action == "public-key":
@@ -723,16 +765,21 @@ def write_raw(path, raw):
         os.fsync(parent.fd)
 
 
-def bundle_members(cfg, acceptance, gateway):
-    """Derive expected regular members from originals, never from staging bytes."""
-    metadata = {
+def bundle_metadata(acceptance, gateway):
+    """Small original documents; the large node export is indexed separately."""
+    return {
         "outcome.json": acceptance["original_raw"], "evidence.json": acceptance["evidence_raw"],
-        "owned-processes.json": pf.unblob(acceptance["exported"]["files"]["owned-processes.json"], "ownership"),
+        "owned-processes.json": acceptance["ownership_raw"],
         "accepted.json": pf.encoded(acceptance["accepted"]), "postflight.json": acceptance["raw"]["postflight"],
-        "node-export.json": acceptance["raw"]["node_export"], "node-archive-receipt.json": acceptance["raw"]["archive_receipt"],
+        "node-archive-receipt.json": acceptance["raw"]["archive_receipt"],
         "gateway-journal.jsonl": pf.unblob(gateway["journal"], "gateway journal"),
         "gateway-index.json": pf.encoded(gateway),
     }
+
+
+def bundle_members(cfg, acceptance, gateway):
+    """Derive expected regular members from originals, never from staging bytes."""
+    metadata = dict(bundle_metadata(acceptance, gateway), **{"node-export.json": acceptance["raw"]["node_export"]})
     prefix = "raw/" + cfg["execution_id"] + "/"
     expected = {prefix + name: value for name, value in hashes(gateway["tree"]).items()}
     expected.update({name: dict(sha256=pf.sha(raw), bytes=len(raw)) for name, raw in metadata.items()})
@@ -791,7 +838,7 @@ def allowed_parents(cfg):
                 node_work=cfg["node_work_parent"], node_archive=cfg["node_archive_parent"], node_receipts=cfg["node_receipts_parent"])
 
 
-def check_receipt(cfg, acceptance, receipt):
+def receipt_members(cfg, acceptance, receipt, expected):
     require(receipt.get("schema") == "t3-evidence-retention-v1" and receipt.get("retention_id") == cfg["retention_id"]
             and pf.same(receipt.get("binding"), acceptance["binding"])
             and pf.same(receipt.get("allowed_parents"), allowed_parents(cfg))
@@ -806,9 +853,18 @@ def check_receipt(cfg, acceptance, receipt):
             and archive.get("recipient_fingerprint") == cfg["recipient"]
             and pf.same(wire["ciphertext"], dict(sha256=archive["archive_sha256"], bytes=archive["archive_bytes"])),
             "retention_binding", "Wire archive receipt differs")
-    _, expected = bundle_members(cfg, acceptance, receipt["gateway"])
+    require(pf.same(wire.get("controller_restoration"), dict(archive_sha256=wire["ciphertext"]["sha256"],
+                    verified_files=len(expected), verified_plaintext_bytes=sum(row["bytes"] for row in expected.values()))),
+            "retention_binding", "Original-member restoration totals differ")
     require(wire.get("expected_members_sha256") == pf.sha(pf.encoded(expected)),
             "retention_binding", "Missing original-member verification; use a fresh retention identity")
+    return local_archive, archive
+
+
+def check_receipt(cfg, acceptance, receipt):
+    _, expected = bundle_members(cfg, acceptance, receipt["gateway"])
+    local_archive, archive = receipt_members(cfg, acceptance, receipt, expected)
+    wire = receipt["wire"]
     # Reclamation cannot rely on a claimed successful restore of staging bytes.
     # Recheck the decrypted members against the original source-derived index.
     restored = pf.restore_archive(local_archive, cfg["controller_keyring"], archive, expected,
@@ -926,14 +982,313 @@ def reclaim(cfg, *, transport_factory=SSH):
         return done
 
 
+def local_copy_paths(cfg, study_root, receipt):
+    study = absolute(str(study_root))
+    require(study != Path("/"), "unsafe_study_root", str(study))
+    operation = under(cfg["controller_parent"], str(study)) / cfg["retention_id"]
+    for key in ("accepted", "postflight", "archive_receipt", "node_export", "gateway_root"):
+        under(cfg[key], str(study))
+    wire = under(receipt["wire"]["local_archive"], str(operation), direct=True)
+    require(re.fullmatch(re.escape(cfg["execution_id"]) + r"-[0-9]+\.tar\.gpg", wire.name),
+            "local_copy_path", "Not this attempt's generated wire ciphertext")
+    paths = {"wire": wire, "node_export": absolute(cfg["node_export"])}
+    protected = [absolute(cfg[key]) for key in ("accepted", "postflight", "archive_receipt", "controller_keyring",
+                 "gateway_root", "node_archive_parent", "node_receipts_parent", "node_tool", "node_python")]
+    protected_names = {"keys", "keyring", "keyrings", "input", "inputs", "runtime", "runtimes", "checkpoint",
+                       "checkpoints", "plans", "config", "configs", "source", "sources", "src"}
+    for path in paths.values():
+        under(str(path), str(study))
+        require(not any(path == item or path.is_relative_to(item) for item in protected)
+                and not protected_names.intersection(path.relative_to(study).parts[:-1]),
+                "protected_local_path", str(path))
+    require(len(set(paths.values())) == 2, "local_copy_path", "Distinct local copies required")
+    return study, operation, paths
+
+
+def local_prior_reclamation(cfg, acceptance, receipt, receipt_raw, operation):
+    """Require every existing immutable completion, not merely absent sources."""
+    wire = receipt["wire"]
+    raw_source = Path(cfg["gateway_root"]) / "raw" / cfg["execution_id"]
+    intent = dict(schema="t3-reclamation-intent-v1", retention_sha256=pf.sha(receipt_raw), binding=acceptance["binding"],
+                  allowed_parents=allowed_parents(cfg), gateway_source=str(raw_source), node_source=cfg["episode"],
+                  node_transfer=receipt["node_transfer"], node_archive=acceptance["binding"]["archive"], explicit_reclaim=True)
+    node_intent = dict(schema="t3-node-reclamation-intent-v1", binding=acceptance["binding"],
+                       retention_sha256=pf.sha(receipt_raw), controller_intent_sha256=pf.sha(pf.encoded(intent)),
+                       source=cfg["episode"], source_verification=receipt["node_source"], retained_wire=receipt["node_transfer"],
+                       allowed_parents={key: cfg[key] for key in ("node_work_parent", "node_archive_parent", "node_receipts_parent")})
+    node_done = dict(schema="t3-node-reclamation-v1", intent_sha256=pf.sha(pf.encoded(node_intent)),
+                     execution_id=cfg["execution_id"], case_id=cfg["case_id"], source=cfg["episode"], source_deleted=True)
+    done = dict(schema="t3-evidence-reclamation-v1", retention_sha256=pf.sha(receipt_raw),
+                intent_sha256=pf.sha(pf.encoded(intent)), execution_id=cfg["execution_id"], case_id=cfg["case_id"],
+                node_source_deleted=True, gateway_source_deleted=True,
+                node_reclamation_sha256=pf.sha(pf.encoded(node_done)), accepted_ledger_modified=False)
+    staging = wire["temporary_bundle"]
+    require(staging["path"] == str(operation / "bundle"), "retention_binding", "Unexpected staging path")
+    staged_done = dict(schema="t3-retention-staging-reclamation-v1", bundle=staging["path"],
+                       tree_sha256=pf.sha(pf.encoded(staging["tree"])), source_deleted=True)
+    originals = {"retention.json": receipt_raw, "reclamation-intent.json": pf.encoded(intent),
+                 "reclamation.json": pf.encoded(done), "node-reclamation.json": pf.encoded(node_done),
+                 "staging-reclamation.json": pf.encoded(staged_done), "staging-reclamation-intent.json": pf.encoded(
+                     dict(staged_done, schema="t3-retention-staging-reclamation-intent-v1", source_deleted=False))}
+    sidecar = Path(wire["local_archive"]).with_suffix("").with_suffix(".receipt.json")
+    originals[sidecar.name] = pf.unblob(wire["archive_receipt"], "wire archive receipt")
+    for name, raw in originals.items():
+        require(pf.read_bytes(operation / name) == raw, "prior_reclamation_unverified", name)
+    for path in (raw_source, operation / "bundle", operation / ".staging-reclaim",
+                 raw_source.parent / (".reclaim-" + cfg["retention_id"])):
+        require(not os.path.lexists(path), "prior_reclamation_unverified", str(path))
+    require(journal(cfg["gateway_root"], cfg["execution_id"])[1] == pf.unblob(receipt["gateway"]["journal"], "gateway journal"),
+            "gateway_pending_or_changed", cfg["execution_id"])
+    request = dict(request_for(cfg, acceptance), ciphertext=wire["ciphertext"],
+                   gateway_sha256=pf.sha(pf.encoded(receipt["gateway"])), retention_sha256=pf.sha(receipt_raw),
+                   source=receipt["node_source"], intent_sha256=pf.sha(pf.encoded(intent)))
+    return dict(request=request, node_done=node_done, reclamation_sha256=pf.sha(pf.encoded(done)),
+                preserved={str(operation / name): dict(sha256=pf.sha(raw), bytes=len(raw)) for name, raw in originals.items()})
+
+
+def local_original_proof(cfg, acceptance, receipt, preserved):
+    _, expected = bundle_members(cfg, acceptance, receipt["gateway"])
+    return dict(schema="t3-local-copy-original-proof-v1", binding=acceptance["binding"], config_sha256=pf.sha(pf.encoded(cfg)),
+                original_documents={name: pf.blob(raw) for name, raw in {
+                    "outcome.json": acceptance["original_raw"], "evidence.json": acceptance["evidence_raw"],
+                    "owned-processes.json": acceptance["ownership_raw"]}.items()},
+                source_verification=acceptance["exported"]["source_verification"],
+                node_export=dict(sha256=pf.sha(acceptance["raw"]["node_export"]), bytes=len(acceptance["raw"]["node_export"])),
+                wire_members=expected, controller_restoration=receipt["wire"]["controller_restoration"], preserved=preserved)
+
+
+def local_proof_acceptance(cfg, receipt, proof):
+    """Explicit finalized validation from independently original-bound small metadata."""
+    acceptance = acceptance_metadata(cfg)
+    require(proof.get("schema") == "t3-local-copy-original-proof-v1"
+            and proof.get("config_sha256") == pf.sha(pf.encoded(cfg))
+            and pf.same(proof.get("binding"), acceptance["binding"]), "local_proof_binding", "Original proof identity/config")
+    originals = proof["original_documents"]
+    require(set(originals) == {"outcome.json", "evidence.json", "owned-processes.json"}, "local_proof_binding", "Original document set")
+    raw = {name: pf.unblob(value, name) for name, value in originals.items()}
+    acceptance.update(original_raw=raw["outcome.json"], evidence_raw=raw["evidence.json"], ownership_raw=raw["owned-processes.json"])
+    archive = acceptance["binding"]["archive"]
+    pf.archive_binding(archive, pf.parse(raw["outcome.json"], "original outcome"), raw["outcome.json"], raw["evidence.json"])
+    episode_members = pf.index_files(pf.parse(raw["evidence.json"], "original evidence"))
+    require(pf.same(episode_members.get("owned-processes.json"), dict(sha256=pf.sha(raw["owned-processes.json"]),
+                    bytes=len(raw["owned-processes.json"]))), "local_proof_binding", "Original ownership index")
+    source_raw = pf.unblob(proof["source_verification"], "source verification")
+    source = pf.parse(source_raw, "source verification")
+    require(pf.sha(source_raw) == acceptance["binding"]["source_verification_sha256"]
+            and source.get("schema") == "t3-source-verification-v1"
+            and source.get("case_id") == cfg["case_id"] and source.get("execution_id") == cfg["execution_id"]
+            and source.get("source") == cfg["episode"] and source.get("node") == archive["node"]
+            and source.get("evidence_sha256") == archive["evidence_sha256"]
+            and source.get("outcome_sha256") == archive["outcome_sha256"]
+            and source.get("archive_receipt_sha256") == acceptance["binding"]["archive_receipt_sha256"]
+            and pf.same(source.get("ciphertext"), dict(sha256=archive["archive_sha256"], bytes=archive["archive_bytes"]))
+            and source.get("verified_files") == len(episode_members)
+            and source.get("verified_plaintext_bytes") == sum(item["bytes"] for item in episode_members.values())
+            and source.get("indexed_regular_files_verified") is True and source.get("source_symlinks_followed") is False
+            and source.get("stopped_ownership_verified") is True and source.get("archive_fully_restored_on_controller") is False,
+            "local_proof_binding", "Original source verification differs")
+    episode_members.update({name: dict(sha256=pf.sha(raw[name]), bytes=len(raw[name])) for name in ("outcome.json", "evidence.json")})
+    require(pf.same(hashes(receipt["node_source"]["tree"]), episode_members)
+            and pf.same(receipt["node_source"]["binding"], acceptance["binding"]), "local_proof_binding", "Original node member index")
+    exported = proof["node_export"]
+    require(exported.get("sha256") == acceptance["binding"]["node_export_sha256"]
+            and type(exported.get("bytes")) is int and exported["bytes"] > 0, "local_proof_binding", "Original export descriptor")
+    metadata = bundle_metadata(acceptance, receipt["gateway"])
+    expected = {"raw/" + cfg["execution_id"] + "/" + name: value for name, value in hashes(receipt["gateway"]["tree"]).items()}
+    expected.update({name: dict(sha256=pf.sha(value), bytes=len(value)) for name, value in metadata.items()})
+    expected["node-export.json"] = exported
+    require(pf.same(expected, proof["wire_members"])
+            and pf.same(proof["controller_restoration"], receipt["wire"]["controller_restoration"]),
+            "local_proof_binding", "Original wire-member/restoration proof differs")
+    receipt_members(cfg, acceptance, receipt, expected)
+    return acceptance, episode_members
+
+
+def local_restore_index(cfg, receipt, proof, episode_members, operation):
+    archive, wire = receipt["binding"]["archive"], receipt["wire"]
+    remote_wire = receipt["node_transfer"]["archive"]
+    return dict(ssh_host=cfg["ssh_host"], ssh_prefix=cfg["ssh_prefix"], recipient=cfg["recipient"],
+                controller_keyring=cfg["controller_keyring"], original_member_index=str(operation / "local-copy-proof.json"),
+                episode=dict(archive=archive["archive"], receipt=cfg["node_archive_receipt"],
+                             ciphertext=dict(sha256=archive["archive_sha256"], bytes=archive["archive_bytes"]),
+                             original_members=episode_members,
+                             archive_fully_restored_on_controller=receipt["node_source"]["archive_fully_restored_on_controller"]),
+                wire=dict(archive=remote_wire, transfer_receipt=str(Path(remote_wire).parent / "transfer.json"),
+                          ciphertext=wire["ciphertext"], controller_restoration=proof["controller_restoration"],
+                          local_destination=wire["local_archive"]),
+                node_export=dict(archive=remote_wire, member="node-export.json", destination=cfg["node_export"], **proof["node_export"]),
+                source_commands_require_restoration=True)
+
+
+def rename_noreplace(source_fd, source, destination_fd, destination):
+    """Linux atomic no-clobber quarantine, including a racing destination creation."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    require(rename is not None, "quarantine_unsupported", "renameat2(RENAME_NOREPLACE) is required")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), source)
+
+
+def local_file_record(parent, name, fd, study, expected=None, *, renamed=False):
+    parent.check()
+    reject_mounts(fd, boundary=study.path)
+    info = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+    require(inode(info) == inode(os.fstat(fd)) and info.st_dev == os.fstat(study.fd).st_dev,
+            "source_changed", str(parent.path / name))
+    os.lseek(fd, 0, os.SEEK_SET)
+    record = file_record(fd)
+    current = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+    require(inode(current) == record["identity"]
+            and (current.st_size, current.st_mtime_ns, current.st_ctime_ns, current.st_nlink) ==
+                (record["bytes"], record["mtime_ns"], record["ctime_ns"], 1),
+            "source_changed", str(parent.path / name))
+    if expected is not None:
+        # rename changes ctime, but cannot excuse any other identity/metadata/byte change.
+        observed, original = dict(record), dict(expected)
+        if renamed:
+            observed.pop("ctime_ns")
+            original.pop("ctime_ns")
+        require(pf.same(observed, original), "source_changed", str(parent.path / name))
+    parent.check()
+    return record
+
+
+def remove_local_copies(targets, parents, files, study, before_unlink):
+    """Stage BOTH exact files before unlinking either; interrupted state is retained."""
+    with contextlib.ExitStack() as stack:
+        holdings = {}
+        for role, target in targets.items():
+            path, quarantine = Path(target["path"]), Path(target["quarantine"])
+            parent = parents[role]
+            local_file_record(parent, path.name, files[role], study, target["record"])
+            os.mkdir(quarantine.name, 0o700, dir_fd=parent.fd)
+            os.fsync(parent.fd)
+            holding = stack.enter_context(Directory(quarantine, owned=True))
+            require(not os.listdir(holding.fd), "local_reclamation_interrupted", str(quarantine))
+            rename_noreplace(parent.fd, path.name, holding.fd, "source")
+            os.fsync(parent.fd)
+            os.fsync(holding.fd)
+            local_file_record(holding, "source", files[role], study, target["record"], renamed=True)
+            holdings[role] = holding
+        before_unlink()
+        for role, target in targets.items():
+            holding = holdings[role]
+            require(os.listdir(holding.fd) == ["source"], "source_changed", str(holding.path))
+            local_file_record(holding, "source", files[role], study, target["record"], renamed=True)
+        for role, target in targets.items():
+            holding = holdings[role]
+            local_file_record(holding, "source", files[role], study, target["record"], renamed=True)
+            os.unlink("source", dir_fd=holding.fd)
+            os.fsync(holding.fd)
+        for role, target in targets.items():
+            parents[role].check()
+            holdings[role].check()
+            os.rmdir(Path(target["quarantine"]).name, dir_fd=parents[role].fd)
+            os.fsync(parents[role].fd)
+
+
+def reclaim_local(cfg, study_root, *, transport_factory=SSH):
+    cfg = config(cfg)
+    operation = Path(cfg["controller_parent"]) / cfg["retention_id"]
+    receipt_raw = pf.read_bytes(operation / "retention.json")
+    receipt = pf.parse(receipt_raw, "retention receipt")
+    study_path, operation, paths = local_copy_paths(cfg, study_root, receipt)
+    proof_path, intent_path, done_path = (operation / name for name in
+                                        ("local-copy-proof.json", "local-copy-reclamation-intent.json", "local-copy-reclamation.json"))
+    with Directory(study_path, owned=True) as study, operation_lock(cfg), contextlib.ExitStack() as stack:
+        operation_guard = stack.enter_context(Directory(operation, owned=True))
+        parents = {role: stack.enter_context(Directory(path.parent, owned=True)) for role, path in paths.items()}
+        transport = transport_factory(cfg, operation)
+        completed = os.path.lexists(done_path)
+        if completed:
+            proof_raw, intent_raw = pf.read_bytes(proof_path), pf.read_bytes(intent_path)
+            proof, intent = pf.parse(proof_raw, "local original proof"), pf.parse(intent_raw, "local reclamation intent")
+            targets = intent["targets"]
+        else:
+            require(not os.path.lexists(proof_path) and not os.path.lexists(intent_path), "local_reclamation_interrupted",
+                    "Original proof/intent exists without completion; preserve all copies for explicit recovery")
+            files, targets = {}, {}
+            for role, path in paths.items():
+                quarantine = path.parent / (".local-copy-reclaim-" + cfg["retention_id"] + "-" + role)
+                require(not os.path.lexists(quarantine), "local_reclamation_interrupted", str(quarantine))
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parents[role].fd)
+                stack.callback(os.close, fd)
+                files[role] = fd
+                targets[role] = dict(path=str(path), quarantine=str(quarantine), parent_chain=parents[role].chain,
+                                     record=local_file_record(parents[role], path.name, fd, study))
+            acceptance = load_acceptance(cfg)
+            check_receipt(cfg, acceptance, receipt)
+            prior = local_prior_reclamation(cfg, acceptance, receipt, receipt_raw, operation)
+            proof = local_original_proof(cfg, acceptance, receipt, prior["preserved"])
+            proof_raw = pf.encoded(proof)
+        acceptance, episode_members = local_proof_acceptance(cfg, receipt, proof)
+        prior = local_prior_reclamation(cfg, acceptance, receipt, receipt_raw, operation)
+        require(pf.same(proof["preserved"], prior["preserved"]), "local_proof_binding", "Immutable prior receipts changed")
+        require(set(targets) == set(paths), "local_copy_path", "Exactly two deletion targets required")
+        expected_hashes = {"wire": receipt["wire"]["ciphertext"], "node_export": proof["node_export"]}
+        for role, path in paths.items():
+            target = targets[role]
+            require(target["path"] == str(path)
+                    and target["quarantine"] == str(path.parent / (".local-copy-reclaim-" + cfg["retention_id"] + "-" + role))
+                    and pf.same(target["parent_chain"], parents[role].chain)
+                    and pf.same({key: target["record"][key] for key in ("sha256", "bytes")}, expected_hashes[role]),
+                    "local_copy_path", "Exact path, identity or original ciphertext/export hash differs")
+        restore = local_restore_index(cfg, receipt, proof, episode_members, operation)
+        expected_intent = dict(schema="t3-local-copy-reclamation-intent-v1", execution_id=cfg["execution_id"],
+                               case_id=cfg["case_id"], retention_id=cfg["retention_id"], study_root=str(study_path),
+                               study_chain=study.chain, config_sha256=pf.sha(pf.encoded(cfg)), binding=acceptance["binding"],
+                               retention_sha256=pf.sha(receipt_raw), reclamation_sha256=prior["reclamation_sha256"],
+                               proof_sha256=pf.sha(proof_raw), targets=targets, restore=restore, explicit_reclaim_local=True)
+        done = dict(expected_intent, schema="t3-local-copy-reclamation-v1", intent_sha256=pf.sha(pf.encoded(expected_intent)),
+                    local_wire_ciphertext_deleted=True, node_export_deleted=True, accepted_ledger_modified=False,
+                    remote_ciphertexts_preserved=True, scientific_credit_claimed=False, model_replay_allowed=False)
+
+        def revalidate():
+            study.check()
+            operation_guard.check()
+            for parent in parents.values():
+                parent.check()
+                reject_mounts(parent.fd, boundary=study_path, descendants=False)
+            current, _ = local_proof_acceptance(cfg, receipt, proof)
+            observed = local_prior_reclamation(cfg, current, receipt, receipt_raw, operation)
+            require(pf.same(observed, prior), "local_proof_binding", "Prior custody changed")
+            require(pf.same(transport.call("verify-reclaimed", prior["request"]), prior["node_done"]),
+                    "node_reclamation_unverified", "Remote ciphertexts or completion differ")
+
+        revalidate()
+        if completed:
+            require(intent_raw == pf.encoded(expected_intent) and pf.read_bytes(done_path) == pf.encoded(done),
+                    "immutable_output_conflict", str(done_path))
+            require(all(not os.path.lexists(target[key]) for target in targets.values() for key in ("path", "quarantine")),
+                    "local_reclamation_interrupted", "Completed copies/quarantines must remain absent")
+            return done
+        publish(proof_path, proof)
+        publish(intent_path, expected_intent)
+
+        def before_unlink():
+            require(pf.read_bytes(proof_path) == proof_raw and pf.read_bytes(intent_path) == pf.encoded(expected_intent),
+                    "immutable_output_conflict", "Finalization proof/intent changed")
+            revalidate()
+
+        remove_local_copies(targets, parents, files, study, before_unlink)
+        require(all(not os.path.lexists(target[key]) for target in targets.values() for key in ("path", "quarantine")),
+                "local_reclamation_interrupted", "Copies reappeared during finalization")
+        publish(done_path, done)
+        return done
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("retain", "reclaim"):
+    for name in ("retain", "reclaim", "reclaim-local"):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path, required=True)
+        if name == "reclaim-local":
+            command.add_argument("--study-root", type=Path, required=True)
     node = commands.add_parser("_node", help=argparse.SUPPRESS)
-    node.add_argument("action", choices=("inspect", "install", "verify", "reclaim", "public-key"))
+    node.add_argument("action", choices=("inspect", "install", "verify", "verify-reclaimed", "reclaim", "public-key"))
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -943,7 +1298,11 @@ def main(argv=None):
             result = node_action(args.action, pf.parse(request, "node request"), sys.stdin.buffer)
         else:
             value = pf.parse(pf.read_bytes(args.config), "retention config")
-            result = (retain if args.command == "retain" else reclaim)(value)
+            if args.command == "reclaim-local":
+                require(str(args.config.absolute()) != value.get("node_export"), "protected_local_path", "Configuration is not an export")
+                result = reclaim_local(value, args.study_root)
+            else:
+                result = (retain if args.command == "retain" else reclaim)(value)
         print(pf.encoded(dict(status="complete", result=result)).decode(), end="")
         return 0
     except (pf.Pending, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,

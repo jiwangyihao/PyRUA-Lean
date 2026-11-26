@@ -461,6 +461,12 @@ def test_full_cli_and_real_stdio_transport(make_attempt, capsys):
     reclaimed = json.loads(capsys.readouterr().out)
     assert reclaimed["status"] == "complete" and reclaimed["result"]["gateway_source_deleted"] is True
     assert not raw_source(attempt).exists() and not attempt.case.episode.exists()
+    assert retention.main(["reclaim-local", "--config", str(config_path), "--study-root", str(attempt.root)]) == 0
+    local = json.loads(capsys.readouterr().out)
+    assert local["status"] == "complete" and local["result"]["schema"] == "t3-local-copy-reclamation-v1"
+    assert not attempt.case.export_path.exists() and config_path.is_file()
+    assert retention.main(["reclaim-local", "--config", str(config_path), "--study-root", str(attempt.root)]) == 0
+    assert json.loads(capsys.readouterr().out) == local
 
 
 def test_cli_refusal_reports_no_credit_or_replay(make_attempt, capsys):
@@ -481,3 +487,432 @@ def test_mount_fence_rejects_mount_roots_without_modification(tmp_path):
             retention.reject_mounts(root.fd)
     with retention.Directory(tmp_path) as ordinary:
         retention.reject_mounts(ordinary.fd)
+
+
+
+def reclaim_local(attempt):
+    return retention.reclaim_local(attempt.cfg, attempt.root, transport_factory=EndpointTransport)
+
+
+def finalized_inputs(attempt):
+    receipt = retain(attempt)
+    reclaim(attempt)
+    return receipt, Path(receipt["wire"]["local_archive"])
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_local_finalization_removes_exactly_two_copies_and_repeats(make_attempt, monkeypatch, success):
+    attempt = make_attempt(success=success)
+    for name in ("runtime/engine", "checkpoints/weights", "inputs/task", "plans/source-config.json",
+                 "failed-attempt/node-export.json", "unaccepted-attempt/response.body", "live-attempt/source"):
+        path = attempt.root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"protected unrelated evidence")
+    receipt, wire = finalized_inputs(attempt)
+    export = attempt.case.export_path
+    exported = export.read_bytes()
+    protected = {path: path.read_bytes() for path in attempt.root.rglob("*") if path.is_file() and path not in {wire, export}}
+    keys = {path: path.read_bytes() for path in (attempt.keyring / "private-keys-v1.d").glob("*.key")}
+    done = reclaim_local(attempt)
+    assert done["schema"] == "t3-local-copy-reclamation-v1"
+    assert done["execution_id"] == attempt.cfg["execution_id"] and done["case_id"] == attempt.cfg["case_id"]
+    assert done["binding"]["environment_success"] is success
+    assert done["accepted_ledger_modified"] is False and done["remote_ciphertexts_preserved"] is True
+    assert done["local_wire_ciphertext_deleted"] is True and done["node_export_deleted"] is True
+    assert {row["path"] for row in done["targets"].values()} == {str(wire), str(export)}
+    assert not wire.exists() and not export.exists()
+    assert all(not Path(row["quarantine"]).exists() for row in done["targets"].values())
+    for path, raw in protected.items():
+        assert path.read_bytes() == raw
+    for path, raw in keys.items():
+        assert path.read_bytes() == raw
+    proof_path = attempt.operation / "local-copy-proof.json"
+    proof = pf.parse(proof_path.read_bytes(), "original proof")
+    assert "base64" not in proof["node_export"]
+    assert proof["node_export"] == dict(sha256=pf.sha(exported), bytes=len(exported))
+    assert proof["wire_members"]["node-export.json"] == proof["node_export"]
+    assert pf.sha(pf.encoded(proof["wire_members"])) == receipt["wire"]["expected_members_sha256"]
+    assert done["restore"]["original_member_index"] == str(proof_path)
+    assert done["restore"]["node_export"]["member"] == "node-export.json"
+    assert done["restore"]["source_commands_require_restoration"] is True
+    remote_wire = Path(done["restore"]["wire"]["archive"])
+    assert decrypted_files(remote_wire, attempt.keyring)["node-export.json"] == exported
+    assert pf.hash_file(attempt.case.archive_path) == done["restore"]["episode"]["ciphertext"]
+    markers = {path: path.read_bytes() for path in attempt.operation.glob("local-copy-*.json")}
+    original_read = pf.read_bytes
+
+    def no_deleted_file_reads(path):
+        assert Path(path) not in {wire, export}
+        return original_read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pf, "read_bytes", no_deleted_file_reads)
+        assert reclaim_local(attempt) == done
+    for path, raw in markers.items():
+        assert path.read_bytes() == raw
+    # Source commands deliberately have no finalization fallback.
+    for command in (retain, reclaim):
+        with pytest.raises(FileNotFoundError):
+            command(attempt)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false"])
+def test_local_reclamation_requires_genuine_accepted_boolean(make_attempt, value):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    accepted = pf.parse(attempt.case.ledger.read_bytes(), "accepted")
+    accepted["environment_success"] = value
+    put(attempt.case.ledger, accepted)
+    with pytest.raises(pf.Pending, match="not_accepted"):
+        reclaim_local(attempt)
+    assert wire.is_file() and attempt.case.export_path.is_file()
+    assert not (attempt.operation / "local-copy-reclamation-intent.json").exists()
+
+
+@pytest.mark.parametrize("change", ["missing", "different-execution", "invalid-status", "duplicate"])
+def test_local_reclamation_requires_exact_single_accepted_attempt(make_attempt, change):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    raw = attempt.case.ledger.read_bytes()
+    row = pf.parse(raw, "accepted")
+    if change == "missing":
+        attempt.case.ledger.write_bytes(b"")
+    elif change == "duplicate":
+        attempt.case.ledger.write_bytes(raw + raw)
+    else:
+        row["execution_id" if change == "different-execution" else "status"] = "unaccepted"
+        put(attempt.case.ledger, row)
+    with pytest.raises(pf.Pending):
+        reclaim_local(attempt)
+    assert wire.is_file() and attempt.case.export_path.is_file()
+
+
+@pytest.mark.parametrize("which", ["local-wire", "remote-wire", "episode", "node-export", "postflight", "archive-receipt",
+                                  "retention", "reclamation", "node-reclamation", "staging-reclamation", "wire-receipt"])
+def test_local_reclamation_rechecks_every_original_and_ciphertext(make_attempt, which):
+    attempt = make_attempt()
+    receipt, wire = finalized_inputs(attempt)
+    paths = {"local-wire": wire, "remote-wire": Path(receipt["node_transfer"]["archive"]), "episode": attempt.case.archive_path,
+             "node-export": attempt.case.export_path, "postflight": attempt.case.receipt_path,
+             "archive-receipt": attempt.case.archive_receipt,
+             "wire-receipt": wire.with_suffix("").with_suffix(".receipt.json")}
+    target = paths.get(which, attempt.operation / (which + ".json"))
+    target.write_bytes(target.read_bytes() + b" ")
+    before = {path: path.read_bytes() for path in (wire, attempt.case.export_path)}
+    with pytest.raises(pf.Pending):
+        reclaim_local(attempt)
+    assert {path: path.read_bytes() for path in before} == before
+    assert not (attempt.operation / "local-copy-reclamation-intent.json").exists()
+
+
+@pytest.mark.parametrize("missing", ["reclamation.json", "reclamation-intent.json", "node-reclamation.json",
+                                    "staging-reclamation.json", "staging-reclamation-intent.json", "original-member-proof",
+                                    "remote-reclamation", "wire", "export"])
+def test_local_reclamation_never_infers_completion_from_missing_files(make_attempt, missing):
+    attempt = make_attempt()
+    receipt, wire = finalized_inputs(attempt)
+    if missing == "original-member-proof":
+        del receipt["wire"]["expected_members_sha256"]
+        put(attempt.operation / "retention.json", receipt)
+    else:
+        target = {"wire": wire, "export": attempt.case.export_path,
+                  "remote-reclamation": Path(attempt.cfg["node_receipts_parent"]) / (attempt.cfg["retention_id"] + ".reclaim.json")}.get(
+                      missing, attempt.operation / missing)
+        target.unlink()
+    survivors = {path: path.read_bytes() for path in (wire, attempt.case.export_path) if path.exists()}
+    with pytest.raises((pf.Pending, FileNotFoundError)):
+        reclaim_local(attempt)
+    assert all(path.read_bytes() == raw for path, raw in survivors.items())
+    assert not (attempt.operation / "local-copy-reclamation-intent.json").exists()
+
+
+@pytest.mark.parametrize("field", ["postflight", "node_export", "archive_receipt", "gateway_root", "episode", "node_archive_parent"])
+def test_local_reclamation_refuses_changed_source_paths(make_attempt, field):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    attempt.cfg[field] += "-another-attempt"
+    with pytest.raises((pf.Pending, OSError)):
+        reclaim_local(attempt)
+    assert wire.is_file() and attempt.case.export_path.is_file()
+
+
+@pytest.mark.parametrize("directory", ["runtime", "checkpoints", "inputs", "plans", "configs", "keys"])
+def test_local_reclamation_cannot_delete_export_copies_in_protected_trees(make_attempt, directory):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    protected = attempt.root / directory / "node-export.json"
+    protected.parent.mkdir()
+    protected.write_bytes(attempt.case.export_path.read_bytes())
+    attempt.cfg["node_export"] = str(protected)
+    with pytest.raises(pf.Pending, match="protected_local_path"):
+        reclaim_local(attempt)
+    assert wire.is_file() and protected.is_file() and attempt.case.export_path.is_file()
+
+
+@pytest.mark.parametrize("unsafe", ["outside-study", "study-is-operation", "study-link", "parent-link", "export-link", "export-hardlink", "mount"])
+def test_local_reclamation_rejects_unsafe_paths_without_removal(make_attempt, monkeypatch, unsafe):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    root = attempt.root
+    export = attempt.case.export_path
+    if unsafe == "outside-study":
+        other = attempt.root.parent / "unrelated-study"
+        other.mkdir()
+        other_export = other / "node-export.json"
+        other_export.write_bytes(export.read_bytes())
+        attempt.cfg["node_export"] = str(other_export)
+    elif unsafe == "study-is-operation":
+        root = attempt.operation
+    elif unsafe == "study-link":
+        root = attempt.root.parent / "study-link"
+        root.symlink_to(attempt.root, target_is_directory=True)
+    elif unsafe == "parent-link":
+        alias = attempt.root / "export-parent-link"
+        alias.symlink_to(attempt.root, target_is_directory=True)
+        attempt.cfg["node_export"] = str(alias / export.name)
+    elif unsafe in {"export-link", "export-hardlink"}:
+        original = export.with_name("export-preserved.json")
+        export.rename(original)
+        if unsafe == "export-link":
+            export.symlink_to(original)
+        else:
+            os.link(original, export)
+    else:
+        read_text = Path.read_text
+        mountinfo = read_text(Path("/proc/self/mountinfo"))
+
+        def with_bind_mount(path, *args, **kwargs):
+            if str(path) == "/proc/self/mountinfo":
+                return mountinfo + "99999 1 0:1 / " + str(export) + " rw - tmpfs fixture rw\n"
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", with_bind_mount)
+    with pytest.raises((pf.Pending, OSError)):
+        retention.reclaim_local(attempt.cfg, root, transport_factory=EndpointTransport)
+    assert wire.is_file() and export.exists()
+    assert not (attempt.operation / "local-copy-reclamation-intent.json").exists()
+
+
+@pytest.mark.parametrize("changed", ["proof", "proof-outcome", "proof-source", "proof-members", "intent", "receipt", "postflight",
+                                    "remote-wire", "episode", "config", "reappeared-export", "missing-proof", "missing-receipt", "missing-all"])
+def test_completed_local_reclamation_still_requires_bound_metadata_and_remote_bytes(make_attempt, changed):
+    attempt = make_attempt()
+    receipt, wire = finalized_inputs(attempt)
+    reclaim_local(attempt)
+    proof_path = attempt.operation / "local-copy-proof.json"
+    intent_path = attempt.operation / "local-copy-reclamation-intent.json"
+    done_path = attempt.operation / "local-copy-reclamation.json"
+    if changed.startswith("proof-"):
+        proof = pf.parse(proof_path.read_bytes(), "proof")
+        if changed == "proof-members":
+            proof["wire_members"]["node-export.json"]["sha256"] = "0" * 64
+        elif changed == "proof-outcome":
+            proof["original_documents"]["outcome.json"] = pf.blob(b'{}\n')
+        else:
+            proof["source_verification"] = pf.blob(b'{}\n')
+        put(proof_path, proof)
+    elif changed == "config":
+        attempt.cfg["ssh_host"] = "other.invalid"
+    elif changed == "reappeared-export":
+        attempt.case.export_path.write_bytes(b"new evidence must not be deleted")
+    elif changed in {"missing-proof", "missing-receipt", "missing-all"}:
+        for path in ([proof_path, intent_path, done_path] if changed == "missing-all" else
+                     [proof_path if changed == "missing-proof" else done_path]):
+            path.unlink()
+    else:
+        path = {"proof": proof_path, "intent": intent_path, "receipt": done_path, "postflight": attempt.case.receipt_path,
+                "remote-wire": Path(receipt["node_transfer"]["archive"]), "episode": attempt.case.archive_path}[changed]
+        path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises((pf.Pending, FileNotFoundError)):
+        reclaim_local(attempt)
+    assert not wire.exists()
+    if changed == "reappeared-export":
+        assert attempt.case.export_path.read_bytes() == b"new evidence must not be deleted"
+
+
+@pytest.mark.parametrize("point", ["proof", "intent", "second-rename", "first-unlink", "completion"])
+def test_local_finalization_interruption_preserves_ambiguity_and_never_resumes(make_attempt, monkeypatch, point):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    originals = {wire: wire.read_bytes(), attempt.case.export_path: attempt.case.export_path.read_bytes()}
+    publish, rename, unlink = retention.publish, retention.rename_noreplace, os.unlink
+    renames = []
+    unlinked = []
+
+    def interrupted_publish(path, value):
+        if (point == "proof" and path.name == "local-copy-reclamation-intent.json"
+                or point == "completion" and path.name == "local-copy-reclamation.json"):
+            raise RuntimeError("injected interruption")
+        result = publish(path, value)
+        if point == "intent" and path.name == "local-copy-reclamation-intent.json":
+            raise RuntimeError("injected interruption")
+        return result
+
+    def interrupted_rename(source_fd, source, destination_fd, destination):
+        assert (attempt.operation / "local-copy-reclamation-intent.json").is_file()
+        assert (attempt.operation / "local-copy-proof.json").is_file()
+        renames.append(source)
+        if point == "second-rename" and len(renames) == 2:
+            raise RuntimeError("injected interruption")
+        return rename(source_fd, source, destination_fd, destination)
+
+    def interrupted_unlink(path, *args, **kwargs):
+        result = unlink(path, *args, **kwargs)
+        if path == "source":
+            unlinked.append(path)
+            if point == "first-unlink":
+                raise RuntimeError("injected interruption")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retention, "publish", interrupted_publish)
+        patch.setattr(retention, "rename_noreplace", interrupted_rename)
+        patch.setattr(os, "unlink", interrupted_unlink)
+        with pytest.raises(RuntimeError, match="injected interruption"):
+            reclaim_local(attempt)
+    assert not (attempt.operation / "local-copy-reclamation.json").exists()
+    remaining = {path: path.read_bytes() for path in attempt.root.rglob("*") if path.is_file()}
+    if point in {"proof", "intent", "second-rename"}:
+        assert not unlinked
+        for raw in originals.values():
+            assert raw in remaining.values()
+    if point == "first-unlink":
+        assert len(unlinked) == 1
+        assert originals[attempt.case.export_path] in remaining.values()
+    if point == "completion":
+        assert len(unlinked) == 2 and not wire.exists() and not attempt.case.export_path.exists()
+    with pytest.raises(pf.Pending, match="local_reclamation_interrupted"):
+        reclaim_local(attempt)
+    assert {path: path.read_bytes() for path in remaining} == remaining
+
+
+def test_local_finalization_refuses_identical_file_replacement_after_intent(make_attempt, monkeypatch):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    export = attempt.case.export_path
+    saved = export.with_name("original-node-export.json")
+    original = export.read_bytes()
+    publish = retention.publish
+
+    def replace_after_intent(path, value):
+        result = publish(path, value)
+        if path.name == "local-copy-reclamation-intent.json":
+            export.rename(saved)
+            export.write_bytes(original)
+        return result
+
+    monkeypatch.setattr(retention, "publish", replace_after_intent)
+    with pytest.raises(pf.Pending, match="source_changed"):
+        reclaim_local(attempt)
+    assert export.read_bytes() == saved.read_bytes() == original
+    assert not (attempt.operation / "local-copy-reclamation.json").exists()
+    assert wire.exists() or (wire.parent / (".local-copy-reclaim-" + attempt.cfg["retention_id"] + "-wire") / "source").is_file()
+
+
+def test_local_quarantine_atomic_no_overwrite(tmp_path):
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.write_bytes(b"verified original")
+    destination.write_bytes(b"unrelated replacement")
+    with retention.Directory(tmp_path, owned=True) as parent:
+        with pytest.raises(FileExistsError):
+            retention.rename_noreplace(parent.fd, source.name, parent.fd, destination.name)
+    assert source.read_bytes() == b"verified original" and destination.read_bytes() == b"unrelated replacement"
+
+
+
+@pytest.mark.parametrize("finalized", [False, True])
+def test_historical_v1_acceptance_is_never_cleanup_eligible(make_attempt, finalized):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    if finalized:
+        reclaim_local(attempt)
+    historical = pf.parse(attempt.case.receipt_path.read_bytes(), "postflight")
+    historical["schema"] = "t3-postflight-verification-v1"
+    historical["archive_fully_restored_on_controller"] = True
+    historical.pop("node_export_sha256")
+    historical.pop("source_verification_sha256")
+    put(attempt.case.receipt_path, historical)
+    accepted = pf.parse(attempt.case.ledger.read_bytes(), "accepted")
+    accepted["evidence"]["controller_postflight"]["sha256"] = pf.sha(attempt.case.receipt_path.read_bytes())
+    put(attempt.case.ledger, accepted)
+    before = {path: path.read_bytes() for path in attempt.root.rglob("*") if path.is_file()}
+    with pytest.raises(pf.Pending, match="postflight_binding"):
+        reclaim_local(attempt)
+    assert {path: path.read_bytes() for path in before} == before
+    assert wire.exists() is (not finalized)
+
+
+def test_local_reclamation_does_not_perform_missing_source_reclamation(make_attempt):
+    attempt = make_attempt()
+    receipt = retain(attempt)
+    wire = Path(receipt["wire"]["local_archive"])
+    with pytest.raises(FileNotFoundError):
+        reclaim_local(attempt)
+    assert wire.is_file() and attempt.case.export_path.is_file()
+    assert attempt.case.episode.is_dir() and raw_source(attempt).is_dir()
+    assert (attempt.operation / "bundle").is_dir()
+    assert not (attempt.operation / "local-copy-reclamation-intent.json").exists()
+    assert not (attempt.operation / "reclamation-intent.json").exists()
+
+
+def test_local_intent_and_original_proof_are_fsynced_before_any_quarantine(make_attempt, monkeypatch):
+    attempt = make_attempt()
+    _, wire = finalized_inputs(attempt)
+    fsync, rename = os.fsync, retention.rename_noreplace
+    synced = []
+    moved = []
+
+    def record_fsync(fd):
+        result = fsync(fd)
+        synced.append(retention.inode(os.fstat(fd)))
+        return result
+
+    def guarded_rename(source_fd, source, destination_fd, destination):
+        if not moved:
+            parent_identity = retention.inode(os.stat(attempt.operation))
+            for name in ("local-copy-proof.json", "local-copy-reclamation-intent.json"):
+                path = attempt.operation / name
+                file_identity = retention.inode(os.stat(path))
+                assert file_identity in synced
+                assert parent_identity in synced[synced.index(file_identity) + 1:]
+            intent = pf.parse((attempt.operation / "local-copy-reclamation-intent.json").read_bytes(), "intent")
+            assert intent["targets"]["wire"]["record"]["sha256"] == pf.hash_file(wire)["sha256"]
+            assert intent["targets"]["node_export"]["record"]["sha256"] == pf.hash_file(attempt.case.export_path)["sha256"]
+        moved.append(source)
+        return rename(source_fd, source, destination_fd, destination)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(retention, "rename_noreplace", guarded_rename)
+    reclaim_local(attempt)
+    assert len(moved) == 2
+
+
+def test_local_finalization_refuses_parent_replacement_after_intent(make_attempt, monkeypatch):
+    attempt = make_attempt()
+    export_parent = attempt.root / "collector-artifact"
+    export_parent.mkdir()
+    new_export = export_parent / "node-export.json"
+    attempt.case.export_path.rename(new_export)
+    attempt.case.export_path = new_export
+    attempt.cfg["node_export"] = str(new_export)
+    _, wire = finalized_inputs(attempt)
+    original = new_export.read_bytes()
+    previous_parent = attempt.root / "original-artifact"
+    publish = retention.publish
+
+    def replace_parent(path, value):
+        result = publish(path, value)
+        if path.name == "local-copy-reclamation-intent.json":
+            export_parent.rename(previous_parent)
+            export_parent.mkdir()
+            new_export.write_bytes(original)
+        return result
+
+    monkeypatch.setattr(retention, "publish", replace_parent)
+    with pytest.raises(pf.Pending, match="parent_replaced"):
+        reclaim_local(attempt)
+    assert new_export.read_bytes() == (previous_parent / new_export.name).read_bytes() == original
+    assert not (attempt.operation / "local-copy-reclamation.json").exists()
+    assert wire.exists() or (wire.parent / (".local-copy-reclaim-" + attempt.cfg["retention_id"] + "-wire") / "source").is_file()
+
