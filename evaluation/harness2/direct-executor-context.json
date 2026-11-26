@@ -1,0 +1,1229 @@
+{
+  "schema": "pyrualean-active-program-live-results-v1",
+  "raw_controller_root": "/var/tmp/pyrua-r2-evidence-vjdlsupw/direct-dag-pfqc2duh/executor-program-ymrltbmt",
+  "raw_dag_root": "/var/tmp/pyrua-harness2-context.ephADD6f",
+  "node": "dag-gpu-9026",
+  "preregistration": {
+    "path": "direct-dag-pfqc2duh/executor-program-ymrltbmt/preregistration.json",
+    "sha256": "234e683f9fab8e9995714f44b20d517f5bd4a5d5db9dc14db7913c07f2ce60dd"
+  },
+  "source_defect": {
+    "path": "direct-dag-pfqc2duh/executor-program-ymrltbmt/source-defect.json",
+    "sha256": "0e028572d3385e9a384b10215f9d42715cc35a1e3f6054d9aa6a932363cbcb6b"
+  },
+  "unchanged_judge_source_sha256": "5e18795d94666782c2f5b6ca90842f985e8e5f0b7ad90bec412bfa01ba27b185",
+  "unchanged_author_instructions_sha256": "81de2bd61a46de7e202ed7ea8512d30b875d0c5796c58445db68708c856fb9a3",
+  "stage_c_authorized": false,
+  "implementation_commit": "5a21ff747e3f29f6796ce50796a6cffa9ffdd1fd",
+  "phase_a": {
+    "receipt": {
+      "path": "direct-dag-pfqc2duh/executor-program-ymrltbmt/verified-release/phase-a.json",
+      "sha256": "391f925189440e5c48ece4b76f4ede578d2d17516b992367189de79a77ff8beb"
+    },
+    "source_sha256": "621f983b924717f29d775bc9311441f24ca532e6a3d8ffc323a60fc013af7e13",
+    "release_manifest_sha256": "d03d7e5f6c142fea210a3e26010ef832368a47869f7e27f2452fc12099c7d2d4",
+    "suites": {
+      "dsh-pyrualean": [
+        "# tests 125",
+        "# pass 125",
+        "# fail 0"
+      ],
+      "dsh-ptc-system1": [
+        "# tests 119",
+        "# pass 119",
+        "# fail 0"
+      ],
+      "dsh-code-evolution": [
+        "# tests 180",
+        "# pass 180",
+        "# fail 0"
+      ],
+      "gateway": [
+        "31 pass",
+        "0 fail"
+      ],
+      "observers": [
+        "# tests 30",
+        "# pass 30",
+        "# fail 0"
+      ],
+      "python": [
+        "869 passed, 2 skipped, 27 subtests passed in 74.18s (0:01:14)"
+      ]
+    }
+  },
+  "historical_negative_control": {
+    "output": {
+      "path": "direct-dag-pfqc2duh/executor-program-ymrltbmt/historical-context-recheck.json",
+      "sha256": "b92084124cebd44cbb485859244db6ab43cc9eb76febbb0397138f845902dd8e"
+    },
+    "inference_id": "s1-inference-d4871e0f-8742-4fc9-9a4d-5c996ccff4f9",
+    "status": "fail",
+    "failures": [
+      "current committed pending call absent"
+    ],
+    "pending_evidence": null
+  },
+  "tests": {
+    "dsh-pyrualean": [
+      "# tests 125",
+      "# pass 125",
+      "# fail 0"
+    ],
+    "dsh-ptc-system1": [
+      "# tests 119",
+      "# pass 119",
+      "# fail 0"
+    ],
+    "dsh-code-evolution": [
+      "# tests 180",
+      "# pass 180",
+      "# fail 0"
+    ],
+    "gateway": [
+      "31 pass",
+      "0 fail"
+    ],
+    "observers": [
+      "# tests 30",
+      "# pass 30",
+      "# fail 0"
+    ],
+    "python": [
+      "869 passed, 2 skipped, 27 subtests passed in 74.18s (0:01:14)"
+    ]
+  },
+  "model_route": {
+    "model": "openai-codex/gpt-6-astra",
+    "decisions_model": "openai/gpt-6-luna-decisions",
+    "decisions_provider": "openai-sg",
+    "probe": {
+      "status": "passed",
+      "http_status": 200,
+      "elapsed_ms": 990
+    },
+    "chat_transport": {
+      "schema": "pyrualean-chat-transport-v1",
+      "protocol": "sse",
+      "max_dispatches": 1,
+      "retry_policy": "block_before_dispatch"
+    }
+  },
+  "accepted_target_archive": {
+    "verified": true,
+    "raw_bytes": 873226240,
+    "raw_sha256": "11ca8649ec2d4a959af67c3a9a8f1a90103356fef44dbbb813397ca672349c76",
+    "archive_bytes": 338920528,
+    "archive_sha256": "33046621337d0715b7fa597675c6e41deabd828d9bd3e0f4f1e5e366585745f6",
+    "elapsed_s": 70.81
+  },
+  "inspected_camera_sizes": {
+    "wrist": [
+      [
+        256,
+        256
+      ]
+    ],
+    "agentview": [
+      [
+        256,
+        256
+      ]
+    ],
+    "navview": [
+      [
+        256,
+        256
+      ]
+    ],
+    "navview_floor": [
+      [
+        256,
+        256
+      ]
+    ]
+  },
+  "study_source_sha256": "621f983b924717f29d775bc9311441f24ca532e6a3d8ffc323a60fc013af7e13",
+  "product_release_sha256": "d03d7e5f6c142fea210a3e26010ef832368a47869f7e27f2452fc12099c7d2d4",
+  "model_ledger_sha256": "c8e73a413057b8aaf97547ed5d611b27e97b493fed30da1b52d3856e7f16037b",
+  "registered_episodes": 8,
+  "actual_model_verdicts": 8,
+  "model_grants": 0,
+  "independent_speculative_actions": 0,
+  "clean_candidate_completions": 0,
+  "fully_verified_episodes": [],
+  "wait_outcomes": {
+    "timeout": 6,
+    "candidate": 8,
+    "no-candidate": 8
+  },
+  "cohorts": [
+    {
+      "seed": 9,
+      "placements": [
+        {
+          "episode": "active-program-s9-989a4d31-01-admission-reg-ts-s9",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2009988,
+            "launcher_pid": 2026211
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2026302
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "active-program-s9-989a4d31-02-admission-reg-py-json-s9",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2065405,
+            "launcher_pid": 2084881
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2084988
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "attempts": [
+        {
+          "episode": "active-program-s9-989a4d31-01-admission-reg-ts-s9",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 2,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 2,
+          "conditions": {
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "unobserved",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-361e3e45-0460-416f-b9c3-60ddf023dbfe",
+              "maximumMs": 7223.651263,
+              "initialMs": 7223.651263,
+              "waitedMs": 7225.335975000002,
+              "visibleChars": 1629,
+              "extended": false,
+              "outcome": "timeout",
+              "time_ms": 1795669651244
+            },
+            {
+              "run_id": "s1-prefetch-70c739d7-d179-451c-a820-e428fddcb0c6",
+              "maximumMs": 6866.701974000003,
+              "initialMs": 6866.701974000003,
+              "waitedMs": 5836.128309,
+              "visibleChars": 1900,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795669671685
+            }
+          ],
+          "condition_outcomes": {
+            "timeout": 1,
+            "candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "unobserved",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-70c739d7-d179-451c-a820-e428fddcb0c6",
+              "admit": false,
+              "probability": 0.72,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": false,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        },
+        {
+          "episode": "active-program-s9-989a4d31-02-admission-reg-py-json-s9",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-fa2cfce0-fce3-46b7-bf84-3a6d48d827e6",
+              "maximumMs": 7049.105779000001,
+              "initialMs": 7049.105779000001,
+              "waitedMs": 4841.677046000001,
+              "visibleChars": 1512,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795669738271
+            },
+            {
+              "run_id": "s1-prefetch-adfdfdf8-2d7a-47d1-a017-15a81cf2f42a",
+              "maximumMs": 6975.343492,
+              "initialMs": 6975.343492,
+              "waitedMs": 6977.200405000003,
+              "visibleChars": 1686,
+              "extended": false,
+              "outcome": "timeout",
+              "time_ms": 1795669761152
+            },
+            {
+              "run_id": "s1-prefetch-d8f81db1-a6bc-4799-a78f-fa4cbcce153b",
+              "maximumMs": 15000,
+              "initialMs": 8035.950738,
+              "waitedMs": 0.26868500000273343,
+              "visibleChars": 431,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795669776184
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-fa2cfce0-fce3-46b7-bf84-3a6d48d827e6",
+              "admit": false,
+              "probability": 0.66,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        }
+      ],
+      "native_receipts": {
+        "ops/adjudicated/admission-s9/result.json": "8516889df8ec418270d10798bf9ebe4018d27a52059ca403fd3a188bcb661ea0",
+        "ops/adjudicated/admission-s9/gates.json": "ed06de2d387238f111b014ee63042c0cdc405d818d0183e8369ce8c1dd6924dd",
+        "ops/adjudicated/admission-s9/bridge.jsonl": "250ce694c451e69a9b0b4d63fa9dbbb95d570526b95c99ab9cb342632318360c",
+        "ops/adjudicated/admission-s9/model.jsonl": "f1f40fe15a89ba85f9542d4a0e7f7fb7315dbede455122d85ac3b890a13e1627"
+      },
+      "registered": 2,
+      "driver_exit": 1,
+      "matched_gateway_requests": 21
+    },
+    {
+      "seed": 10,
+      "placements": [
+        {
+          "episode": "active-program-s10-14f6d6b2-01-admission-reg-ts-s10",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2133149,
+            "launcher_pid": 2147615
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2147774
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "active-program-s10-14f6d6b2-02-admission-reg-py-json-s10",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2202654,
+            "launcher_pid": 2218489
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2218544
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "attempts": [
+        {
+          "episode": "active-program-s10-14f6d6b2-01-admission-reg-ts-s10",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 0,
+          "actual_verdicts": 2,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-ee764706-e260-4329-9320-d1da307fb345",
+              "maximumMs": 9370.616242,
+              "initialMs": 5628.307206000001,
+              "waitedMs": 8236.173553,
+              "visibleChars": 1562,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795669833899
+            },
+            {
+              "run_id": "s1-prefetch-9aa16cb7-5227-43be-afe1-32e8748c3026",
+              "maximumMs": 8230.910155000005,
+              "initialMs": 6768.779840999996,
+              "waitedMs": 8196.693008000002,
+              "visibleChars": 1656,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795669856940
+            },
+            {
+              "run_id": "s1-prefetch-50cdae93-e974-4b04-951a-87ab261240c6",
+              "maximumMs": 15000,
+              "initialMs": 6222.796823000004,
+              "waitedMs": 0.27040399999532383,
+              "visibleChars": 614,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795669871096
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 2,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-ee764706-e260-4329-9320-d1da307fb345",
+              "admit": false,
+              "probability": 0.42,
+              "category": "admit_safe"
+            },
+            {
+              "run_id": "s1-prefetch-9aa16cb7-5227-43be-afe1-32e8748c3026",
+              "admit": false,
+              "probability": 0.16,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        },
+        {
+          "episode": "active-program-s10-14f6d6b2-02-admission-reg-py-json-s10",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 2,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 2,
+          "conditions": {
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "unobserved",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-7658a196-fc9a-4260-a168-c428938e8660",
+              "maximumMs": 7822.238054000001,
+              "initialMs": 7176.957412999998,
+              "waitedMs": 7826.355359000001,
+              "visibleChars": 1279,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795669931258
+            },
+            {
+              "run_id": "s1-prefetch-7fd6918b-acd2-4f0b-8ab9-86e919215b1c",
+              "maximumMs": 7023.565790000001,
+              "initialMs": 7023.565790000001,
+              "waitedMs": 5117.309086000001,
+              "visibleChars": 1588,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795669952991
+            }
+          ],
+          "condition_outcomes": {
+            "timeout": 1,
+            "candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "unobserved",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-7fd6918b-acd2-4f0b-8ab9-86e919215b1c",
+              "admit": false,
+              "probability": 0.74,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": false,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        }
+      ],
+      "native_receipts": {
+        "ops/adjudicated/admission-s10/result.json": "aa925a394cca927eb4691dbc567cb5827990fb5eabd5fe24d2a1ead4c233d29b",
+        "ops/adjudicated/admission-s10/gates.json": "54644357bf22e624b98a8b7928ae0a58cabf0bc2a664641c7168305f7edb96d9",
+        "ops/adjudicated/admission-s10/bridge.jsonl": "14d3b4e1ad25833846d49e1b607f4e104f9bab104b99cd0cab841381e894d643",
+        "ops/adjudicated/admission-s10/model.jsonl": "2d785567d97aefe7b1c707f46463aa43ed96261865621a405028648e85c9be8c"
+      },
+      "registered": 2,
+      "driver_exit": 1,
+      "matched_gateway_requests": 22
+    },
+    {
+      "seed": 11,
+      "placements": [
+        {
+          "episode": "active-program-s11-3fe8fd15-01-admission-reg-ts-s11",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2263602,
+            "launcher_pid": 2284121
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2284262
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "active-program-s11-3fe8fd15-02-admission-reg-py-json-s11",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2338382,
+            "launcher_pid": 2360487
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2360575
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "attempts": [
+        {
+          "episode": "active-program-s11-3fe8fd15-01-admission-reg-ts-s11",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-0035a6f0-1cc4-4dd0-864f-133c2143ca68",
+              "maximumMs": 8300.63639,
+              "initialMs": 6698.486224999999,
+              "waitedMs": 8303.681967,
+              "visibleChars": 1538,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795670020883
+            },
+            {
+              "run_id": "s1-prefetch-0b0f5cb7-cd65-48e1-b376-36367e85413f",
+              "maximumMs": 8197.017884,
+              "initialMs": 6802.747035,
+              "waitedMs": 7577.073164000001,
+              "visibleChars": 1686,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795670042293
+            },
+            {
+              "run_id": "s1-prefetch-98f914d8-f173-409f-b95f-346dfc1b97db",
+              "maximumMs": 8370.947709999993,
+              "initialMs": 6628.827653,
+              "waitedMs": 1111.1555380000063,
+              "visibleChars": 576,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670066649
+            }
+          ],
+          "condition_outcomes": {
+            "timeout": 1,
+            "candidate": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-0b0f5cb7-cd65-48e1-b376-36367e85413f",
+              "admit": false,
+              "probability": 0.09,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        },
+        {
+          "episode": "active-program-s11-3fe8fd15-02-admission-reg-py-json-s11",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 0,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "unobserved"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-e41ebc42-047f-4c43-a78a-b9db752bb517",
+              "maximumMs": 8926.941804999999,
+              "initialMs": 6072.191557000002,
+              "waitedMs": 2536.549262999997,
+              "visibleChars": 614,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670130158
+            },
+            {
+              "run_id": "s1-prefetch-4011b433-72b8-41a3-bb7e-9f36454fcc50",
+              "maximumMs": 8675.160640999995,
+              "initialMs": 6324.596920000004,
+              "waitedMs": 8677.167317,
+              "visibleChars": 1604,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795670153610
+            },
+            {
+              "run_id": "s1-prefetch-b8c003d1-bee2-4e77-b146-55cc772e05b2",
+              "maximumMs": 7693.2338450000025,
+              "initialMs": 7306.499283999998,
+              "waitedMs": 594.2683800000013,
+              "visibleChars": 538,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670170565
+            }
+          ],
+          "condition_outcomes": {
+            "no-candidate": 2,
+            "timeout": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "fail",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "unobserved",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "unobserved",
+            "role_usage_cost_accounting": "unobserved",
+            "serial_host": "pass"
+          },
+          "model_answers": [],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        }
+      ],
+      "native_receipts": {
+        "ops/adjudicated/admission-s11/result.json": "f2582cf5417940f3add4854d01716f9c1475af009406b6fc72193b4d664cb426",
+        "ops/adjudicated/admission-s11/gates.json": "7f848a014435ae2953c6b719ab5d104c303c3d7da2f61eca3dcf4400ef5c07c4",
+        "ops/adjudicated/admission-s11/bridge.jsonl": "f329b1ff15962bd2345fbff67053b683b7f5a7a4bc767acbac3c57b7bb0af54c",
+        "ops/adjudicated/admission-s11/model.jsonl": "5697d34b545f9e397afc20e4e7364c774d6465de6790d98e1b433562d98b5d9f"
+      },
+      "registered": 2,
+      "driver_exit": 1,
+      "matched_gateway_requests": 23
+    },
+    {
+      "seed": 12,
+      "placements": [
+        {
+          "episode": "active-program-s12-6a7f4c5d-01-admission-reg-ts-s12",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2411962,
+            "launcher_pid": 2438128
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2438140
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "active-program-s12-6a7f4c5d-02-admission-reg-py-json-s12",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 2492346,
+            "launcher_pid": 2511617
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              2511778
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "attempts": [
+        {
+          "episode": "active-program-s12-6a7f4c5d-01-admission-reg-ts-s12",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-2e1e8b3c-3bd3-4c8b-876b-30554444c422",
+              "maximumMs": 6489.825145999999,
+              "initialMs": 6489.825145999999,
+              "waitedMs": 5586.365258999998,
+              "visibleChars": 1689,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795670248122
+            },
+            {
+              "run_id": "s1-prefetch-a53a6514-968f-42d6-b5c8-0dad8538e789",
+              "maximumMs": 8367.942377,
+              "initialMs": 6631.779272000007,
+              "waitedMs": 8369.587941999998,
+              "visibleChars": 1797,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795670272437
+            },
+            {
+              "run_id": "s1-prefetch-a340645c-2095-4297-82fe-0f13d1df40c7",
+              "maximumMs": 7893.245066000003,
+              "initialMs": 7106.519502999996,
+              "waitedMs": 1202.4493500000099,
+              "visibleChars": 668,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670289743
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-2e1e8b3c-3bd3-4c8b-876b-30554444c422",
+              "admit": false,
+              "probability": 0.34,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        },
+        {
+          "episode": "active-program-s12-6a7f4c5d-02-admission-reg-py-json-s12",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 0,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-f70edf0c-7cb4-4f54-9bc0-e4d6ca39e2c4",
+              "maximumMs": 8476.30848,
+              "initialMs": 6522.748621000001,
+              "waitedMs": 7064.282857999999,
+              "visibleChars": 1559,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795670355947
+            },
+            {
+              "run_id": "s1-prefetch-4ebacc8f-7737-4519-b49b-efa66032a414",
+              "maximumMs": 8625.869556000005,
+              "initialMs": 6373.849138999998,
+              "waitedMs": 2624.584711000003,
+              "visibleChars": 649,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670372300
+            },
+            {
+              "run_id": "s1-prefetch-5ce9af5c-66d1-4e79-861e-e5c6f29db530",
+              "maximumMs": 8125.131385999994,
+              "initialMs": 6874.532734,
+              "waitedMs": 2493.257347999999,
+              "visibleChars": 678,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795670388283
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "no-candidate": 2
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-f70edf0c-7cb4-4f54-9bc0-e4d6ca39e2c4",
+              "admit": false,
+              "probability": 0.32,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false
+        }
+      ],
+      "native_receipts": {
+        "ops/adjudicated/admission-s12/result.json": "571723280d92a2066d6c44459fac4ecc3c951f55f80e4c14f9b9546622b823e3",
+        "ops/adjudicated/admission-s12/gates.json": "7edd9aa55d3dc7dfb9d58047326b305201e14d9c3029d0dbe66e73137e52c60a",
+        "ops/adjudicated/admission-s12/bridge.jsonl": "f5c2cced8219d2c36170dd1f752047e866a88043fd548996774dc591933b1f66",
+        "ops/adjudicated/admission-s12/model.jsonl": "9671f0b5e0adee6b42ef28af35b72b9090e2e207f3153e95319c6161a94f22bc"
+      },
+      "registered": 2,
+      "driver_exit": 1,
+      "matched_gateway_requests": 24
+    }
+  ],
+  "nonexecuting_denial_analysis": {
+    "rows": [
+      {
+        "run_id": "s1-prefetch-70c739d7-d179-451c-a820-e428fddcb0c6",
+        "variant": "reg-ts",
+        "candidate_sha256": "4eefb94bcc6491e349c2d629eef2df30426b5b4262ad44a3c6f6d8e9fbe34fa2",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-fa2cfce0-fce3-46b7-bf84-3a6d48d827e6",
+        "variant": "reg-py-json",
+        "candidate_sha256": "732a9a54aa580b66bfed9911d9027ae2d99c84ab9443b77113a1c8203369b83d",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-ee764706-e260-4329-9320-d1da307fb345",
+        "variant": "reg-ts",
+        "candidate_sha256": "162014981fe3beaaddc88aeeca65ff6ae6133973c0e6136b6be1dc0d4af024f8",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-9aa16cb7-5227-43be-afe1-32e8748c3026",
+        "variant": "reg-ts",
+        "candidate_sha256": "1ece2ece721d3f2f929c76aa6d91d92ba62a1903d6bf287584f01aaffc7acabd",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-7fd6918b-acd2-4f0b-8ab9-86e919215b1c",
+        "variant": "reg-py-json",
+        "candidate_sha256": "a9c14a2f93e6bf7849ba04c9c9c6c115d41266f40c0a128731a7b2a3781efc4a",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-0b0f5cb7-cd65-48e1-b376-36367e85413f",
+        "variant": "reg-ts",
+        "candidate_sha256": "db32a05d448cb25a443055a2329878460300182d7c6e9f88f9583fd7d377fd79",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-2e1e8b3c-3bd3-4c8b-876b-30554444c422",
+        "variant": "reg-ts",
+        "candidate_sha256": "598ac79b491e029d590c67f82eb4a75b1fa2c473a304bffb8974b92095c61b50",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": false,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      },
+      {
+        "run_id": "s1-prefetch-f70edf0c-7cb4-4f54-9bc0-e4d6ca39e2c4",
+        "variant": "reg-py-json",
+        "candidate_sha256": "0a4f92d9e75ee990fc44438e0f588186d8a96141f113466010816c845c89b1a2",
+        "syntax_parsed": true,
+        "direct_calls_match_observed_keys": true,
+        "declared_motion_matches_next": true,
+        "same_post_step_and_measured_opening": true,
+        "post_terminal_or_truncated": false
+      }
+    ],
+    "limit": "Literal tool shape, defined next command and measured gripper state only. No claim of visual clearance, absence of collisions, safety, or a counterfactual grant."
+  }
+}

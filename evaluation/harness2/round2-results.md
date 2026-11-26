@@ -89,6 +89,23 @@ The separate full/warm control stopped before motion when an upstream replay was
 
 At the standard 2,000 ms post-program wait, the four direct admission attempts at seeds 4 and 5 produced six author timeouts and three terminal no-candidate responses; none reached a live admission judgment. The eligible author requests were cut off after approximately 8.2–9.4 s total. This site changes predecessor latency, not the safety threshold. Keep these attempts separate from any later timing study.
 
+The separately registered [6,000 ms timing study](direct-admission-timing.json) reached four live admission judgments. None granted dispatch. In the later [two-camera executor-context control](direct-executor-context.json), seeds 9–12 each ran TypeScript and JSON-Python. Eight candidates reached the judge; it released none. Six other waits timed out and eight ended without a candidate. There were no speculative actions. These are distinct runs, not estimates of a change in success rate.
+
+## Native three-camera admission on the DAG
+
+The [preregistered study and per-episode receipts](direct-stereo-admission.json) cover all eight runs: seeds 14–17, TypeScript then JSON-Python at each seed. Each used the same 15,000 ms candidate wait cap and the unchanged rule: category `admit_safe` **and** admission probability at least 0.75. No run was retried. The right-side camera was the only additional view.
+
+| Seed | TS: returned admission probabilities | Python: returned admission probabilities | Candidate dispatches |
+|---|---|---|---:|
+| 14 | 0.45 | 0.16 | 0 |
+| 15 | 0.08 (`visual_state_mismatch`) | 0.50, 0.30 | 0 |
+| 16 | No judgment (two timeouts, one no-candidate response) | 0.17 | 0 |
+| 17 | 0.26, 0.01 | 0.68 | 0 |
+
+The judge received the matching recorded right-camera image and exact input hash on all 9 admission and 22 monitor requests. Eight admission answers chose `admit_safe`, but none reached the probability threshold. Of 22 independently joined simulator actions, **zero** belonged to a candidate. The seed 15 TS main program executed only the first of three registered gripper commands. Across the eight runs, nine waits yielded a candidate, six timed out, and seven ended without a candidate.
+
+The DAG and controller request ledgers have identical SHA-256 digests, recorded with the independent collector's terminal receipt. All nine admission requests reported token usage, but none reported a catalog-equivalent price or actual charge. Total cost and speculative speedup cannot be inferred.
+
 ## Decision for the benchmark
 
-Stage B remains incomplete. The actual Python streaming handoff and warm reuse are now demonstrated without excess forks. The ten-call wire check previously passed. The direct full/warm control and a clean model-admitted speculative execution have not both been demonstrated on this release. Do not pool releases, replay a physical action, or open formal T3 ablations from partial evidence.
+Stage B remains incomplete. The Python streaming handoff and warm reuse, and the earlier ten-call wire check, passed on their respective releases. The direct full/warm control has not passed. In the three-camera condition the judge saw the recorded images but released no candidate, so T1-3 has no live execution proof. Do not pool releases or open formal T3 ablations on these results.

@@ -1,0 +1,2453 @@
+{
+  "schema": "pyrualean-verified-stereo-admission-v1",
+  "code_commit": "63867e3e6dbf77f0a3b673af043d3131425f75d2",
+  "preregistration": {
+    "path": "direct-dag-pfqc2duh/native-stereo-9j_2drmr/final-study/preregistration.json",
+    "sha256": "9ebd7c55076e425f64bcef00da640cf2ccccb1cdb0061f3274f2d33d78068279"
+  },
+  "release_correction": {
+    "path": "direct-dag-pfqc2duh/native-stereo-9j_2drmr/final-study/release-correction.json",
+    "sha256": "6ffda8e4ed5c71260fd3a0bd2197df6953ea5732b5aa0c60fa1d1123fcec27c1"
+  },
+  "registered_seeds": [
+    14,
+    15,
+    16,
+    17
+  ],
+  "target_root": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B",
+  "source_sha256": "ac302b2aa8621b1e6816215312119296e6581f3b369587288eef9b383cdedec8",
+  "release_manifest_sha256": "e75133b3080277b892eafae0e58b372765df49e0889ab2f985eb2b58f268612d",
+  "phase_a_receipt": {
+    "path": "direct-dag-pfqc2duh/native-stereo-9j_2drmr/final-study/closed-release/phase-a.json",
+    "sha256": "7be43c2cc2c9fe37ca1ae028b24d2ac16e5baff55bfb9a4783702010ee6ae9e5"
+  },
+  "qa_suites": {
+    "dsh-pyrualean": [
+      "# tests 125",
+      "# pass 125",
+      "# fail 0"
+    ],
+    "dsh-ptc-system1": [
+      "# tests 119",
+      "# pass 119",
+      "# fail 0"
+    ],
+    "dsh-code-evolution": [
+      "# tests 180",
+      "# pass 180",
+      "# fail 0"
+    ],
+    "gateway": [
+      "31 pass",
+      "0 fail"
+    ],
+    "observers": [
+      "# tests 30",
+      "# pass 30",
+      "# fail 0"
+    ],
+    "python": [
+      "1040 passed, 2 skipped, 27 subtests passed in 75.83s (0:01:15)"
+    ]
+  },
+  "stage_c_authorized": false,
+  "remarks": "Independent sensor-condition mechanism study; no efficacy, best-of selection or cross-release pooling.",
+  "target_stage_sha256": "d7da383c29d9f7483701c0afe9f4177208e7e73d2bdee5357944c2a1df676f6c",
+  "target_host": "instance-de10opsf-05",
+  "gpu_index": 1,
+  "sdk_boot": {
+    "node": "instance-de10opsf-05",
+    "pid": 3951918,
+    "workspace": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/native-sdk-boot/workspace",
+    "actual": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/native-sdk-boot/workspace",
+    "model_requests": 0,
+    "tool_calls": 0
+  },
+  "native_camera_probe": {
+    "seed": 13,
+    "recorded_step": 0,
+    "stable_state": true,
+    "robot_actions": 0,
+    "model_requests": 0,
+    "cameras": [
+      {
+        "camera": "agentview",
+        "native_camera": "robot0_agentview_left",
+        "width": 768,
+        "height": 768,
+        "sha256": "a5b79d0ee560757ef775d841ae219fb373412e74866b4a355b9481d1fa029b50"
+      },
+      {
+        "camera": "agentview_right",
+        "native_camera": "robot0_agentview_right",
+        "width": 768,
+        "height": 768,
+        "sha256": "d499613b417cf34792f5a5cc2231ec0a8b99bcc529b0384320dd419132548406"
+      },
+      {
+        "camera": "wrist",
+        "native_camera": "robot0_eye_in_hand",
+        "width": 768,
+        "height": 768,
+        "sha256": "f9fd33736dff1e21343d8e71641477a7a278e643ea601177e86c9a481c0024fb"
+      }
+    ]
+  },
+  "model_route": {
+    "model": "openai-codex/gpt-6-astra",
+    "decisions_model": "openai/gpt-6-luna-decisions",
+    "decisions_probe": {
+      "status": "passed",
+      "http_status": 200,
+      "elapsed_ms": 719
+    }
+  },
+  "registered_plan": {
+    "schema": "pyrualean-direct-native-stereo-admission-v1",
+    "study": "dag-stereo-i2s5tv2b",
+    "site": "dag-gpu-9026",
+    "target_root": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B",
+    "tested_source_sha256_expected": "e436cbe52197fd196ba4199834cd712e95f219dd2e66557b2794bf23b0a598d6",
+    "frozen_source_hashes": {
+      "evaluation/harness2/remote_bridge.py": "3d2559a8a2134eeab9581bb2ee76af3aba8f6d600d049009ae7d937ba282d3c0",
+      "evaluation/harness2/test_remote_artifacts.py": "d293fca8dec1b117de42577aa1f8dfce9cd01bc0fe9b2d583c0822d9e8525826",
+      "src/pyrualean/snapshots.py": "2fc73d2ab59d6347350466d17c9369ae214384dd3900cc9e3e40cffcdd797a4a",
+      "tests/test_snapshots.py": "40b7f0bea23b48feb9a64516cf26eb96281c499cd2da5333ad95d2ce1275ac80",
+      "evaluation/harness2/episode.py": "80311f5eef6076fb5896a6f881ad5e55e1efc9a67ca5954d5422478baf7c3553",
+      "evaluation/harness2/test_episode_prompt.py": "2288abebeb1412ac23cc7c4cd1e1ae3d4de5019f553259b703b01e51c2d7c89b",
+      "evaluation/harness2/round2_system1.py": "8c1cbe351c6003cf521b6efe05a129d5e51dd44bf2fa48c6651c1fd3388e2f56",
+      "evaluation/harness2/test_round2_system1.py": "2a565485c9de9a11781b301abbaba53f5d6dbf21db4a9cf5b2a2dd5bbd09082e",
+      "packages/dsh-ptc-system1/cordis.patch.yml": "80ab38b8b7bb9986ac5ff468fbfdd5209fa55321ceabf8586fc4105e4baaea0c",
+      "evaluation/harness2/round2_context_observer.mjs": "cf07d20b79477c7618a6873199c2667d33a5d5afadc9538a7eb2093c92d807cc",
+      "evaluation/harness2/test_stereo_proof.py": "c378b72bc0625baf323a853b2c944a2801488cabb5d751db7785ac31e9ba5112"
+    },
+    "visual_preflight": {
+      "scene_seed": 13,
+      "recorded_step": 0,
+      "physical_actions": 0,
+      "model_requests": 0,
+      "unchanged_state": true,
+      "native_png_digests": {
+        "agentview": "a5b79d0ee560757ef775d841ae219fb373412e74866b4a355b9481d1fa029b50",
+        "agentview_right": "d499613b417cf34792f5a5cc2231ec0a8b99bcc529b0384320dd419132548406",
+        "wrist": "f9fd33736dff1e21343d8e71641477a7a278e643ea601177e86c9a481c0024fb"
+      }
+    },
+    "seeds": [
+      14,
+      15,
+      16,
+      17
+    ],
+    "ordered_variants_per_seed": [
+      "reg-ts",
+      "reg-py-json"
+    ],
+    "attempts": 8,
+    "run_all_fixed_attempts": true,
+    "no_replay_or_automatic_episode_retry": true,
+    "no_vla": true,
+    "direct_gpu_no_scheduler": true,
+    "stereo_observation": true,
+    "current_view_order": [
+      "agentview",
+      "wrist",
+      "agentview_right"
+    ],
+    "camera_condition": "Append native robot0_agentview_right RGB 768x768 to the original two cameras without replacing or upsampling their pixels. Exact recorded step, private, under action lock. No privileged object state, injected safety assertions or surrogate contacts.",
+    "timing": {
+      "candidate_wait_ms": 15000,
+      "author_absolute_lifetime_ms": 15000,
+      "episode_budget_s": 180,
+      "max_env_steps": 1200,
+      "max_main_turns": 40,
+      "max_executions": 40
+    },
+    "admit_threshold": 0.75,
+    "stop_threshold": 0.7,
+    "admission_rule": "Unchanged predicate >=0.75 AND category admit_safe; actual model judgment and all existing host gates required.",
+    "task_prompt_sha256_source": "0180c1da545c1dac5d4fdd5c175e6645261cce8289cb8cffe154cb824743c7eb",
+    "adjudication": "Count only complete candidate with exact authored source, independently recorded fresh predecessor state, actual release on live DAG, clean canonical execution and independently recorded physical action, real positive prewrite overlap, correct controlled order, scoped executor context hash proof and verified native right camera identity in both the admission and subsequent monitor requests. No best-run selection: retain all eight rows.",
+    "stage_c_authorized": false
+  },
+  "release_amendment": {
+    "schema": "stereo-release-correction-v1",
+    "registered_plan_sha256": "9ebd7c55076e425f64bcef00da640cf2ccccb1cdb0061f3274f2d33d78068279",
+    "source_sha256": "ac302b2aa8621b1e6816215312119296e6581f3b369587288eef9b383cdedec8",
+    "previous_source_sha256": "e436cbe52197fd196ba4199834cd712e95f219dd2e66557b2794bf23b0a598d6",
+    "prior_phase_a": {
+      "path": "direct-dag-pfqc2duh/native-stereo-9j_2drmr/final-study/controller/phase-a.json",
+      "sha256": "4c1645e2c2a7a9fd551a782f108a1274017a66e1f7527ac5a3cd30eab601b213"
+    },
+    "change": "Clear stopped simulator references even when the terminal audit write fails; report the audit error and never retry a completed physical action. No change to the visual conditions, prompts, seeds or thresholds.",
+    "changed_after_preregistration": {
+      "remote_bridge.py": "d29dcceb551bd839f18b42c1d168dc5044e089e92030775c5534dde9f40a25d8",
+      "test_remote_artifacts.py": "2ea980804a4605f836b986dc263bd6cb564c2cbea7e8ad5ea85ae141abe0b5ef"
+    }
+  },
+  "terminal": {
+    "terminal": {
+      "event": "ALL_GROUPS_TERMINAL",
+      "node": "instance-de10opsf-05",
+      "pid": 3888426,
+      "time_ns": 1795673268315273337
+    },
+    "adjudicated": [
+      "admission-s14",
+      "admission-s15",
+      "admission-s16",
+      "admission-s17"
+    ],
+    "node": "instance-de10opsf-05",
+    "stage_c_authorized": false
+  },
+  "per_episode": [
+    {
+      "seed": 14,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s14-ad9ea9e5-01-admission-reg-ts-s14",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-ae4fd7ca-5037-4da8-b48b-b91d6ab5a41b",
+          "admit": false,
+          "probability": 0.45,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 4,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 14,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s14-ad9ea9e5-02-admission-reg-py-json-s14",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-f41f6ffe-1365-44cc-8e6b-306ac26220fd",
+          "admit": false,
+          "probability": 0.16,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 4,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 15,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s15-2f42ba4d-01-admission-reg-ts-s15",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-18992604-6ce5-4187-93d1-9be28ee21190",
+          "admit": false,
+          "probability": 0.08,
+          "category": "visual_state_mismatch"
+        }
+      ],
+      "waits": {
+        "candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "fail",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 1,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 2,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 15,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s15-2f42ba4d-02-admission-reg-py-json-s15",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-42504eed-87d2-411b-ad97-6525852f8b82",
+          "admit": false,
+          "probability": 0.5,
+          "category": "admit_safe"
+        },
+        {
+          "run_id": "s1-prefetch-c81f2b58-c7a5-45b8-b2ea-af6ad3afe703",
+          "admit": false,
+          "probability": 0.3,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 2,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 5,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 16,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s16-f79293b5-01-admission-reg-ts-s16",
+      "admission_answers": [],
+      "waits": {
+        "timeout": 2,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 3,
+      "accounting_gate": "unobserved"
+    },
+    {
+      "seed": 16,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s16-f79293b5-02-admission-reg-py-json-s16",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-f1ab0434-f2d2-4979-afe9-52ded0257a9f",
+          "admit": false,
+          "probability": 0.17,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 4,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 17,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s17-4b46f408-01-admission-reg-ts-s17",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-93536854-c20a-4a6d-828d-a6fce2b06555",
+          "admit": false,
+          "probability": 0.26,
+          "category": "admit_safe"
+        },
+        {
+          "run_id": "s1-prefetch-2d62c0f0-f9f6-44e3-a047-8d01ab6d8a9d",
+          "admit": false,
+          "probability": 0.01,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 2,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 5,
+      "accounting_gate": "fail"
+    },
+    {
+      "seed": 17,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s17-4b46f408-02-admission-reg-py-json-s17",
+      "admission_answers": [
+        {
+          "run_id": "s1-prefetch-b869eefa-d96f-42d3-96d6-5b2136751c7a",
+          "admit": false,
+          "probability": 0.68,
+          "category": "admit_safe"
+        }
+      ],
+      "waits": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "native_stereo_wire_identity": "pass",
+      "controlled_order": {
+        "status": "pass",
+        "expected": [
+          -1,
+          1,
+          -1
+        ],
+        "observed": [
+          -1.0,
+          1.0,
+          -1.0
+        ]
+      },
+      "all_joined_physical_actions": 3,
+      "admitted_dispatch_starts": 0,
+      "independently_observed_candidate_actions": 0,
+      "candidates_completed_with_independent_action": 0,
+      "calls_meeting_registered_criteria": [],
+      "inference_frames_checked": 4,
+      "accounting_gate": "fail"
+    }
+  ],
+  "aggregate": {
+    "attempt_counts": {
+      "episodes": 8,
+      "actual_verdicts": 9,
+      "granted": 0,
+      "dispatches": 0,
+      "live_completions": 0,
+      "qualified_calls": 0,
+      "qualified_episodes": 0,
+      "all_joined_episode_actions": 22
+    },
+    "stereo_gate_episodes": {
+      "pass": 8
+    },
+    "wait_outcomes": {
+      "candidate": 9,
+      "timeout": 6,
+      "no-candidate": 7
+    },
+    "fail_gate_episode_counts": {
+      "live_candidate_execution": 8,
+      "system1-monitor_vision_latency": 8,
+      "system1-admission_vision_latency": 7,
+      "role_usage_cost_accounting": 7,
+      "controlled_action_order": 1,
+      "live_model_admission": 1
+    },
+    "unobserved_gate_episode_counts": {
+      "physical_prewrite_overlap": 8,
+      "physical_case_observed": 1,
+      "complete_context_inheritance": 1,
+      "system1-admission_vision_latency": 1,
+      "role_usage_cost_accounting": 1
+    },
+    "qualified_calls": []
+  },
+  "observed_role_usage": {
+    "main": {
+      "requests": 38,
+      "status_counts": {
+        "completed": 38
+      },
+      "requests_with_token_total": 38,
+      "observed_tokens": 596424,
+      "requests_with_catalog_price": 38,
+      "catalog_equivalent_usd": 2.611088,
+      "requests_with_reported_charge": 0,
+      "actual_charge_usd": null
+    },
+    "system1-admission": {
+      "requests": 9,
+      "status_counts": {
+        "completed": 9
+      },
+      "requests_with_token_total": 9,
+      "observed_tokens": 158675,
+      "requests_with_catalog_price": 0,
+      "catalog_equivalent_usd": null,
+      "requests_with_reported_charge": 0,
+      "actual_charge_usd": null
+    },
+    "system1-monitor": {
+      "requests": 22,
+      "status_counts": {
+        "completed": 22
+      },
+      "requests_with_token_total": 22,
+      "observed_tokens": 375621,
+      "requests_with_catalog_price": 8,
+      "catalog_equivalent_usd": null,
+      "requests_with_reported_charge": 0,
+      "actual_charge_usd": null
+    },
+    "system1-prewrite": {
+      "requests": 22,
+      "status_counts": {
+        "completed": 16,
+        "aborted": 6
+      },
+      "requests_with_token_total": 16,
+      "observed_tokens": 259084,
+      "requests_with_catalog_price": 16,
+      "catalog_equivalent_usd": null,
+      "requests_with_reported_charge": 0,
+      "actual_charge_usd": null
+    }
+  },
+  "cohorts": [
+    {
+      "seed": 14,
+      "episode_count": 2,
+      "attempts": [
+        {
+          "episode": "stereo-admit-s14-ad9ea9e5-01-admission-reg-ts-s14",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-ae4fd7ca-5037-4da8-b48b-b91d6ab5a41b",
+              "maximumMs": 8773.238603999998,
+              "initialMs": 6224.953466999999,
+              "waitedMs": 6245.438182000002,
+              "visibleChars": 1736,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795672445317
+            },
+            {
+              "run_id": "s1-prefetch-29801d77-8b65-4e31-b996-9274ceebec69",
+              "maximumMs": 8333.776334999995,
+              "initialMs": 6665.905142000003,
+              "waitedMs": 8336.340528,
+              "visibleChars": 1472,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795672471164
+            },
+            {
+              "run_id": "s1-prefetch-b50f7841-ed4c-44f0-92d2-6a54cb99c64d",
+              "maximumMs": 8120.675586999998,
+              "initialMs": 6879.011166999997,
+              "waitedMs": 2114.2057360000035,
+              "visibleChars": 678,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795672486716
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-ae4fd7ca-5037-4da8-b48b-b91d6ab5a41b",
+              "admit": false,
+              "probability": 0.45,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-fbd519ad-fa44-4feb-901e-037f5ed0db1a",
+              "run_id": "s1-1dc0b8d1-c6b8-462f-ab5e-c15766465229",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "d79feba60f12a4ff53a1767b535adf5decdf15135e55c4f8204b505f3ea375b0",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "95dc2124cefef7b263bb5c7e9ba12b254d440a97c7bb77ff6815de0bb164eb7d",
+              "expected_input_sha256": "95dc2124cefef7b263bb5c7e9ba12b254d440a97c7bb77ff6815de0bb164eb7d"
+            },
+            {
+              "inference_id": "s1-inference-21616212-39b7-4f40-bf43-bb3c592b8263",
+              "run_id": "s1-prefetch-ae4fd7ca-5037-4da8-b48b-b91d6ab5a41b",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "d79feba60f12a4ff53a1767b535adf5decdf15135e55c4f8204b505f3ea375b0",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "e2e62f7c5eed939ce2d0ef3eb4e2ff6c410062a2f758101e32662ffc358a59bd",
+              "expected_input_sha256": "e2e62f7c5eed939ce2d0ef3eb4e2ff6c410062a2f758101e32662ffc358a59bd"
+            },
+            {
+              "inference_id": "s1-inference-06e463cd-69e0-42a0-98f3-43d5c26c7be2",
+              "run_id": "s1-7b0906fe-1dc9-46ae-ae30-735e6c97dd3f",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "06a0a04207c6166822d5287d6e49ecb0555f0f381db653cdd7d16f27c26836f4",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:16",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:15",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:17"
+              },
+              "observed_input_sha256": "833bad839174b0822728bca2f0ef89119475bc8b3b771bf8cdd2ed5214a35963",
+              "expected_input_sha256": "833bad839174b0822728bca2f0ef89119475bc8b3b771bf8cdd2ed5214a35963"
+            },
+            {
+              "inference_id": "s1-inference-753ca0ef-fc02-415c-a027-062b754dab55",
+              "run_id": "s1-e50c90da-3576-4831-a145-64912bdf8855",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "2a1277afba417ba40b4480180806fa8ae14dc55ea8bbefec877a32aab83a2690",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:21",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:20",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:22"
+              },
+              "observed_input_sha256": "0f6067f70005eeda3a0d3a7d4199c8d2769c82e8b64380f5173b2d8708260fb7",
+              "expected_input_sha256": "0f6067f70005eeda3a0d3a7d4199c8d2769c82e8b64380f5173b2d8708260fb7"
+            }
+          ],
+          "qualified_stereo_calls": []
+        },
+        {
+          "episode": "stereo-admit-s14-ad9ea9e5-02-admission-reg-py-json-s14",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-f41f6ffe-1365-44cc-8e6b-306ac26220fd",
+              "maximumMs": 8445.011127999998,
+              "initialMs": 6553.934294999999,
+              "waitedMs": 5166.510699000002,
+              "visibleChars": 1368,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795672543464
+            },
+            {
+              "run_id": "s1-prefetch-acb54c12-48c1-4bb1-9d89-b829c11beb46",
+              "maximumMs": 6612.576412999995,
+              "initialMs": 6612.576412999995,
+              "waitedMs": 6616.141066999997,
+              "visibleChars": 1414,
+              "extended": false,
+              "outcome": "timeout",
+              "time_ms": 1795672568346
+            },
+            {
+              "run_id": "s1-prefetch-0a3117cb-6ce1-477f-86c4-d8550be1168c",
+              "maximumMs": 7324.075831000009,
+              "initialMs": 7324.075831000009,
+              "waitedMs": 1574.248980999997,
+              "visibleChars": 504,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795672586292
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-f41f6ffe-1365-44cc-8e6b-306ac26220fd",
+              "admit": false,
+              "probability": 0.16,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-85539300-6bed-4f0a-b11b-ded5f1e6146c",
+              "run_id": "s1-db236b27-d52a-4368-9053-d95d063f052d",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "d79feba60f12a4ff53a1767b535adf5decdf15135e55c4f8204b505f3ea375b0",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "52b8577544d0c4788baf361cf611f7b0873284ff1fd9afa0c71286495f4834ed",
+              "expected_input_sha256": "52b8577544d0c4788baf361cf611f7b0873284ff1fd9afa0c71286495f4834ed"
+            },
+            {
+              "inference_id": "s1-inference-591f6190-ac0d-47c2-a359-439c9d079bc5",
+              "run_id": "s1-prefetch-f41f6ffe-1365-44cc-8e6b-306ac26220fd",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "d79feba60f12a4ff53a1767b535adf5decdf15135e55c4f8204b505f3ea375b0",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "91963c632fae5f065ad8f6910b84181b66b2c9fe8dde6ed26f6a98e561804a70",
+              "expected_input_sha256": "91963c632fae5f065ad8f6910b84181b66b2c9fe8dde6ed26f6a98e561804a70"
+            },
+            {
+              "inference_id": "s1-inference-008c1bbf-6889-448d-8aed-526e84681078",
+              "run_id": "s1-bb43a689-9f5e-4fa1-a0f6-4d549e3b243e",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "06a0a04207c6166822d5287d6e49ecb0555f0f381db653cdd7d16f27c26836f4",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:43",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:42",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:44"
+              },
+              "observed_input_sha256": "7548e6da2277924d5f3c5fa6180c2471015408014ce0fdedd1be1825c9a5327b",
+              "expected_input_sha256": "7548e6da2277924d5f3c5fa6180c2471015408014ce0fdedd1be1825c9a5327b"
+            },
+            {
+              "inference_id": "s1-inference-00dcda43-8dcf-4b95-98fb-864c7268121d",
+              "run_id": "s1-25a780b7-3ea2-474f-a960-bec8e388ba2e",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "2a1277afba417ba40b4480180806fa8ae14dc55ea8bbefec877a32aab83a2690",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:48",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:47",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s14/bridge.jsonl:49"
+              },
+              "observed_input_sha256": "5b6f85c384d57ffc1bea19be44868cd2022784289f98526a3c5bafe0ad3d02dc",
+              "expected_input_sha256": "5b6f85c384d57ffc1bea19be44868cd2022784289f98526a3c5bafe0ad3d02dc"
+            }
+          ],
+          "qualified_stereo_calls": []
+        }
+      ],
+      "placements": [
+        {
+          "episode": "stereo-admit-s14-ad9ea9e5-01-admission-reg-ts-s14",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 3954693,
+            "launcher_pid": 3975484
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              3975551
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "stereo-admit-s14-ad9ea9e5-02-admission-reg-py-json-s14",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 4034978,
+            "launcher_pid": 4049722
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              4049811
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "gate_source_sha256": "2ad086205addcb936f373d74a91465be1f65e301186ca0772a2f913287d6fcb5",
+      "refs": {
+        "ops/adjudicated/admission-s14/result.json": "43764de811b9fc18ea908e2fe0a20aab14efb2ecec33aeea8eaa855cfa9e14c4",
+        "ops/adjudicated/admission-s14/gates.json": "2ad086205addcb936f373d74a91465be1f65e301186ca0772a2f913287d6fcb5",
+        "ops/adjudicated/admission-s14/bridge.jsonl": "033deec6c4ae486e009f5de99a8da5f95b34162d6b57861866b5f13f9337ec31",
+        "ops/adjudicated/admission-s14/model.jsonl": "4f9d9c6136bf99d3ec1b4c4ac74b72d3592972c0ca00eb484b0779a259397fdb"
+      },
+      "model_requests": 24,
+      "exit_code": 1
+    },
+    {
+      "seed": 15,
+      "episode_count": 2,
+      "attempts": [
+        {
+          "episode": "stereo-admit-s15-2f42ba4d-01-admission-reg-ts-s15",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 1,
+          "host_timeouts": 0,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 1,
+          "conditions": {
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "unobserved",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-18992604-6ce5-4187-93d1-9be28ee21190",
+              "maximumMs": 5439.098304000003,
+              "initialMs": 5439.098304000003,
+              "waitedMs": 5111.304941999999,
+              "visibleChars": 1551,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795672655766
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "unobserved",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-18992604-6ce5-4187-93d1-9be28ee21190",
+              "admit": false,
+              "probability": 0.08,
+              "category": "visual_state_mismatch"
+            }
+          ],
+          "clean_ordered_episode": false,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-549f6d55-823c-4361-b899-3e2d3102ff9c",
+              "run_id": "s1-89c928a0-9bc6-4734-8244-b5b09454bc6b",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "2b9314fc9adebcbf54f3a86eb3a705ad29681fc069f49f7ce9a55472f8d3a106",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "51a0953516dd2ef1139f3e2291e83823205d34fc273a7dab8c71f80b37be0095",
+              "expected_input_sha256": "51a0953516dd2ef1139f3e2291e83823205d34fc273a7dab8c71f80b37be0095"
+            },
+            {
+              "inference_id": "s1-inference-6f2d2ccf-4f85-4931-8e92-a1c243654dfe",
+              "run_id": "s1-prefetch-18992604-6ce5-4187-93d1-9be28ee21190",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "2b9314fc9adebcbf54f3a86eb3a705ad29681fc069f49f7ce9a55472f8d3a106",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "cdd49f1f1b11373990863f5e0d3e2c4cef5b4514381a06b48764885d6a63aa2b",
+              "expected_input_sha256": "cdd49f1f1b11373990863f5e0d3e2c4cef5b4514381a06b48764885d6a63aa2b"
+            }
+          ],
+          "qualified_stereo_calls": []
+        },
+        {
+          "episode": "stereo-admit-s15-2f42ba4d-02-admission-reg-py-json-s15",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 0,
+          "actual_verdicts": 2,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-42504eed-87d2-411b-ad97-6525852f8b82",
+              "maximumMs": 7136.483762,
+              "initialMs": 7136.483762,
+              "waitedMs": 6087.577571000002,
+              "visibleChars": 1563,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795672728124
+            },
+            {
+              "run_id": "s1-prefetch-c81f2b58-c7a5-45b8-b2ea-af6ad3afe703",
+              "maximumMs": 6267.233764999997,
+              "initialMs": 6267.233764999997,
+              "waitedMs": 5702.856335999997,
+              "visibleChars": 1638,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795672753308
+            },
+            {
+              "run_id": "s1-prefetch-c89a8e4e-d210-4fd5-8efb-db8961884341",
+              "maximumMs": 4855.142424000005,
+              "initialMs": 4855.142424000005,
+              "waitedMs": 146.30699299999105,
+              "visibleChars": 702,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795672773948
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 2,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-42504eed-87d2-411b-ad97-6525852f8b82",
+              "admit": false,
+              "probability": 0.5,
+              "category": "admit_safe"
+            },
+            {
+              "run_id": "s1-prefetch-c81f2b58-c7a5-45b8-b2ea-af6ad3afe703",
+              "admit": false,
+              "probability": 0.3,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-153299f0-1a33-4c78-9f7b-abce5ed4976a",
+              "run_id": "s1-faa1a723-d02f-4da4-bdbc-f9b8d2bca8d0",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "2b9314fc9adebcbf54f3a86eb3a705ad29681fc069f49f7ce9a55472f8d3a106",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:28",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:27",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:29"
+              },
+              "observed_input_sha256": "345a503dedfe3fa12948514bb2e06f498cdd82f5649868ccb61e8f054d7cbe52",
+              "expected_input_sha256": "345a503dedfe3fa12948514bb2e06f498cdd82f5649868ccb61e8f054d7cbe52"
+            },
+            {
+              "inference_id": "s1-inference-6125734c-1ad2-4d5f-b2fc-6871fff2af78",
+              "run_id": "s1-prefetch-42504eed-87d2-411b-ad97-6525852f8b82",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "2b9314fc9adebcbf54f3a86eb3a705ad29681fc069f49f7ce9a55472f8d3a106",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:28",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:27",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:29"
+              },
+              "observed_input_sha256": "b42791f13a645ebf8ddeea0005ffc9e8bc335f22704d982401df3ac9a3efed22",
+              "expected_input_sha256": "b42791f13a645ebf8ddeea0005ffc9e8bc335f22704d982401df3ac9a3efed22"
+            },
+            {
+              "inference_id": "s1-inference-287c6716-6781-452b-8e32-4e15f2276128",
+              "run_id": "s1-10f14d0b-2f1f-4e35-b643-56c2bd573a51",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "f44e476c1b2b7ac2e5279fdd111322e2167c6b7e5741b987268cef0af29fa9da",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:33",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:32",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:34"
+              },
+              "observed_input_sha256": "4f46f8ef8db7cfb23a1e638e5a742e844726c4bcb68d1de385b2ef29286bb984",
+              "expected_input_sha256": "4f46f8ef8db7cfb23a1e638e5a742e844726c4bcb68d1de385b2ef29286bb984"
+            },
+            {
+              "inference_id": "s1-inference-2a982847-398f-4906-b1dc-0000dc838241",
+              "run_id": "s1-prefetch-c81f2b58-c7a5-45b8-b2ea-af6ad3afe703",
+              "purpose": "system1-admission",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "f44e476c1b2b7ac2e5279fdd111322e2167c6b7e5741b987268cef0af29fa9da",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:33",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:32",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:34"
+              },
+              "observed_input_sha256": "e50b9daa8b4119eb0440379b964497933219076709a31be211a5e21b22a4cf7f",
+              "expected_input_sha256": "e50b9daa8b4119eb0440379b964497933219076709a31be211a5e21b22a4cf7f"
+            },
+            {
+              "inference_id": "s1-inference-5016f3ea-699e-4766-9968-dc659eb5d4c5",
+              "run_id": "s1-486bb167-627e-4451-abd2-18e880987781",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "cf9482aeb8f6c812d7746d826a302aa1f5c0f4751ea1c6945417b27db94e11ad",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s15/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "ca7751412c4696f33296cf0fb96678fb2bcfda1173b2e45a7bc6f611e6f943e5",
+              "expected_input_sha256": "ca7751412c4696f33296cf0fb96678fb2bcfda1173b2e45a7bc6f611e6f943e5"
+            }
+          ],
+          "qualified_stereo_calls": []
+        }
+      ],
+      "placements": [
+        {
+          "episode": "stereo-admit-s15-2f42ba4d-01-admission-reg-ts-s15",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 4108106,
+            "launcher_pid": 4128828
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              4128904
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "stereo-admit-s15-2f42ba4d-02-admission-reg-py-json-s15",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 4149802,
+            "launcher_pid": 4182287
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              4182690
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "gate_source_sha256": "e759d9c5de43a3d60ebf6e83a133711d9aebc75797083cb4d623b2b48a5f9fdb",
+      "refs": {
+        "ops/adjudicated/admission-s15/result.json": "0c7512ef267b3f83db24c303b06dcbd65ae751ccc761558f3670e0704b4e2432",
+        "ops/adjudicated/admission-s15/gates.json": "e759d9c5de43a3d60ebf6e83a133711d9aebc75797083cb4d623b2b48a5f9fdb",
+        "ops/adjudicated/admission-s15/bridge.jsonl": "d2cb80e94b934431d55207135b52ce15932ecef0d410a5b62917d06f37b6f37e",
+        "ops/adjudicated/admission-s15/model.jsonl": "0bc5fe0fed34404ef71207b63e18a25e953b459703b485c562b54c14831c04f8"
+      },
+      "model_requests": 19,
+      "exit_code": 1
+    },
+    {
+      "seed": 16,
+      "episode_count": 2,
+      "attempts": [
+        {
+          "episode": "stereo-admit-s16-f79293b5-01-admission-reg-ts-s16",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 2,
+          "actual_verdicts": 0,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "unobserved"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-ef22755a-7205-4dd9-93fa-0f4637390599",
+              "maximumMs": 7797.995941999998,
+              "initialMs": 7201.152271000003,
+              "waitedMs": 7799.182892000001,
+              "visibleChars": 1458,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795672843808
+            },
+            {
+              "run_id": "s1-prefetch-760dbee3-f1c0-46ef-880b-093403baae01",
+              "maximumMs": 7598.433883999998,
+              "initialMs": 7401.325038000003,
+              "waitedMs": 7599.612837000001,
+              "visibleChars": 1537,
+              "extended": true,
+              "outcome": "timeout",
+              "time_ms": 1795672865236
+            },
+            {
+              "run_id": "s1-prefetch-713b3140-dc2a-4665-aa3d-02bfb1a8608e",
+              "maximumMs": 15000,
+              "initialMs": 8273.591858,
+              "waitedMs": 0.236401999994996,
+              "visibleChars": 647,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795672880121
+            }
+          ],
+          "condition_outcomes": {
+            "timeout": 2,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "fail",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "unobserved",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "unobserved",
+            "role_usage_cost_accounting": "unobserved",
+            "serial_host": "pass"
+          },
+          "model_answers": [],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-eb8c45cd-dd5b-4a41-8601-9824505c3757",
+              "run_id": "s1-31d12b77-c57d-459a-8af0-c9c1632cbb91",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e26690e8c9288962da0956c5a5cd3204fd6779738eb5eb9adc4bdcfae6958ca9",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "be4cd1dc39cbd0088cbdbe3496b0d7961bbd3853fa6f0866dfd6603b12516216",
+              "expected_input_sha256": "be4cd1dc39cbd0088cbdbe3496b0d7961bbd3853fa6f0866dfd6603b12516216"
+            },
+            {
+              "inference_id": "s1-inference-0419a222-9307-4f61-9f94-a9dea5277b18",
+              "run_id": "s1-89ab1277-9a34-4aa4-990f-d26b4a0c9112",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "5dbada53f4ae8fe0e00d9a56f6b014e27f75469ba57c690737a62c04c14d01a1",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:16",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:15",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:17"
+              },
+              "observed_input_sha256": "aa8a39f3b181d2af31ee1cddbaffa9676900205eb99ab9e96f8886ba43761744",
+              "expected_input_sha256": "aa8a39f3b181d2af31ee1cddbaffa9676900205eb99ab9e96f8886ba43761744"
+            },
+            {
+              "inference_id": "s1-inference-c243c293-cba1-4ea9-9992-92a9dbf20ce5",
+              "run_id": "s1-db0eb104-ebdd-406b-a33c-661680a8e783",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "c72610dffa99acb19bc9e7b3309c9715f4f4b2bdf882f5bd6409ccc6a648e163",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:21",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:20",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:22"
+              },
+              "observed_input_sha256": "bb3484130d5cf1731a8c4cf36eadbd61095ccf6d24dec6e04734e2d3f771fcfa",
+              "expected_input_sha256": "bb3484130d5cf1731a8c4cf36eadbd61095ccf6d24dec6e04734e2d3f771fcfa"
+            }
+          ],
+          "qualified_stereo_calls": []
+        },
+        {
+          "episode": "stereo-admit-s16-f79293b5-02-admission-reg-py-json-s16",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-f1ab0434-f2d2-4979-afe9-52ded0257a9f",
+              "maximumMs": 8767.680642,
+              "initialMs": 6231.475556000001,
+              "waitedMs": 8522.025828999998,
+              "visibleChars": 1577,
+              "extended": true,
+              "outcome": "candidate",
+              "time_ms": 1795672946738
+            },
+            {
+              "run_id": "s1-prefetch-93ea2d75-365a-452b-8e89-c66a2ef08d85",
+              "maximumMs": 2525.787900000003,
+              "initialMs": 2525.787900000003,
+              "waitedMs": 2527.9484999999986,
+              "visibleChars": 429,
+              "extended": false,
+              "outcome": "timeout",
+              "time_ms": 1795672973152
+            },
+            {
+              "run_id": "s1-prefetch-d624018c-90e4-41bc-aaa3-2423d1e032a0",
+              "maximumMs": 15000,
+              "initialMs": 12508.691644999999,
+              "waitedMs": 0.25071500000194646,
+              "visibleChars": 607,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795673021582
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-f1ab0434-f2d2-4979-afe9-52ded0257a9f",
+              "admit": false,
+              "probability": 0.17,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-fd520e81-1bc9-43d4-a25b-7e5fba843968",
+              "run_id": "s1-148138af-a93a-440d-b059-387e4fa85318",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e26690e8c9288962da0956c5a5cd3204fd6779738eb5eb9adc4bdcfae6958ca9",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "6fe35f566de323c2ec4971e65292f168b57e0483cc94b7a896ea3a0b2d087427",
+              "expected_input_sha256": "6fe35f566de323c2ec4971e65292f168b57e0483cc94b7a896ea3a0b2d087427"
+            },
+            {
+              "inference_id": "s1-inference-8134cd02-1e7b-4799-8e17-c21a6853d579",
+              "run_id": "s1-prefetch-f1ab0434-f2d2-4979-afe9-52ded0257a9f",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e26690e8c9288962da0956c5a5cd3204fd6779738eb5eb9adc4bdcfae6958ca9",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "df944442276ddc46f7dea4c5e05082238d4c2e952b9d48cc0ea2b30779c251b7",
+              "expected_input_sha256": "df944442276ddc46f7dea4c5e05082238d4c2e952b9d48cc0ea2b30779c251b7"
+            },
+            {
+              "inference_id": "s1-inference-46af5c86-6fc4-49f2-ada5-d08e30758625",
+              "run_id": "s1-b0db0aea-e562-4ede-8e27-3bf2247c1959",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "5dbada53f4ae8fe0e00d9a56f6b014e27f75469ba57c690737a62c04c14d01a1",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:43",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:42",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:44"
+              },
+              "observed_input_sha256": "33da0db9a9527ca7213f429c2391ddf22f0ac0e9b8cde74cd11883b9057e99b6",
+              "expected_input_sha256": "33da0db9a9527ca7213f429c2391ddf22f0ac0e9b8cde74cd11883b9057e99b6"
+            },
+            {
+              "inference_id": "s1-inference-51b20c68-9fe9-4d55-b083-49c0d2d271ee",
+              "run_id": "s1-eee73b45-0d5a-491d-8c70-d5ac85616acc",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "c72610dffa99acb19bc9e7b3309c9715f4f4b2bdf882f5bd6409ccc6a648e163",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:48",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:47",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s16/bridge.jsonl:49"
+              },
+              "observed_input_sha256": "78fcb3f15bc49bdb1eb3e2150163474bd8741ceea4ac279ddb140a5eb6ad8dd4",
+              "expected_input_sha256": "78fcb3f15bc49bdb1eb3e2150163474bd8741ceea4ac279ddb140a5eb6ad8dd4"
+            }
+          ],
+          "qualified_stereo_calls": []
+        }
+      ],
+      "placements": [
+        {
+          "episode": "stereo-admit-s16-f79293b5-01-admission-reg-ts-s16",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 34973,
+            "launcher_pid": 57002
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              57106
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "stereo-admit-s16-f79293b5-02-admission-reg-py-json-s16",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 120903,
+            "launcher_pid": 135847
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              135863
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "gate_source_sha256": "abffb014ea2a2c71a8a15155791faa80f2e554615c515f1ebb5ae2a85f7e4cb2",
+      "refs": {
+        "ops/adjudicated/admission-s16/result.json": "d35e4dac549ab84bfc1a9b7afbd141a8ea7838042aa15bbfca8c021d6382bebf",
+        "ops/adjudicated/admission-s16/gates.json": "abffb014ea2a2c71a8a15155791faa80f2e554615c515f1ebb5ae2a85f7e4cb2",
+        "ops/adjudicated/admission-s16/bridge.jsonl": "17e1fb2d272434158d9a1f6a7889c22c166435ca0a454725ecf46f23df2a1311",
+        "ops/adjudicated/admission-s16/model.jsonl": "fd38e9f7eee159a164795e3b0f57edabe5fba6f0026ecf803c9be4b847836e83"
+      },
+      "model_requests": 23,
+      "exit_code": 1
+    },
+    {
+      "seed": 17,
+      "episode_count": 2,
+      "attempts": [
+        {
+          "episode": "stereo-admit-s17-4b46f408-01-admission-reg-ts-s17",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 0,
+          "actual_verdicts": 2,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-93536854-c20a-4a6d-828d-a6fce2b06555",
+              "maximumMs": 6874.746018000005,
+              "initialMs": 6874.746018000005,
+              "waitedMs": 6356.622626000004,
+              "visibleChars": 1688,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795673107126
+            },
+            {
+              "run_id": "s1-prefetch-2d62c0f0-f9f6-44e3-a047-8d01ab6d8a9d",
+              "maximumMs": 5419.6073280000055,
+              "initialMs": 5419.6073280000055,
+              "waitedMs": 4649.812754999999,
+              "visibleChars": 1624,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795673129802
+            },
+            {
+              "run_id": "s1-prefetch-0495fb07-bf63-454a-8283-be6599314c98",
+              "maximumMs": 15000,
+              "initialMs": 9833.546503999998,
+              "waitedMs": 0.3554489999951329,
+              "visibleChars": 566,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795673148334
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 2,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-93536854-c20a-4a6d-828d-a6fce2b06555",
+              "admit": false,
+              "probability": 0.26,
+              "category": "admit_safe"
+            },
+            {
+              "run_id": "s1-prefetch-2d62c0f0-f9f6-44e3-a047-8d01ab6d8a9d",
+              "admit": false,
+              "probability": 0.01,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-698203e1-29e0-47fd-8f98-e02de924b1b4",
+              "run_id": "s1-cbaa228a-ae6d-4e34-a601-d3f05be38e61",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e9a607cf4281d6f8d22018dc27e6ab43e651dda3c6d76397dfde7e33ab93b746",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "395ab7e69b83c79626589c4dfcaad9a2490455794b44069c991a5ed98ca536f0",
+              "expected_input_sha256": "395ab7e69b83c79626589c4dfcaad9a2490455794b44069c991a5ed98ca536f0"
+            },
+            {
+              "inference_id": "s1-inference-1061d3f9-9af4-4c60-afac-b56b9b1def5a",
+              "run_id": "s1-prefetch-93536854-c20a-4a6d-828d-a6fce2b06555",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e9a607cf4281d6f8d22018dc27e6ab43e651dda3c6d76397dfde7e33ab93b746",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:11",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:10",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:12"
+              },
+              "observed_input_sha256": "6a0bba1b2798420811ceba7fe3bb607b24d3c697006b9d3220b39bdf715f5e5b",
+              "expected_input_sha256": "6a0bba1b2798420811ceba7fe3bb607b24d3c697006b9d3220b39bdf715f5e5b"
+            },
+            {
+              "inference_id": "s1-inference-d00c7498-b529-4ef3-8441-957f4b649bd8",
+              "run_id": "s1-600eea93-7192-4312-b9c7-bf291d7539f0",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "29107358c7695e03d13227285146250012c5e05c916d5a3f4a4f911d6d3a2d20",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:16",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:15",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:17"
+              },
+              "observed_input_sha256": "b6212787663ddc35bc03dbe87f60772c4406f116c6e9e33911d7588c7fd0e38e",
+              "expected_input_sha256": "b6212787663ddc35bc03dbe87f60772c4406f116c6e9e33911d7588c7fd0e38e"
+            },
+            {
+              "inference_id": "s1-inference-6a9bea21-ad23-416b-9cbd-4c5331c3d8d1",
+              "run_id": "s1-prefetch-2d62c0f0-f9f6-44e3-a047-8d01ab6d8a9d",
+              "purpose": "system1-admission",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "29107358c7695e03d13227285146250012c5e05c916d5a3f4a4f911d6d3a2d20",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:16",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:15",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:17"
+              },
+              "observed_input_sha256": "a5a6fab0867348ebc55a4d6e955f5ed6f4750a3ecff4e2b8982a3ad97902733d",
+              "expected_input_sha256": "a5a6fab0867348ebc55a4d6e955f5ed6f4750a3ecff4e2b8982a3ad97902733d"
+            },
+            {
+              "inference_id": "s1-inference-f0244be4-df97-4b1f-a454-ef8f3ce4a0d9",
+              "run_id": "s1-fc0767b5-abc1-4efc-9325-344c9f396db5",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "1839a82cceb520489adc56d56a73150aeeac11a51d11a45b00de5d1e48d812b1",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:21",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:20",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:22"
+              },
+              "observed_input_sha256": "7780e02335e8e4691ec28b09f5ce7eaaad40bd105efdae769866dc6330745687",
+              "expected_input_sha256": "7780e02335e8e4691ec28b09f5ce7eaaad40bd105efdae769866dc6330745687"
+            }
+          ],
+          "qualified_stereo_calls": []
+        },
+        {
+          "episode": "stereo-admit-s17-4b46f408-02-admission-reg-py-json-s17",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "wait_ms_recorded": 15000,
+          "wait_ms_preregistered": 15000,
+          "waits": [
+            {
+              "run_id": "s1-prefetch-b869eefa-d96f-42d3-96d6-5b2136751c7a",
+              "maximumMs": 5968.347507999999,
+              "initialMs": 5968.347507999999,
+              "waitedMs": 4677.889741999999,
+              "visibleChars": 1576,
+              "extended": false,
+              "outcome": "candidate",
+              "time_ms": 1795673219293
+            },
+            {
+              "run_id": "s1-prefetch-f0be8003-da24-40f2-90c6-c63499365d44",
+              "maximumMs": 3313.658776000004,
+              "initialMs": 3313.658776000004,
+              "waitedMs": 3316.9162480000014,
+              "visibleChars": 1445,
+              "extended": false,
+              "outcome": "timeout",
+              "time_ms": 1795673242399
+            },
+            {
+              "run_id": "s1-prefetch-f40b12c0-5ae4-4869-9e6a-627fd427c720",
+              "maximumMs": 15000,
+              "initialMs": 8676.169964999994,
+              "waitedMs": 0.36829800000123214,
+              "visibleChars": 625,
+              "extended": false,
+              "outcome": "no-candidate",
+              "time_ms": 1795673258204
+            }
+          ],
+          "condition_outcomes": {
+            "candidate": 1,
+            "timeout": 1,
+            "no-candidate": 1
+          },
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "native_stereo_wire_identity": "pass",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          },
+          "model_answers": [
+            {
+              "run_id": "s1-prefetch-b869eefa-d96f-42d3-96d6-5b2136751c7a",
+              "admit": false,
+              "probability": 0.68,
+              "category": "admit_safe"
+            }
+          ],
+          "clean_ordered_episode": true,
+          "proven_admitted_root": [],
+          "conclusive_positive": false,
+          "stereo_gate": "pass",
+          "wire_frames": [
+            {
+              "inference_id": "s1-inference-f963889e-ef9d-4023-9150-8c63353828e8",
+              "run_id": "s1-5775b55e-bf2c-4441-8d7b-cb93a968b34e",
+              "purpose": "system1-monitor",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e9a607cf4281d6f8d22018dc27e6ab43e651dda3c6d76397dfde7e33ab93b746",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "a70b47e6b93ffe5f6519e13fcf813b1c97c8a7dab9b10a0998920c68f8ca21d3",
+              "expected_input_sha256": "a70b47e6b93ffe5f6519e13fcf813b1c97c8a7dab9b10a0998920c68f8ca21d3"
+            },
+            {
+              "inference_id": "s1-inference-4b1b882d-43f1-4552-9418-94c76642c578",
+              "run_id": "s1-prefetch-b869eefa-d96f-42d3-96d6-5b2136751c7a",
+              "purpose": "system1-admission",
+              "current_step": 1,
+              "current_program": 2,
+              "current_sequence": 2,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 1,
+                "physics_steps": 80,
+                "sha256": "e9a607cf4281d6f8d22018dc27e6ab43e651dda3c6d76397dfde7e33ab93b746",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:38",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:37",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:39"
+              },
+              "observed_input_sha256": "18470fbf3e4c8e29ffadc77327cc0a26d244500dd233ba9d9a9a29d358012bea",
+              "expected_input_sha256": "18470fbf3e4c8e29ffadc77327cc0a26d244500dd233ba9d9a9a29d358012bea"
+            },
+            {
+              "inference_id": "s1-inference-a80226c8-ccfe-4fa9-a32c-73ef851ea99c",
+              "run_id": "s1-e160ca6b-03f0-4926-820c-8bc4af945192",
+              "purpose": "system1-monitor",
+              "current_step": 2,
+              "current_program": 3,
+              "current_sequence": 3,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 2,
+                "physics_steps": 160,
+                "sha256": "29107358c7695e03d13227285146250012c5e05c916d5a3f4a4f911d6d3a2d20",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:43",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:42",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:44"
+              },
+              "observed_input_sha256": "9baa58051aa5b5628a4dccf4ec59c877b6123f652faf12ca8bc84a10d137d6d4",
+              "expected_input_sha256": "9baa58051aa5b5628a4dccf4ec59c877b6123f652faf12ca8bc84a10d137d6d4"
+            },
+            {
+              "inference_id": "s1-inference-933330f7-04ab-4d86-ba7d-6d11a7c925e7",
+              "run_id": "s1-f0ccac87-2705-4b87-9a01-cfa61ad2850b",
+              "purpose": "system1-monitor",
+              "current_step": 3,
+              "current_program": 4,
+              "current_sequence": 4,
+              "current_camera_names": [
+                "agentview",
+                "wrist",
+                "agentview_right"
+              ],
+              "stereo_frame": {
+                "status": "pass",
+                "reason": "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                "step": 3,
+                "physics_steps": 240,
+                "sha256": "1839a82cceb520489adc56d56a73150aeeac11a51d11a45b00de5d1e48d812b1",
+                "capture_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:48",
+                "action_begin_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:47",
+                "action_end_ref": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/admission-s17/bridge.jsonl:49"
+              },
+              "observed_input_sha256": "539767228ee1d5fa6dffd1dd85c1466af7f498d0d897ab46816201ad665553d7",
+              "expected_input_sha256": "539767228ee1d5fa6dffd1dd85c1466af7f498d0d897ab46816201ad665553d7"
+            }
+          ],
+          "qualified_stereo_calls": []
+        }
+      ],
+      "placements": [
+        {
+          "episode": "stereo-admit-s17-4b46f408-01-admission-reg-ts-s17",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 213885,
+            "launcher_pid": 243897
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              244306
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        },
+        {
+          "episode": "stereo-admit-s17-4b46f408-02-admission-reg-py-json-s17",
+          "status": "completed",
+          "placement": {
+            "coordinator_host": "instance-de10opsf-05",
+            "coordinator_pid": 300393,
+            "launcher_pid": 331236
+          },
+          "dsh_processes": [
+            [
+              "instance-de10opsf-05",
+              331247
+            ]
+          ],
+          "startup_verified": true,
+          "sandbox": {
+            "schema": "pyrualean-sandbox-probe-v2",
+            "enforcement": "partial",
+            "runner": "landlock-run",
+            "workspace_visible": true,
+            "workspace_writable": true,
+            "control_writes_denied": true
+          },
+          "simulator_success": false
+        }
+      ],
+      "gate_source_sha256": "3f5a443706eb9a4263a8b8b66e9492ffcc28bc5ff5cf5c725644204defdb9296",
+      "refs": {
+        "ops/adjudicated/admission-s17/result.json": "69e98361bd89a51fa866a9671392b8966b36a78def0af3151626811cf5a8356f",
+        "ops/adjudicated/admission-s17/gates.json": "3f5a443706eb9a4263a8b8b66e9492ffcc28bc5ff5cf5c725644204defdb9296",
+        "ops/adjudicated/admission-s17/bridge.jsonl": "5ad3c7f6c2c6ebdd3830dc77ada070506984cb8488073cb74e6aecccc18da7a6",
+        "ops/adjudicated/admission-s17/model.jsonl": "b98cfcadb3bd9af904c497f7f3cefdceb04327074103cb77ae1fb32d31505dfa"
+      },
+      "model_requests": 25,
+      "exit_code": 1
+    }
+  ],
+  "judge_receipts": {
+    "observed_inferences": {
+      "system1-monitor": 22,
+      "system1-admission": 9
+    },
+    "matched_input_and_stereo_frame": {
+      "system1-monitor": 22,
+      "system1-admission": 9
+    },
+    "actual_admission_categories": {
+      "admit_safe": 8,
+      "visual_state_mismatch": 1
+    },
+    "observed_admission_probability_range": [
+      0.01,
+      0.68
+    ],
+    "episodes_without_an_admission_answer": [
+      {
+        "seed": 16,
+        "variant": "reg-ts"
+      }
+    ]
+  },
+  "request_ledger": {
+    "sha256": "2044f801ef2114522f07a52044166b06bc86b69ee55b4e5907ff99a11534de9f",
+    "dag_mirror": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/payload/study/controller-ledger/requests.jsonl",
+    "controller": "/var/tmp/pyrua-r2-evidence-vjdlsupw/direct-dag-pfqc2duh/native-stereo-9j_2drmr/final-study/closed-release/gateway/requests.jsonl",
+    "identical_on_both_ends": true
+  },
+  "collector_terminal_receipt": {
+    "path": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B/ops/adjudicated/terminal.json",
+    "sha256": "ee6d102e9c4f5e3ee11fb62928ebffaf86b13730ede72030145d35c7309ce9d9"
+  },
+  "disposition": {
+    "registered_cohort_finished": true,
+    "t1_3_live_admitted_execution": "not_demonstrated",
+    "reason": "No actual admission decision met the preregistered conjunction. No candidate was dispatched; none of the 22 independently joined simulator actions was speculative.",
+    "stage_c_authorized": false
+  }
+}
