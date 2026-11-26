@@ -178,6 +178,33 @@ def collect_all(reader, transport=None):
         reader.state.close()
 
 
+def checkpoint_read_action(monkeypatch, path, action):
+    """Interpose after the real reader's initial fstat, with its inode still open."""
+    real_fdopen, identity = os.fdopen, retention.inode(path.stat())
+    armed = True
+    class ReadAction:
+        def __init__(self, stream):
+            self.stream = stream
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+        def fileno(self):
+            return self.stream.fileno()
+        def read(self, *args):
+            action()
+            return self.stream.read(*args)
+    def fdopen(fd, *args, **kwargs):
+        nonlocal armed
+        stream = real_fdopen(fd, *args, **kwargs)
+        if armed and retention.inode(os.fstat(fd)) == identity:
+            armed = False
+            return ReadAction(stream)
+        return stream
+    monkeypatch.setattr(os, "fdopen", fdopen)
+
+
 @pytest.mark.parametrize("success", [False, True])
 def test_real_completed_sequence_preserves_all_protected_scopes(make_queue, success):
     fixture = make_queue(success=success)
@@ -292,6 +319,181 @@ def test_all_listed_duplicate_readers_settle_before_source_deletion(make_queue):
     assert code == 0 and record(state, fixture)["phase"] == "complete"
     binding = json.loads(Path(record(state, fixture)["source_binding"]["path"]).read_bytes())
     assert len(binding["readers"]) == 2
+
+
+@pytest.mark.parametrize("corrupt_binding", [False, True])
+def test_atomic_collector_checkpoint_publication_waits_for_every_reader(make_queue, monkeypatch, corrupt_binding):
+    fixture = make_queue(credit=False)
+    original = fixture.collector("original")
+    assert collect_all(original) == 0
+    duplicate = fixture.collector("duplicate", select=False)
+    publication_lock = threading.RLock()
+    save_checkpoint = duplicate.state.save
+    def save_under_guard():
+        with publication_lock:
+            save_checkpoint()
+    monkeypatch.setattr(duplicate.state, "save", save_under_guard)
+
+    fetched, release = threading.Event(), threading.Event()
+    reading, published, waiting = threading.Event(), threading.Event(), threading.Event()
+    queue_thread = []
+    class GatedRead(LocalTransport):
+        def fetch(self, host, source, destination, **kwargs):
+            result = super().fetch(host, source, destination, **kwargs)
+            if source == str(fixture.case.episode / "outcome.json"):
+                fetched.set()
+                assert release.wait(30)
+            return result
+    def pause_read():
+        reading.set()
+        assert published.wait(30)
+    real_wait = collect.Watcher.wait
+    def observe_wait(watcher):
+        if queue_thread == [threading.get_ident()]:
+            waiting.set()
+        return real_wait(watcher)
+    monkeypatch.setattr(collect.Watcher, "wait", observe_wait)
+    state, runner = fixture.open()
+    def run_queue():
+        queue_thread.append(threading.get_ident())
+        return runner.run()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delivery = pool.submit(collect_all, duplicate, GatedRead(duplicate.plan))
+            try:
+                assert fetched.wait(30)
+                assert fixture.case.ledger.exists()  # The first reader genuinely credited it.
+                # Keep a bad publication observable: ordinary producer rescans
+                # must not replace it before the queue can validate its binding.
+                with publication_lock:
+                    checkpoint = duplicate.root / "checkpoint.json"
+                    old_inode = retention.inode(checkpoint.stat())
+                    checkpoint_read_action(monkeypatch, checkpoint, pause_read)
+                    result = pool.submit(run_queue)
+                    assert reading.wait(30)
+                    if corrupt_binding:
+                        # Publish bad binding bytes through the same atomic protocol;
+                        # deferring the old inode must not exempt the new document.
+                        replacement = dict(duplicate.state.value, plan_sha256="0" * 64)
+                        temporary = duplicate.root / "invalid-checkpoint.tmp"
+                        collect.private_write(temporary, pf.encoded(replacement))
+                        os.replace(temporary, checkpoint)
+                        collect.sync_directory(duplicate.root)
+                    else:
+                        duplicate.state.save()  # Real producer fsync + os.replace.
+                    assert retention.inode(checkpoint.stat()) != old_inode
+                    published.set()
+                    assert waiting.wait(30)  # The raced read deferred rather than refusing.
+                    if corrupt_binding:
+                        assert result.result(timeout=30) == 2
+                        assert record(state.value, fixture)["reason"] == "collector_checkpoint_binding"
+                    else:
+                        assert record(state.value, fixture)["phase"] == "waiting"
+                        assert not state.value.get("input_refusal")
+                    assert fixture.source_exists() and not fixture.operation.exists()
+                    assert list((fixture.state_path / "jobs").iterdir()) == []
+                release.set()
+                assert delivery.result(timeout=60) == 0
+                if not corrupt_binding:
+                    assert result.result(timeout=120) == 0
+                    assert record(state.value, fixture)["phase"] == "complete"
+                    binding = json.loads(Path(record(state.value, fixture)["source_binding"]["path"]).read_bytes())
+                    assert len(binding["readers"]) == 2
+                    assert not fixture.case.episode.exists()
+                else:
+                    assert fixture.source_exists() and not fixture.operation.exists()
+            finally:
+                published.set()
+                release.set()
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("in-place", "evidence_changed"), ("ctime-only", "evidence_changed"),
+    ("permissions", "evidence_changed"), ("symlink", "collector_checkpoint_unsafe"),
+    ("parent", "parent_replaced"), ("renamed", "evidence_changed"),
+])
+def test_collector_checkpoint_read_rejects_nonpublication_changes(tmp_path, monkeypatch, change, code):
+    root = tmp_path / "collector"
+    root.mkdir(mode=0o700)
+    path = root / "checkpoint.json"
+    raw = pf.encoded(dict(progress=1))
+    collect.private_write(path, raw)
+    before = path.stat()
+    def mutate():
+        if change == "in-place":
+            path.write_bytes(pf.encoded(dict(progress=2)))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
+        elif change == "ctime-only":
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert path.stat().st_ctime_ns != before.st_ctime_ns
+        elif change == "permissions":
+            path.chmod(0o644)
+        elif change == "symlink":
+            target = root / "other.json"
+            collect.private_write(target, raw)
+            path.unlink()
+            path.symlink_to(target)
+        elif change == "parent":
+            root.rename(tmp_path / "displaced")
+            root.mkdir(mode=0o700)
+            collect.private_write(path, raw)
+        else:
+            path.rename(root / "still-linked.json")
+            collect.private_write(path, raw)
+    checkpoint_read_action(monkeypatch, path, mutate)
+    with pytest.raises(pf.Pending, match=code):
+        custody._collector_checkpoint(path)
+
+
+@pytest.mark.parametrize(("raw", "code"), [(b"{", "invalid_json"), (b"[]\n", "document_shape")])
+def test_collector_checkpoint_read_rejects_stable_invalid_documents(tmp_path, raw, code):
+    root = tmp_path / "collector"
+    root.mkdir(mode=0o700)
+    path = root / "checkpoint.json"
+    collect.private_write(path, raw)
+    with pytest.raises(pf.Pending, match=code):
+        custody._collector_checkpoint(path)
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("spec", "collector_spec_changed"), ("receipt", "collector_receipt_binding"),
+    ("settled", "collector_checkpoint_changed"),
+])
+def test_collector_binding_changes_never_start_custody(make_queue, change, code):
+    fixture = make_queue(credit=False)
+    reader = fixture.collector()
+    assert collect_all(reader) == 0
+    state, runner = fixture.open()
+    try:
+        if change == "spec":
+            path = reader.root / "specs" / (fixture.execution + ".json")
+            path.write_bytes(path.read_bytes() + b" ")
+        elif change == "receipt":
+            artifact = reader.state.value["work"][fixture.execution]["result"]["artifact"]
+            path = reader.root / artifact / "archive-receipt.json"
+            path.write_bytes(path.read_bytes() + b" ")
+        else:
+            assert runner.scan()[2] is True
+            assert record(state.value, fixture)["phase"] == "ready"
+            reader.state.value["completion"]["pending_events"] += 1
+            reader.state.save()
+        assert runner.run() == 2
+        assert record(state.value, fixture)["reason"] == code
+        assert fixture.source_exists() and not fixture.operation.exists()
+        assert list((fixture.state_path / "jobs").iterdir()) == []
+    finally:
+        state.close()
+
+
+def test_immutable_evidence_still_rejects_atomic_replace(tmp_path, monkeypatch):
+    path, temporary = tmp_path / "evidence.json", tmp_path / "replacement.json"
+    collect.private_write(path, pf.encoded(dict(immutable=True)))
+    collect.private_write(temporary, path.read_bytes())
+    checkpoint_read_action(monkeypatch, path, lambda: os.replace(temporary, path))
+    with pytest.raises(pf.Pending, match="evidence_changed"):
+        custody.document(path)
 
 
 def test_duplicate_artifact_is_not_guessed_as_manual_source(make_queue):

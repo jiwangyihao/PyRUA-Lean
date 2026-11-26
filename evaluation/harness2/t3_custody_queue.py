@@ -15,11 +15,13 @@ collector source names one listed state directory. No paths are discovered by
 searching artifacts, no cases/resources are generated, and no ledger is written.
 
 All listed collectors must durably finish their reader work before any custody
-job starts. Missing acceptance remains ineligible, including when a collector
-reports zero pending events. Accepted valid failures are eligible. Each bounded
-job invokes only retain, reclaim, or reclaim-local, in that order. Failures are
-durable and never automatically retried. Reopening identical state validates
-completed local eviction through reclaim-local without needing evicted copies.
+job starts. An active checkpoint replaced during a pinned read remains not-ready
+until the next watcher scan; settled checkpoints are bound against later changes.
+Missing acceptance remains ineligible, including when a collector reports zero
+pending events. Accepted valid failures are eligible. Each bounded job invokes
+only retain, reclaim, or reclaim-local, in that order. Failures are durable and
+never automatically retried. Reopening identical state validates completed local
+eviction through reclaim-local without needing evicted copies.
 """
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ import os
 from pathlib import Path
 import queue
 import signal
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -195,8 +198,58 @@ def accepted_rows(plan):
     return rows
 
 
+def _collector_checkpoint(path):
+    """Read one published inode; only a demonstrated unlink/replacement can wait."""
+    def unchanged(left, right):
+        require((left.st_size, left.st_mtime_ns, left.st_mode, left.st_uid, left.st_gid) ==
+                (right.st_size, right.st_mtime_ns, right.st_mode, right.st_uid, right.st_gid),
+                "evidence_changed", str(path))
+        # Atomic replacement unlinks the open inode, changing ctime but not its
+        # bytes. A ctime change without that link transition is still corruption.
+        require((left.st_ctime_ns, left.st_nlink) == (right.st_ctime_ns, right.st_nlink)
+                or (left.st_nlink == 1 and right.st_nlink == 0), "evidence_changed", str(path))
+
+    def safe(info):
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_nlink in {0, 1},
+                "collector_checkpoint_unsafe", str(path))
+
+    with retention.Directory(path.parent, owned=True) as parent:
+        require(not os.fstat(parent.fd).st_mode & 0o077, "state_not_private", str(path.parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent.fd)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            safe(before)
+            raw = stream.read()
+            after = os.fstat(stream.fileno())
+            unchanged(before, after)
+            current = os.stat(path.name, dir_fd=parent.fd, follow_symlinks=False)
+            safe(current)
+            replaced = retention.inode(current) != retention.inode(before)
+            if replaced:
+                # Publication may occur between fstat and the directory lookup.
+                # Verify the pinned inode really was unlinked, not renamed away
+                # or modified in place, before treating this scan as not-ready.
+                unlinked = os.fstat(stream.fileno())
+                unchanged(after, unlinked)
+                require(unlinked.st_nlink == 0, "evidence_changed", str(path))
+            else:
+                unchanged(after, current)
+                require(before.st_nlink == after.st_nlink == current.st_nlink == 1,
+                        "evidence_changed", str(path))
+        parent.check()
+        info = os.fstat(parent.fd)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077, "state_not_private", str(path.parent))
+    # Even a superseded publication must parse and pass the collector bindings;
+    # neither malformed bytes nor arbitrary evidence_changed errors are ignored.
+    value = pf.parse(raw, str(path))
+    require(isinstance(value, dict), "document_shape", str(path))
+    return value, pf.sha(raw), not replaced
+
+
 def collector_snapshots(plan):
     """A completion flag alone is not settlement; inspect every listed reader."""
+    completed = {}
     snapshots, settled = {}, True
     for root, (path, cp) in plan.collectors.items():
         require(pf.hash_file(path)["sha256"] == cp.sha256, "collector_plan_changed", str(path))
@@ -206,7 +259,7 @@ def collector_snapshots(plan):
             require(pf.read_bytes(attempt["spec"]) == cp.specs[execution]
                     and pf.read_bytes(Path(root) / "specs" / (execution + ".json")) == cp.specs[execution],
                     "collector_spec_changed", execution)
-        checkpoint, _ = document(Path(root) / "checkpoint.json")
+        checkpoint, digest, published = _collector_checkpoint(Path(root) / "checkpoint.json")
         require(checkpoint.get("schema") == "t3-collection-state-v1"
                 and checkpoint.get("plan_sha256") == cp.sha256
                 and checkpoint.get("postflight_sha256") == cp.postflight_sha256
@@ -230,9 +283,12 @@ def collector_snapshots(plan):
             require(isinstance(done, dict) and done.get("scope") == "listed-wave-only"
                     and type(done.get("pending_events")) is int and done["pending_events"] >= 0
                     and ended and all_settled, "collector_completion_binding", root)
-        settled = settled and ended and all_settled and done is not None
+            # A superseded completion still binds the next publication, but
+            # cannot release the barrier until a non-raced scan observes it.
+            completed[root] = digest
+        settled = settled and published and ended and all_settled and done is not None
         snapshots[root] = checkpoint
-    return snapshots, settled
+    return snapshots, settled, completed
 
 
 def reader_bindings(plan, entry, snapshots):
@@ -588,7 +644,10 @@ class CustodyQueue:
 
     def scan(self):
         self.guard_plan()
-        snapshots, settled = collector_snapshots(self.plan)
+        snapshots, settled, checkpoints = collector_snapshots(self.plan)
+        for root, digest in self.state.value.get("collector_checkpoints", {}).items():
+            require(checkpoints.get(root) == digest, "collector_checkpoint_changed", root)
+        self.state.value["collector_checkpoints"] = checkpoints
         self.state.value["collectors_settled"] = settled
         rows = accepted_rows(self.plan)
         if not settled:

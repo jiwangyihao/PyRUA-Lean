@@ -551,3 +551,11 @@ diagnostics. It never schedules models, changes scientific credit or retries a
 settled safety refusal. Completed local eviction is revalidated on restart.
 Unaccepted entries remain ineligible. Exit 0 means only the listed eligible
 custody work completed, not that the benchmark or frozen matrix is complete.
+
+Collector checkpoints are mutable atomic publications, not immutable evidence.
+Custody reads pinned safe descriptors and defers a scan only when unlink/replacement
+proves a publication race; completed checkpoint bytes remain SHA-bound. In-place
+mutation, unsafe paths/permissions, malformed documents and binding mismatches
+still refuse. This does not relax the all-readers-settled barrier or the immutable
+receipt, manifest and spec checks. Preserve old refused states when qualifying a
+new reader implementation.
