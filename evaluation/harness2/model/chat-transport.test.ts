@@ -2,7 +2,7 @@ import { test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
 
-// Synthetic transport only. No auth discovery, gateway process or network calls.
+// No provider or credential discovery. The served-stream regression uses loopback only.
 const url = 'https://generation.example.invalid/responses'
 const bytes = (value: string) => new TextEncoder().encode(value)
 const text = (value: Uint8Array) => new TextDecoder().decode(value)
@@ -14,7 +14,8 @@ function streamFixture() {
     start(controller) { source = controller },
     cancel() { cancelled = true },
   })
-  return { input, push: (value: string) => source.enqueue(bytes(value)), close: () => source.close(), cancelled: () => cancelled }
+  return { input, push: (value: string) => source.enqueue(bytes(value)), close: () => source.close(),
+    fail: () => source.error(new Error('PRIVATE_UPSTREAM_DETAIL')), cancelled: () => cancelled }
 }
 
 test('generation fetch remains identity-preserving and scoped across concurrent requests', async () => {
@@ -108,16 +109,55 @@ test('normal streaming including provider refusal is unchanged and not classifie
   assert.equal(attempt.snapshot().blocked_retries, 0)
 })
 
-test('client abort is distinct from replay and closes a stalled native encoder', async () => {
+for (const [cause, status, code] of [
+  ['abort', 'aborted', 'chat_request_aborted'],
+  ['read', 'stream-error', 'chat_stream_interrupted'],
+] as const) test(`served ${cause} fails only that response, with no retry or successful end`, async () => {
   const controller = new AbortController(), attempt = createChatAttempt(controller)
   const source = streamFixture(), ends: string[] = []
-  const downstream = chatResponseStream(source.input.getReader(), {
-    signal: controller.signal, attempt, onEnd: status => ends.push(status), onChunk() {}, onCancel() { controller.abort() },
-  }).getReader()
-  const pending = downstream.read()
-  controller.abort()
-  await assert.rejects(pending, /Chat stream interrupted/)
-  assert.deepEqual(ends, ['aborted'])
-  assert.equal(attempt.snapshot().blocked_retries, 0)
-  assert.equal(source.cancelled(), true)
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    if (new URL(req.url).pathname === '/health') return new Response('ready')
+    const body = chatResponseStream(source.input.getReader(), { signal: controller.signal, attempt,
+      onEnd: value => ends.push(value), onChunk() {}, onCancel() { controller.abort() } })
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+  } })
+  try {
+    const first = 'data: {"choices":[]}\n\n'
+    source.push(first)
+    const body = (await fetch(server.url)).body!.getReader()
+    assert.equal(text((await body.read()).value!), first)
+    if (cause === 'abort') controller.abort()
+    else source.fail()
+    const rest = text((await body.read()).value!)
+    assert.equal(JSON.parse(rest.slice('data: '.length)).error.code, code)
+    assert.doesNotMatch(rest, /\[DONE\]|PRIVATE_UPSTREAM_DETAIL/)
+    assert.equal((await body.read()).done, true)
+    assert.deepEqual(ends, [status])
+    assert.equal(attempt.snapshot().blocked_retries, 0)
+    if (cause === 'abort') assert.equal(source.cancelled(), true)
+    assert.equal(await (await fetch(new URL('/health', server.url))).text(), 'ready')
+  } finally { await server.stop(true) }
+})
+
+test('disconnecting one HTTP consumer releases its reader and leaves the server available', async () => {
+  const client = new AbortController(), source = streamFixture()
+  const ended = Promise.withResolvers<string>()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    if (new URL(req.url).pathname === '/health') return new Response('ready')
+    const controller = new AbortController()
+    return new Response(chatResponseStream(source.input.getReader(), {
+      signal: AbortSignal.any([controller.signal, req.signal]), attempt: createChatAttempt(controller),
+      onEnd: status => ended.resolve(status), onChunk() {}, onCancel() { controller.abort() },
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  } })
+  try {
+    source.push('data: {"choices":[]}\n\n')
+    const response = await fetch(server.url, { signal: client.signal })
+    const reader = response.body!.getReader()
+    assert.equal((await reader.read()).done, false)
+    client.abort()
+    assert.ok(['aborted', 'cancelled'].includes(await ended.promise))
+    assert.equal(source.cancelled(), true)
+    assert.equal(await (await fetch(new URL('/health', server.url))).text(), 'ready')
+  } finally { await server.stop(true) }
 })

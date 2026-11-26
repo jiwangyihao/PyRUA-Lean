@@ -328,6 +328,17 @@ def test_blocked_replay_retains_first_argument_fingerprint_without_provider_refu
     assert "PRIVATE_DETAIL" not in json.dumps(result)
 
 
+@pytest.mark.parametrize("code", ["chat_request_aborted", "chat_stream_interrupted"])
+def test_local_termination_is_not_provider_error_or_success(code):
+    stream = [*sse_tool(done=False), *sse_events(dict(error=dict(code=code)))]
+    result = parse_sse(stream, time.monotonic() + 30)
+    assert result["arguments_json_valid"] is True
+    assert result["outcome"] == "transport_or_stream_error"
+    assert result["failure_code"] == code
+    assert result["provider_error_count"] == 0
+    assert result["arguments"] is None
+
+
 def test_disconnect_keeps_partial_evidence_and_never_credits_complete_json():
     def disconnected():
         yield from sse_tool(done=False)

@@ -702,9 +702,13 @@ def parse_sse(lines, deadline: float) -> dict:
         chunks += 1
         if value.get("error") is not None:
             error = value["error"]
-            if isinstance(error, dict) and error.get("code") == "chat_retry_blocked":
-                blocked_replays += 1
-                raise StreamProtocolError("chat_retry_blocked")
+            if isinstance(error, dict):
+                code = error.get("code")
+                if code == "chat_retry_blocked":
+                    blocked_replays += 1
+                    raise StreamProtocolError(code)
+                if code in ("chat_request_aborted", "chat_stream_interrupted"):
+                    raise StreamProtocolError(code)
             provider_errors += 1
             raise StreamProtocolError("provider_stream_error")
         candidate_id = value.get("id")
@@ -808,8 +812,10 @@ def parse_sse(lines, deadline: float) -> dict:
     else:
         args = None
     if failure:
-        outcome = ("transport_replay_blocked" if blocked_replays else "provider_stream_error" if provider_errors
-                   else "transport_or_stream_error" if transport_error_class else "stream_protocol_error")
+        if failure in ("chat_request_aborted", "chat_stream_interrupted") or transport_error_class:
+            outcome = "transport_or_stream_error"
+        else:
+            outcome = "transport_replay_blocked" if blocked_replays else "provider_stream_error" if provider_errors else "stream_protocol_error"
         return dict(result, outcome=outcome, failure_code=failure, arguments=None,
                     **({"error_class": transport_error_class} if transport_error_class else {}))
     if not done or finish != "tool_calls" or refusal or len(calls) != 1:

@@ -21,6 +21,8 @@ Why not the CLI gateway? In the examined version, `omp auth-gateway stdio` colle
 
 For benchmark chat generation the native router streams SSE and permits one upstream generation POST per downstream request. If the provider adapter tries to replay after emitting tool arguments, the gateway terminates that stream instead of appending the next attempt to the abandoned prefix. The ledger distinguishes dispatches, blocked replays and the first observed transport result. This does not disable credential refresh or change the Decisions route. A missing receipt cannot establish zero retries; a provider rejection is never converted into a completed tool call.
 
+Once HTTP headers have been sent, a local abort or a failed upstream read is a terminal `chat_request_aborted` or `chat_stream_interrupted` SSE error, respectively, if the client is still listening. There is no success finish or `[DONE]` frame. The ledger distinguishes these events from provider refusals and blocked replays; an interrupted consumer does not terminate other requests or the Bun server.
+
 ## Start a new private gateway
 
 Requirements: Bun with support for the pinned native packages; the observed run used **Bun 1.3.14**. Official DSH health/episode clients require **Node >=24.9**; the recorded health run used **Node 24.12.0** and DSH **0.2.2-rc.1**. Select the appropriate runtime on `PATH` rather than embedding a machine-specific Node path in tracked files. Install the repository's existing DSH package dependencies as required by the parent evaluation harness.

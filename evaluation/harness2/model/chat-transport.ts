@@ -75,6 +75,13 @@ export function createChatTransport(implementation: FetchImpl = fetch) {
 
 type StreamEnd = 'end' | 'retry-blocked' | 'aborted' | 'stream-error' | 'cancelled'
 
+const encoder = new TextEncoder()
+const failureFrames = {
+  'retry-blocked': encoder.encode('data: {"error":{"code":"chat_retry_blocked","message":"Upstream replay blocked; this call failed"}}\n\n'),
+  aborted: encoder.encode('data: {"error":{"code":"chat_request_aborted","message":"Chat request aborted"}}\n\n'),
+  'stream-error': encoder.encode('data: {"error":{"code":"chat_stream_interrupted","message":"Chat stream interrupted"}}\n\n'),
+}
+
 // A native encoder may stop yielding without closing after its signal aborts.
 // Terminate downstream ourselves; never await a retry tail or synthesize DONE.
 export function chatResponseStream(reader: ReadableStreamDefaultReader<Uint8Array>, options: {
@@ -92,18 +99,18 @@ export function chatResponseStream(reader: ReadableStreamDefaultReader<Uint8Arra
     options.signal.removeEventListener('abort', onAbort)
     options.onEnd(status)
   }
+  const fail = (output: ReadableStreamDefaultController<Uint8Array>, status: keyof typeof failureFrames) => {
+    finish(status)
+    // A served response must signal failure in-band: erroring its body can
+    // reject Bun's HTTP writer after the request handler has already returned.
+    output.enqueue(failureFrames[status])
+    output.close()
+  }
   return new ReadableStream<Uint8Array>({
     start(output) {
       onAbort = () => {
         if (ended) return
-        if (options.attempt.retryBlocked()) {
-          finish('retry-blocked')
-          output.enqueue(new TextEncoder().encode('data: {"error":{"code":"chat_retry_blocked","message":"Upstream replay blocked; this call failed"}}\n\n'))
-          output.close()
-        } else {
-          finish('aborted')
-          output.error(new Error('Chat stream interrupted'))
-        }
+        fail(output, options.attempt.retryBlocked() ? 'retry-blocked' : 'aborted')
         void reader.cancel().catch(() => {})
       }
       options.signal.addEventListener('abort', onAbort, { once: true })
@@ -119,9 +126,8 @@ export function chatResponseStream(reader: ReadableStreamDefaultReader<Uint8Arra
         output.enqueue(next.value)
       } catch {
         if (ended) return
-        finish('stream-error')
+        fail(output, 'stream-error')
         options.onCancel()
-        output.error(new Error('Chat stream interrupted'))
       }
     },
     async cancel() {
