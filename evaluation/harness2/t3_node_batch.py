@@ -229,6 +229,9 @@ def gpu_admission(attempt):
     selector = attempt.spec["runtime"].get("environment", {}).get("CUDA_VISIBLE_DEVICES")
     if not isinstance(selector, str) or not selector.strip() or "," in selector:
         raise Blocked("gpu_binding_unverified", attempt.execution_id)
+    child_device = attempt.spec["runtime"].get("cell", {}).get("cuda_device")
+    if child_device is not None and str(child_device) != selector:
+        raise Blocked("gpu_binding_override_conflict", attempt.execution_id)
     try:
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=uuid,memory.free,compute_mode",

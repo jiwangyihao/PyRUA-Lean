@@ -828,3 +828,74 @@ def test_task_directory_exit_race_preserves_children_and_ownership_errors(
             reader(pid)
     else:
         assert reader(pid) == ({991000001, 991000002} if partial else set())
+
+
+def test_conflicting_child_gpu_is_rejected_before_claim(make_plan, checkpoint_factory, monkeypatch):
+    path, _ = make_plan(count=1, attempts=1)
+    value = batch.document(path)
+    item = value["entries"][0]["attempts"][0]
+    spec = batch.document(item["spec_path"])
+    spec["runtime"]["environment"]["CUDA_VISIBLE_DEVICES"] = "2"
+    spec["runtime"]["cell"]["cuda_device"] = 0
+    item["spec_sha256"] = batch.digest(save(Path(item["spec_path"]), spec))
+    save(path, value)
+    plan = batch.load_plan(path)
+    admit = batch.gpu_admission
+    pool = ChildPool(plan, monkeypatch)
+    monkeypatch.setattr(batch, "gpu_admission", admit)
+    monkeypatch.setattr(batch.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout="GPU-test, 65536, Default\n", stderr=""))
+    checkpoint = checkpoint_factory(plan)
+    assert worker(plan, checkpoint).run() == 2
+    assert pool.episodes() == []
+    assert checkpoint.state["attempts"][plan.attempts[0].execution_id]["phase"] == "planned"
+    assert checkpoint.state["events"][-1]["reason"] == "gpu_binding_override_conflict"
+    assert not plan.attempts[0].out.exists()
+
+
+def test_prepared_nonzero_gpu_is_launchable_by_admission(
+        make_plan, checkpoint_factory, monkeypatch, tmp_path):
+    import shutil
+    from argparse import Namespace
+
+    monkeypatch.syspath_prepend(str(Path(batch.__file__).parent))
+    from evaluation.harness2 import t3_prepare
+
+    _, original = make_plan(count=1, attempts=1)
+    template = copy.deepcopy(original.attempts[0].spec)
+    template["case"].update(suite="demo_randomized", max_turns=40, max_executions=40, budget_s=1)
+    manifest = tmp_path / "manifest.json"
+    manifest_raw = save(manifest, dict(schema="t3-case-manifest-v1", phase="pilot",
+        benchmark=template["case"]["benchmark"], protocol_sha256=template["protocol_sha256"],
+        cases=[template["case"]]))
+    template_path, placement_path = tmp_path / "template.json", tmp_path / "placement.json"
+    save(template_path, template)
+    worker_id = "prepared-gpu-worker"
+    inputs = tmp_path / "node-inputs"
+    save(placement_path, dict(schema="t3-worker-placement-v1", worker_id=worker_id,
+        ssh_host="test-host", gpu=2, source_root=original.value["source_root"],
+        coordinator_root=original.value["coordinator_root"], node_input_root=str(inputs),
+        work_parent=str(tmp_path / "outputs"), model_base_url="http://127.0.0.1:12345/v1",
+        sdk={}, archive=original.value["archive"]))
+    key = tmp_path / "signing-key"
+    key.write_text("0" * 64)
+    key.chmod(0o600)
+    ready, selected, accepted = tmp_path / "ready.json", tmp_path / "selected.json", tmp_path / "accepted.jsonl"
+    save(ready, dict(schema="t3-gateway-ready-v1", signing_key_controller_only=True, signing_key_file=str(key)))
+    save(selected, [template["case"]["case_id"]])
+    accepted.write_text("")
+    prepared = tmp_path / "prepared"
+    receipt = t3_prepare.prepare(Namespace(manifest=manifest, manifest_sha256=batch.digest(manifest_raw),
+        template=template_path, placement=placement_path, gateway_ready=ready, accepted=accepted,
+        case_ids=selected, out=prepared, attempts=1, claimed=None, selection=None))
+    shutil.copytree(prepared / worker_id, inputs / worker_id)
+    plan = batch.load_plan(Path(receipt["remote_plan"]))
+    admit = batch.gpu_admission
+    pool = ChildPool(plan, monkeypatch)
+    monkeypatch.setattr(batch, "gpu_admission", admit)
+    monkeypatch.setattr(batch.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout="GPU-test, 65536, Default\n", stderr=""))
+    checkpoint = checkpoint_factory(plan)
+    assert worker(plan, checkpoint).run() == 0
+    assert pool.episodes() == [plan.attempts[0].execution_id]
+    assert checkpoint.state["events"][-1]["candidate_terminal_count"] == 1

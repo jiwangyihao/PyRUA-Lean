@@ -420,6 +420,15 @@ checks are observations, not exclusive leases: shared workloads can still consum
 memory after admission. Any relocation needs stopped ownership and explicitly
 rebound, unused attempt specifications; valid policy outcomes remain non-retryable.
 
+`t3_prepare` passes the selected physical GPU ordinal both as
+`CUDA_VISIBLE_DEVICES` and as `runtime.cell.cuda_device`; the latter is not the
+masked process's logical device `0`. RPent launchers may replace the inherited
+mask or pin EGL/Torch directly from that physical ordinal. Admission rejects an
+explicit child selector that conflicts with the admitted mask before claiming an
+attempt. Rebind unused authority through new immutable specifications only.
+Preserve older specifications and scores, and record any discovered discrepancy
+between their requested GPU and derived child-device configuration separately.
+
 If a process exits while `/proc/PID/task` is being enumerated, keep descendants
 already discovered and let the existing subreaper observation reconcile adoption.
 Only `FileNotFoundError` and `ProcessLookupError` are handled at this boundary;

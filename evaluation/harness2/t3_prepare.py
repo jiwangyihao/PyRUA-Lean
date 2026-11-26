@@ -119,8 +119,9 @@ def prepare(args):
             runtime = spec["runtime"]
             runtime["sdk"] = copy.deepcopy(placement["sdk"])
             runtime["environment"]["CUDA_VISIBLE_DEVICES"] = str(placement["gpu"])
+            # Launchers may replace the inherited mask; keep the physical ordinal.
             runtime["cell"].update(task=case["task"], seed=case["seed"], suite=case["suite"],
-                                  cuda_device=placement["gpu"] if runtime["robot"] == "robodojo_xpl_rgb" else 0)
+                                  cuda_device=placement["gpu"])
             if runtime["robot"] == "robodojo_xpl_rgb":
                 runtime["boot_options"]["eval_seed"] = case["evaluation_seed"]
             spec["model_route"] = {
