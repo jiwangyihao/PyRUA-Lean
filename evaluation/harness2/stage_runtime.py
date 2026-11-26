@@ -43,7 +43,17 @@ for(const name of ['@deepseek-ai/dsh-sdk-client','@deepseek-ai/dsh-ptc-runtime-n
  if(metadata.version!=='0.2.2-rc.1') throw new Error('Unexpected peer version: '+name);
  peers[name]={version:metadata.version,path:require.resolve(name+'/package.json')};
 }
-console.log(JSON.stringify({node:process.versions.node,deploymentRoot:deploymentRoot(),pythonExecutable:pythonExecutable('reg-py-json'),peers}));
+// Exercise the same calling package as the real SDK host. Resolving metadata,
+// or opening the .node file directly, does not exercise optional-peer lookup.
+let caller=require;
+for(const name of ['@deepseek-ai/dsh-sdk-client','@deepseek-ai/dsh','@deepseek-ai/dsh-app-boot','@deepseek-ai/cordis-plugin-loader']){
+ caller=createRequire(caller.resolve(name+'/package.json'));
+}
+const native=caller('node-addon-require-builtin');
+const binding=native.getBindingInfo();
+if(typeof native.requireBuiltin!=='function' || binding.product!=='require-builtin') throw new Error('Official host native loader is unavailable');
+console.log(JSON.stringify({node:process.versions.node,deploymentRoot:deploymentRoot(),pythonExecutable:pythonExecutable('reg-py-json'),peers,
+ nativeLoader:{product:binding.product,backend:binding.backend,abi:binding.abi,source:binding.bindingSource}}));
 """
 
 

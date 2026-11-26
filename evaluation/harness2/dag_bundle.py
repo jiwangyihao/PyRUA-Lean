@@ -275,6 +275,7 @@ class Peers:
         self.packages = {}
         self.queue = []
         self.metadata = []
+        self.link_names = set()
 
     def resolve(self, start: Path, name: str, *, optional=False):
         parts = relative_name(name).parts
@@ -313,6 +314,7 @@ class Peers:
 
     def link(self, directory: str, name: str, package: Path):
         destination = self.register(package)
+        self.link_names.add(name)
         path = directory + "/" + name
         if path != destination:
             self.inventory.add_link(path, destination)
@@ -329,6 +331,22 @@ class Peers:
             if not target.resolve(strict=True).is_relative_to(package):
                 raise ValueError("npm bin escapes its package")
             self.inventory.add_link(directory + "/.bin/" + executable, destination + "/" + relative)
+
+    def add_shared_lookup(self):
+        # pnpm's virtual store has one fallback node_modules. A generic loader's
+        # own require() uses it even when the *caller* declares the optional peer.
+        # Expose only names and exact targets already in the reachable graph.
+        shared = self.modules / ".pnpm/node_modules"
+        if not shared.is_dir():
+            return
+        if not shared.resolve(strict=True).is_relative_to(self.modules):
+            raise ValueError("Shared dependency lookup escapes the approved peer tree")
+        for name in sorted(self.link_names):
+            installed = shared / name
+            if installed.is_dir():
+                registered = self.packages.get(installed.resolve(strict=True))
+                if registered is not None:
+                    self.inventory.add_link("peers/store/node_modules/" + name, registered[0])
 
     def add_products(self, repo: Path):
         for product in PRODUCTS:
@@ -359,6 +377,7 @@ class Peers:
                 if resolved is not None:
                     self.link(directory, name, resolved)
             self.metadata.append({"name": meta["name"], "version": meta["version"], "root": destination})
+        self.add_shared_lookup()
         names = {entry["name"] for entry in self.metadata}
         if not {"@deepseek-ai/dsh", "@deepseek-ai/cordis-plugin-loader",
                 "@deepseek-ai/dsh-experimental-ptc-runtime-python", "@deepseek-ai/dsh-ptc-runtime-node"} <= names:

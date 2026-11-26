@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import tempfile
 from types import SimpleNamespace
@@ -290,6 +292,45 @@ def test_peer_graph_deduplicates_context_and_keeps_native_binary(work):
     assert peers.resolve(package, "missing-optional", optional=True) is None
     with pytest.raises(ValueError, match="Missing installed runtime dependency"):
         peers.resolve(package, "missing-required")
+
+
+def test_dynamic_loader_uses_only_the_tested_shared_version(work):
+    modules = work / "original/node_modules"
+    virtual = modules / ".pnpm"
+    shared = virtual / "node_modules"
+    shared.mkdir(parents=True)
+    inventory = bundle.Inventory()
+    peers = bundle.Peers(inventory, modules)
+    def package(name, label, script):
+        p = virtual / label / "node_modules" / name
+        software(p / "package.json", json.dumps({"name": name, "version": "1.0.0"}).encode())
+        software(p / "index.js", script.encode())
+        return p
+    driver = package("dynamic-loader", "driver", "module.exports = require('platform-impl')")
+    selected = package("platform-impl", "selected", "module.exports = 'shared'")
+    private = package("platform-impl", "private", "module.exports = 'private'")
+    unused = package("unrelated", "unrelated", "throw Error('not transported')")
+    (shared / "platform-impl").symlink_to(selected)
+    (shared / "unrelated").symlink_to(unused)
+    for name, p in (("dynamic-loader", driver), ("platform-impl", selected)):
+        peers.link("peers/packages/app/node_modules", name, p)
+    peers.link("peers/packages/other/node_modules", "platform-impl", private)
+    for p, (destination, _) in peers.packages.items():
+        peers.copy_package(p, destination)
+    peers.add_shared_lookup()
+    tree = work / "relocated"
+    for name, entry in inventory.entries.items():
+        dest = tree / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if entry["type"] == "symlink":
+            dest.symlink_to(entry["target"])
+        else:
+            shutil.copyfile(inventory.sources[name], dest)
+    script = "const [app,other]=process.argv.slice(1);console.log(JSON.stringify([require(app+'/dynamic-loader'),require(other+'/platform-impl')]))"
+    result = subprocess.run(["node", "-e", script, str(tree / "peers/packages/app/node_modules"),
+                             str(tree / "peers/packages/other/node_modules")], check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout) == ["shared", "private"]
+    assert not (tree / "peers/store/node_modules/unrelated").exists()
 
 
 def make_wheel(directory, name, version):
