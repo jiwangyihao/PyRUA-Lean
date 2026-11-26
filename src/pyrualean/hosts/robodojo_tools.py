@@ -26,8 +26,8 @@ the episode's budget; a tool stops at the step limit.
 
 from __future__ import annotations
 
+import hashlib
 import math
-import zlib
 from collections.abc import Sequence
 from functools import partial
 from typing import Any
@@ -917,7 +917,8 @@ def _scene(primitives: Any, obs: dict[str, Any]) -> dict[str, Any]:
     for name in sorted(obs.get("vision") or {}):
         color = (obs["vision"][name] or {}).get("color")
         if color is not None:
-            marks.append(zlib.crc32(np.ascontiguousarray(np.asarray(color)[::8, ::8]).tobytes()))
+            frame = np.ascontiguousarray(np.asarray(color))
+            marks.append((name, frame.shape, frame.dtype.str, hashlib.blake2b(frame, digest_size=16).digest()))
     key = tuple(marks)
     scene = getattr(primitives, "_scene", None)
     if not isinstance(scene, dict) or scene.get("key") != key:
@@ -962,13 +963,15 @@ def _measure_in_colour(
     mask: np.ndarray,
     text_prompt: str | None,
     min_score: float,
-) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+) -> tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]:
     """An object's geometry from its mask in ``camera`` and whatever the other cameras show of it.
 
     The other cameras are asked for the object twice: by the same words, and by the pixels
     where points of the first mask's rays fall in their image (:func:`.robodojo_sight.seeds`);
     :func:`.robodojo_sight.measure` takes of those masks the one that is the same object.
-    Returns the geometry (``object_geometry`` of the surface points) and what was seen.
+    Returns the geometry (``object_geometry`` of the surface points), what was seen, and the
+    measured region cached for pixel queries.  An occluded single-view guess can give geometry
+    without a region: it must not supply object points to ``probe``.
     """
 
     state = _shown(obs)
@@ -976,7 +979,7 @@ def _measure_in_colour(
     seen: dict[str, Any] = {"views": 1}
     view = _view(camera, state)
     if view is None:
-        return None, seen
+        return None, seen, None
     first = sight.Sight(view, mask)
     sam3 = getattr(primitives, "sam3_client", None)
     others = []
@@ -1016,7 +1019,7 @@ def _measure_in_colour(
     known = _heights(primitives).get(key) if key else None
     res = sight.measure(first, others, known=known)
     if res is None:
-        return None, seen
+        return None, seen, None
     seen["views"] = int(res["views"])
     if res["views"] == 1 and not res.get("remembered"):
         # one camera, nothing to check it against: has the robot got in front of the object?
@@ -1027,13 +1030,13 @@ def _measure_in_colour(
                 seen["hidden"] = (
                     "the robot's arm hides part of it now (move the arm away and locate again)"
                 )
-                return None, seen
+                return None, seen, None
             seen["guess"] = (
                 "one camera sees it and the robot's arm is in front of part of it: its size and "
                 "place may be off (move the arm away and locate again)"
             )
             points = np.asarray(res["points"], dtype=np.float64)
-            return object_geometry(points), seen
+            return object_geometry(points), seen, None
     if res["views"] >= 2:
         rough = res["match"] is not None and res["match"] < ROUGH_MATCH
         if key and not rough:
@@ -1052,10 +1055,9 @@ def _measure_in_colour(
             "one camera sees it: its height is a guess (locate it again from above before a grasp)"
         )
     points = np.asarray(res["points"], dtype=np.float64)
-    _scene(primitives, obs)["regions"].append(
-        {"camera": camera, "rows": res["rows"], "cols": res["cols"], "points": points}
-    )
-    return object_geometry(points), seen
+    region = {"camera": camera, "rows": res["rows"], "cols": res["cols"], "points": points}
+    _scene(primitives, obs)["regions"].append(region)
+    return object_geometry(points), seen, region
 
 
 def probe(primitives: Any, row: int, col: int, camera: str = "cam_head") -> dict[str, Any]:
@@ -1133,9 +1135,9 @@ def probe(primitives: Any, row: int, col: int, camera: str = "cam_head") -> dict
         if mask is not None and mask[row, col]:
             scene.setdefault("flat", []).append({"camera": camera, "mask": mask})
         return on_table()
-    geo, _seen = _measure_in_colour(primitives, obs, camera, mask, None, 0.0)
-    if geo is not None:
-        hit = in_region(scene["regions"][-1])
+    geo, _seen, region = _measure_in_colour(primitives, obs, camera, mask, None, 0.0)
+    if geo is not None and region is not None:
+        hit = in_region(region)
         if hit is not None:
             return hit
     scene.setdefault("flat", []).append({"camera": camera, "mask": mask})
@@ -1228,7 +1230,9 @@ def locate(
                 out["views"] = 1
                 out["geometry_error"] = "the mask lies on the robot's own arm or gripper"
                 return out
-        geo, seen = _measure_in_colour(primitives, obs, camera, mask, text_prompt, float(min_score))
+        geo, seen, _region = _measure_in_colour(
+            primitives, obs, camera, mask, text_prompt, float(min_score)
+        )
         out["views"] = seen["views"]
         if seen.get("guess"):
             out["height_guess"] = seen["guess"]

@@ -559,3 +559,20 @@ mutation, unsafe paths/permissions, malformed documents and binding mismatches
 still refuse. This does not relax the all-readers-settled barrier or the immutable
 receipt, manifest and spec checks. Preserve old refused states when qualifying a
 new reader implementation.
+
+### RGB back-projection correction
+
+An occluded single-view measurement can return estimated geometry without a
+usable measured pixel region. RGB back-projection now consumes the region
+explicitly returned by that measurement, rather than indexing the scene cache.
+The existing table projection or past-table/image error remains the result when
+no measured region is available; no object point is fabricated.
+
+Scene-cache fingerprints cover each complete camera image, camera identity,
+shape and dtype, rather than a sparse pixel grid. Contiguous image buffers are
+hashed directly; only non-contiguous inputs require a contiguous copy. A change
+outside the old sampling grid therefore cannot intentionally retain an old hit.
+
+Qualify and publish this correction as a new runtime source snapshot. Do not
+patch a running/frozen payload, suppress backend-error evidence or retrospectively
+credit an older attempt whose environment succeeded but whose worker was invalid.

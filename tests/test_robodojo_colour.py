@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from pyrualean import ToolError
 from pyrualean._backend import EpisodeFinished
 from pyrualean.hosts import robodojo_kinematics as kin
 from pyrualean.hosts import robodojo_native as native
@@ -899,20 +900,24 @@ def test_cameras_that_agree_only_roughly_say_so():
     assert _off(out["center_xyz"], CUBE) < 0.02
 
 
+def _partly_hidden_box(scene: Scene) -> tuple[np.ndarray, np.ndarray]:
+    low = render(sight.head_view(), scene.shapes) == 0
+    rows = np.nonzero(low.any(axis=1))[0]
+    low[: (rows[0] + rows[-1]) // 2] = False
+    cut = int(np.nonzero(low.any(axis=1))[0][0])
+    cols = np.nonzero(low[cut])[0]
+    arm = np.zeros_like(low)
+    arm[max(0, cut - 30) : cut, cols[0] - 5 : cols[-1] + 6] = True  # right above the cut
+    return low, arm
+
+
 def test_an_object_the_arm_now_hides_part_of_gives_no_wrong_place():
     scene = Scene([dict(CUBE, size=(0.05, 0.05, 0.19))])  # a tall box, both cameras on it
     prim = native._Primitives(scene, Segmenter(scene))
     whole = tools.locate(prim, "the cube")
     assert whole["views"] == 2 and whole["height_m"] == pytest.approx(0.19, abs=0.02)
     # later the arm is over it: the head camera shows its lower part, no other camera any
-    head = sight.head_view()
-    low = render(head, scene.shapes) == 0
-    rows = np.nonzero(low.any(axis=1))[0]
-    low[: (rows[0] + rows[-1]) // 2] = False
-    cut = int(np.nonzero(low.any(axis=1))[0][0])
-    cols = np.nonzero(low[cut])[0]
-    arm = np.zeros_like(low)
-    arm[max(0, cut - 30) : cut, cols[0] - 5 : cols[-1] + 6] = True  # the robot, right above the cut
+    low, arm = _partly_hidden_box(scene)
 
     class Hidden(Segmenter):
         def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
@@ -934,6 +939,94 @@ def test_an_object_the_arm_now_hides_part_of_gives_no_wrong_place():
     scene.step_count += 1
     fresh = tools.locate(prim, "the cube")
     assert "center_xyz" in fresh and fresh["views"] == 1
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_back_project_invalidates_a_cached_hit_after_an_off_grid_pixel_change(monkeypatch, tmp_path, strided):
+    scene = Scene([CUBE])
+    toolkit = native.NativeToolkit(scene, Segmenter(scene), tmp_path)
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit), primitives="no-vla")
+    assert robo.locate("the cube").found
+    head = sight.head_view()
+    rows, cols = np.nonzero(render(head, scene.shapes) == 0)
+    off_grid = (rows % 8 != 0) | (cols % 8 != 0)
+    rows, cols = rows[off_grid], cols[off_grid]
+    middle = len(rows) // 2
+    row, col = int(rows[middle]), int(cols[middle])
+    before = robo.back_project(row, col)
+    assert before.surface == "object" and before.xyz[2] > kin.TABLE_Z + 0.005
+
+    observation = scene.get_obs()
+    color = observation["vision"]["cam_head"]["color"]
+    color[row, col, 2] = 1  # Changes no pixel included by the old sparse fingerprint.
+    if strided:
+        backing = np.zeros((color.shape[0], color.shape[1] * 2, color.shape[2]), dtype=color.dtype)
+        backing[:, ::2] = color
+        observation["vision"]["cam_head"]["color"] = backing[:, ::2]
+    monkeypatch.setattr(scene, "get_obs", lambda: observation)
+    scene.blind.add("cam_head")
+
+    after = robo.back_project(row, col)
+    xy, valid = head.on_plane(np.array([row]), np.array([col]), kin.TABLE_Z)
+    assert valid[0] and after.surface == "table"
+    assert after.xyz == pytest.approx([xy[0, 0], xy[0, 1], kin.TABLE_Z], abs=1e-4)
+    assert after.depth_m == pytest.approx(-((np.asarray(after.xyz) - head.pos) @ head.rot)[2], abs=1e-4)
+
+
+@pytest.mark.parametrize("cached_object", [False, True])
+def test_back_project_uses_table_for_an_occluded_single_view_guess(
+    cached_object, monkeypatch, tmp_path
+):
+    scene = Scene([dict(CUBE, size=(0.05, 0.05, 0.19)), BOWL])
+    toolkit = native.NativeToolkit(scene, Segmenter(scene), tmp_path)
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit), primitives="no-vla")
+    head = sight.head_view()
+    if cached_object:
+        # A genuine measurement of another object must neither be reused for the guess nor lost.
+        assert robo.locate("the bowl").found
+        rows, cols = np.nonzero(render(head, scene.shapes) == 1)
+        at = len(rows) // 2
+        bowl_pixel = int(rows[at]), int(cols[at])
+        measured = robo.back_project(*bowl_pixel)
+        assert measured.surface == "object" and measured.xyz[2] > kin.TABLE_Z + 0.01
+
+    low, arm = _partly_hidden_box(scene)
+
+    class Hidden(Segmenter):
+        def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
+            if CAMERAS[int(np.asarray(image)[0, 0, 0])] == "cam_head" and (
+                text_prompt == "the cube" or (point is not None and low[point[0], point[1]])
+            ):
+                return Segmented(True, score=0.9, box=None, mask=low)
+            return Segmented(False)
+
+    toolkit._primitives.sam3_client = Hidden(scene)
+    monkeypatch.setattr(sight, "robot_pixels", lambda *a, **k: arm)
+    # The real measurement yields geometry, but this unremembered, occluded one-view guess
+    # cannot provide a measured pixel region.  In particular, a fresh cache is still empty.
+    guess = robo.locate("the cube")
+    assert guess.found and guess.center_xyz is not None and guess.views == 1
+    assert "the robot's arm is in front" in guess.note
+    rows, cols = np.nonzero(low)
+    at = len(rows) // 2
+    row, col = int(rows[at]), int(cols[at])
+    point = robo.back_project(row, col)
+    xy, ok = head.on_plane(np.array([row]), np.array([col]), kin.TABLE_Z)
+    assert ok[0]
+    xyz = np.array([xy[0, 0], xy[0, 1], kin.TABLE_Z])
+    assert isinstance(point, SeenPoint) and point.surface == "table"
+    assert point.pixel == (row, col) and point.camera == "cam_head"
+    assert point.xyz == pytest.approx(xyz, abs=1e-4)
+    assert point.depth_m == pytest.approx(-((xyz - head.pos) @ head.rot)[2], abs=1e-4)
+    assert robo.back_project(row, col) == point
+    with pytest.raises(ToolError, match="past the table"):
+        robo.back_project(5, 320)
+    with pytest.raises(ToolError, match="outside the"):
+        robo.back_project(900, 0)
+    if cached_object:
+        assert robo.back_project(*bowl_pixel) == measured
+        scene.step_count += 1  # changed images invalidate the old measured region
+        assert robo.back_project(*bowl_pixel).surface == "table"
 
 
 def test_a_height_is_not_kept_from_a_rough_reading_nor_used_where_a_taller_thing_fits():
