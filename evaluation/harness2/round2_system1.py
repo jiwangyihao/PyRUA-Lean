@@ -589,6 +589,7 @@ def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles, nat
         result.update(prefix_items=prefix_count, history_ids=[{"run_id": item.get("run_id"), "step_index": item.get("step_index"), "entry_sha256": item.get("entry_sha256")} for item in history],
                       pending_calls=pending, current_program=source.get("current", {}).get("program"),
                       current_sequence=source.get("current", {}).get("sequence"), current_images=current.get("images"),
+                      current_step=source.get("current", {}).get("step"), current_camera_names=source.get("current", {}).get("camera_names"),
                       expected_input_sha256=source.get("expected_input_sha256"), observed_input_sha256=wire.get("input_sha256"))
     for result in checked:
         result["status"] = "fail" if result["failures"] else "unobserved" if result["unobserved"] else "pass"
@@ -597,6 +598,47 @@ def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles, nat
                        + [gate("unobserved", "Required role not observed") for role in required_roles - observed_roles],
                        "Independent native SDK/main-request prefix, exact pending call or independently attested active admitted executor program, chronological bounded judgment history and current images must match actual outbound Decisions items.")
     return {**overall, "inferences": checked}
+
+
+def stereo_frame_gate(episode, inferences, actions, bridge_rows):
+    """Join exact current PNGs to a unique native render inside the completed action, not a later read."""
+    captures = defaultdict(list)
+    for value, ref in bridge_rows:
+        if (value.get("episode") == episode and value.get("camera") == "agentview_right"
+                and value.get("event") in ("snapshot_image", "snapshot_image_error") and type(value.get("step")) is int):
+            captures[value["step"]].append((value, ref))
+    motions = defaultdict(list)
+    for action in actions:
+        if type(action.get("step")) is int:
+            motions[action["step"]].append(action)
+    views = ["agentview", "wrist", "agentview_right"]
+    checked = []
+    for inference in inferences:
+        step = inference.get("current_step")
+        frames = captures.get(step, ()) if type(step) is int else ()
+        acts = motions.get(step, ()) if type(step) is int else ()
+        if len(frames) != 1 or len(acts) != 1:
+            evidence = gate("fail" if len(frames) > 1 or len(acts) > 1 else "unobserved",
+                            "No unique right-camera render and independently recorded motion at this step.", step=step)
+        else:
+            frame, ref = frames[0]
+            action = acts[0]
+            images = inference.get("current_images")
+            sha = frame.get("sha256")
+            times = [action.get("started_monotonic_ns"), frame.get("monotonic_ns"), action.get("ended_monotonic_ns")]
+            matches = (frame.get("event") == "snapshot_image" and frame.get("native_camera") == "robot0_agentview_right"
+                       and frame.get("width") == frame.get("height") == 768 and type(frame.get("physics_steps")) is int
+                       and frame["physics_steps"] >= 0 and all(type(t) is int for t in times) and times == sorted(times)
+                       and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
+                       and inference.get("status") == "pass" and inference.get("current_camera_names") == views
+                       and isinstance(images, list) and len(images) == len(views)
+                       and images[-1] == {"mimeType": "image/png", "sha256": sha})
+            evidence = gate("pass" if matches else "fail", "Native right-camera PNG, same action interval, and actual ordered wire images.",
+                            step=step, physics_steps=frame.get("physics_steps"), sha256=sha, capture_ref=ref,
+                            action_begin_ref=action.get("begin_ref"), action_end_ref=action.get("end_ref"))
+        inference["stereo_frame"] = evidence
+        checked.append(evidence)
+    return all_gate(checked, "Every observed judge request must contain the exact independently recorded third camera at its action step.")
 
 
 def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
@@ -735,6 +777,12 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
     gate_map["monitor_diagnostics_clean"] = gate("fail" if any(f["diagnostics"] for f in feedback) else "pass" if feedback else "unobserved", "Snapshot failures and monitor diagnostics are not suppressed.")
     context_audit = audit_context(context_proofs, plugin, gateway_rows, spec["episode"], {"system1-monitor", "system1-admission"} if spec["case"] == "admission" else {"system1-monitor"}, trace)
     gate_map["complete_context_inheritance"] = {key: value for key, value in context_audit.items() if key != "inferences"}
+    if spec.get("stereo_observation") is True:
+        stereo = stereo_frame_gate(spec["episode"], context_audit["inferences"], independent, bridge_rows)
+        if (record.get("stereo_observation") is not True or spec.get("snapshot_cameras") != ["agentview", "wrist", "agentview_right"]
+                or record.get("snapshot_cameras") != spec["snapshot_cameras"] or initial.get("snapshot_cameras") != ["agentview_right"]):
+            stereo = gate("fail", "Stereo negotiation, launch metadata and preregistration must agree.")
+        gate_map["native_stereo_wire_identity"] = stereo
     models = usage_by_role(gateway_rows, {r["session_id"] for r in roots.values() if r["session_id"]})
     roles = ("system1-monitor", "system1-admission") if spec["case"] == "admission" else ("system1-monitor",)
     for role in roles:
@@ -801,6 +849,13 @@ def summarize(root, bridge_paths, gateway_paths):
 def run(args):
     from round2_gate import require_stage_b
 
+    stereo = getattr(args, "stereo_observation", False)
+    if type(stereo) is not bool:
+        raise ValueError("--stereo-observation must be a boolean")
+    if stereo and not getattr(args, "admission_only", False):
+        raise ValueError("--stereo-observation requires --admission-only")
+    if stereo and getattr(args, "variant", None):
+        raise ValueError("A stereo admission-only pair requires both default variants; omit --variant")
     candidate_wait = getattr(args, "candidate_wait_ms", None)
     if candidate_wait is not None and not getattr(args, "admission_only", False):
         raise ValueError("--candidate-wait-ms requires --admission-only")
@@ -826,7 +881,9 @@ def run(args):
             attempts.append({"episode": f"{label}-{directory}-s{args.seed}", "directory": directory,
                              "case": case, "variant": variant, "monitor": "admission" if case == "admission" else "vision",
                              "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-                             **({"candidate_wait_ms": candidate_wait} if case == "admission" else {})})
+                             **({"candidate_wait_ms": candidate_wait} if case == "admission" else {}),
+                             **({"stereo_observation": True,
+                                 "snapshot_cameras": ["agentview", "wrist", "agentview_right"]} if stereo else {})})
     write_json(out / "preregistered.json", {"schema": SCHEMA, "task": "PrepareCoffee", "seed": args.seed,
                "budget_s": args.budget_s, "max_env_steps": args.max_env_steps, "max_main_turns": 40, "max_executions": 40, "no_vla": True,
                "automatic_retries": 0, "cases": list(cases), "attempts": attempts, "authorization": authorization,
@@ -849,6 +906,8 @@ def run(args):
                        "--extra-prompt", spec["prompt"]]
             if spec["monitor"] == "admission":
                 command.extend(["--candidate-wait-ms", str(spec["candidate_wait_ms"])])
+            if stereo:
+                command.append("--stereo-observation")
             write_json(attempt / "launch.json", {"argv": command, "episode": spec["episode"]})
             journal(out / "attempts.jsonl", {"event": "start", "episode": spec["episode"], "time_ns": time.time_ns(), "monotonic_ns": time.monotonic_ns()})
             exit_code = None
@@ -879,6 +938,8 @@ def main(argv=None):
     launch.add_argument("--admission-only", action="store_true", help="Preregister one independent admission pair in both languages; omit --variant")
     launch.add_argument("--candidate-wait-ms", type=candidate_wait_ms,
                         help="Requires --admission-only: maximum post-program wait, 0..15000 ms (default 2000)")
+    launch.add_argument("--stereo-observation", action="store_true",
+                        help="Requires --admission-only: preregister the additional same-step native right camera")
     launch.add_argument("--seed", type=int, default=1)
     launch.add_argument("--budget-s", type=float, default=180)
     launch.add_argument("--max-env-steps", type=int, default=1200)
@@ -895,6 +956,8 @@ def main(argv=None):
             parser.error("An admission-only pair requires both default variants; omit --variant")
         if args.candidate_wait_ms is not None and not args.admission_only:
             parser.error("--candidate-wait-ms requires --admission-only")
+        if args.stereo_observation and not args.admission_only:
+            parser.error("--stereo-observation requires --admission-only")
         if not number(args.budget_s) or args.budget_s <= 0 or args.max_env_steps < ACTION_STEPS * 3:
             parser.error("Require a positive finite wall budget and >=240 environment steps")
         if args.variant and len(set(args.variant)) != len(args.variant):

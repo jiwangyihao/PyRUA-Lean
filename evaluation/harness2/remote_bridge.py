@@ -11,6 +11,7 @@ import base64
 import dataclasses
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,11 @@ import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+_SNAPSHOT_CAMERA = "agentview_right"
+_SNAPSHOT_NATIVE_CAMERA = "robot0_agentview_right"
+_SNAPSHOT_SIZE = 768
 
 
 def json_value(value):
@@ -45,6 +51,11 @@ class Simulator:
         self.daemons = []
         self.episode = None
         self.audit = args.root / "bridge.jsonl"
+        self._stereo_observation = False
+        self._snapshot_dir = None
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_images = {}
+        self._snapshot_attempts = set()
 
     def event(self, kind, **value):
         row = dict(event=kind, time_ns=time.time_ns(), monotonic_ns=time.monotonic_ns(),
@@ -52,7 +63,107 @@ class Simulator:
         with self.audit.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, allow_nan=False) + "\n")
 
+    def _snapshot_identity(self):
+        step = self.toolkit.state.latest_record().step_idx
+        physics_steps = self.backend.env_steps()
+        if type(step) is not int or step < 0 or type(physics_steps) is not int or physics_steps < 0:
+            raise ValueError("Snapshot has no native recorded identity")
+        return step, physics_steps
+
+    def _record_snapshot(self, step, *, previous=None, initial=False):
+        """Called only under the action lock; failure never replaces an action result."""
+        episode = self.episode
+        key = (episode, step) if type(step) is int and step >= 0 else None
+        try:
+            if key is None:
+                raise ValueError("Snapshot requires an absolute recorded step")
+            with self._snapshot_lock:
+                if key in self._snapshot_attempts:
+                    raise ValueError("Duplicate snapshot step")
+                self._snapshot_attempts.add(key)
+            if initial:
+                self._snapshot_dir.mkdir(mode=0o700)
+            if isinstance(previous, Exception):
+                raise previous
+            before = self._snapshot_identity()
+            if before[0] != step or (initial and step != 0):
+                raise ValueError("Snapshot does not match the completed recorded step")
+            if not initial and (previous is None or step <= previous[0] or before[1] < previous[1]):
+                raise ValueError("Snapshot step did not advance with the completed action")
+
+            import numpy as np
+            from PIL import Image
+
+            env = self.toolkit._primitives.env
+            meta = env.get_camera_meta(_SNAPSHOT_CAMERA, height=_SNAPSHOT_SIZE, width=_SNAPSHOT_SIZE)
+            if (not isinstance(meta, dict) or meta.get("camera_name") != _SNAPSHOT_NATIVE_CAMERA
+                    or type(meta.get("height")) is not int or meta["height"] != _SNAPSHOT_SIZE
+                    or type(meta.get("width")) is not int or meta["width"] != _SNAPSHOT_SIZE):
+                raise ValueError("Snapshot camera calibration identity mismatch")
+            pixels = env.render_camera(_SNAPSHOT_CAMERA, height=_SNAPSHOT_SIZE,
+                                       width=_SNAPSHOT_SIZE, depth=False)
+            if (not isinstance(pixels, np.ndarray) or pixels.dtype != np.uint8
+                    or pixels.shape != (_SNAPSHOT_SIZE, _SNAPSHOT_SIZE, 3)):
+                raise ValueError("Snapshot camera did not return native RGB")
+            buffer = io.BytesIO()
+            Image.fromarray(pixels).save(buffer, format="PNG")
+            data = buffer.getvalue()
+            if self._snapshot_identity() != before or self.episode != episode:
+                raise ValueError("Snapshot changed native identity during capture")
+            digest = hashlib.sha256(data).hexdigest()
+            path = self._snapshot_dir / f"{step}.png"
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(data)
+            self.event("snapshot_image", step=step, camera=_SNAPSHOT_CAMERA,
+                       native_camera=_SNAPSHOT_NATIVE_CAMERA, width=_SNAPSHOT_SIZE,
+                       height=_SNAPSHOT_SIZE, sha256=digest, physics_steps=before[1])
+            # The caller publishes only after recording the completed action.
+            return path, digest
+        except Exception as error:
+            with self._snapshot_lock:
+                self._snapshot_images.pop(key, None)
+            try:
+                self.event("snapshot_image_error", step=step if key is not None else None,
+                           camera=_SNAPSHOT_CAMERA, error=type(error).__name__)
+            except Exception:
+                # Audit I/O failure also leaves this frame unpublished. It must
+                # never turn an already completed physical action into a retry.
+                pass
+            return None
+
+    def _snapshot_image(self, request):
+        step, camera, episode = request.get("step"), request.get("camera"), request.get("episode")
+        if type(step) is not int or step < 0 or camera != _SNAPSHOT_CAMERA:
+            raise ValueError("Snapshot requires the negotiated camera and an absolute integer step")
+        key = (episode, step)
+        with self._snapshot_lock:
+            if not self._stereo_observation or self.toolkit is None or episode != self.episode:
+                raise ValueError("No matching negotiated snapshot episode")
+            image = self._snapshot_images.get(key)
+            if image is None:
+                raise FileNotFoundError("No snapshot recorded for this exact step")
+        path, digest = image
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Recorded snapshot checksum mismatch")
+        with self._snapshot_lock:
+            if (not self._stereo_observation or episode != self.episode
+                    or self._snapshot_images.get(key) is not image):
+                raise ValueError("Snapshot no longer belongs to the owned episode")
+        return {"episode": episode, "step": step, "camera": camera, "mimeType": "image/png",
+                "data": base64.b64encode(data).decode(), "sha256": digest}
+
+    def _clear_snapshots(self):
+        with self._snapshot_lock:
+            self._stereo_observation = False
+            self._snapshot_dir = None
+            self._snapshot_images.clear()
+            self._snapshot_attempts.clear()
+
     def start(self, request):
+        stereo_observation = request.get("stereo_observation", False)
+        if type(stereo_observation) is not bool:
+            raise ValueError("stereo_observation must be a boolean")
         from pyrualean.hosts.rpent_robocasa import Cell, boot, dump_card
         if self.toolkit is not None:
             raise RuntimeError("Close the owned episode before starting another")
@@ -88,10 +199,32 @@ class Simulator:
              "task_language": initial.get("task_language"),
              "images": {name: value["sha256"] for name, value in images.items()}},
             sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if stereo_observation:
+            try:
+                # Sibling to the toolkit output: generic artifacts cannot reach
+                # these private, immutable episode/absolute-step PNGs.
+                self._snapshot_dir = self.args.root / f".snapshots-{episode}"
+                frame = self._record_snapshot(initial.get("step"), initial=True)
+                if frame is None:
+                    raise RuntimeError("Initial native snapshot unavailable")
+                with self._snapshot_lock:
+                    self._snapshot_images[(episode, 0)] = frame
+                    self._stereo_observation = True
+            except Exception:
+                from pyrualean.hosts.common import stop_all
+                try:
+                    stop_all(self.toolkit, self.daemons)
+                finally:
+                    self.toolkit, self.daemons = None, []
+                    self._clear_snapshots()
+                raise RuntimeError("Stereo snapshot initialization failed") from None
         self.event("boot_end", elapsed_s=time.monotonic()-started, pair_hash=pair_hash,
                    image_hashes={name: value["sha256"] for name, value in images.items()})
-        return {"episode": episode, "card": card, "initial": initial, "pair_hash": pair_hash,
-                "boot_s": time.monotonic()-started}
+        response = {"episode": episode, "card": card, "initial": initial, "pair_hash": pair_hash,
+                    "boot_s": time.monotonic()-started}
+        if stereo_observation:
+            response["snapshot_cameras"] = [_SNAPSHOT_CAMERA]
+        return response
 
     def dispatch(self, request):
         operation = request["op"]
@@ -100,6 +233,10 @@ class Simulator:
                 return self.start(request)
         if self.toolkit is None or request.get("episode") != self.episode:
             raise ValueError("No matching owned episode")
+        if operation == "snapshot_image":
+            # Immutable completed steps are readable while the next action owns
+            # the action lock. Retrieval never asks the simulator to render.
+            return self._snapshot_image(request)
         if operation == "artifact":
             # Exact pinned steps remain readable during the next action. Do not
             # take the action lock: that would serialize private snapshots.
@@ -125,8 +262,29 @@ class Simulator:
                     raise ValueError("Tool is outside the no-VLA robot backend")
                 started = time.monotonic()
                 self.event("tool_begin", name=name, arguments=request["arguments"])
+                previous = None
+                capture = self._stereo_observation and name in STATEFUL_TOOLS
+                if capture:
+                    try:
+                        previous = self._snapshot_identity()
+                    except Exception as error:
+                        previous = error
                 value = json_value(self.backend.execute_tool(name, request["arguments"]).result)
-                self.event("tool_end", name=name, elapsed_s=time.monotonic()-started, value=value)
+                frame = None
+                if capture:
+                    step = value.get("step") if isinstance(value, dict) else None
+                    frame = self._record_snapshot(step, previous=previous)
+                try:
+                    self.event("tool_end", name=name, elapsed_s=time.monotonic()-started, value=value)
+                except OSError:
+                    if not capture:
+                        raise
+                    # Already executed. Return the real result, not a retriable
+                    # RPC error. Without the end receipt this frame is unusable.
+                else:
+                    if frame is not None:
+                        with self._snapshot_lock:
+                            self._snapshot_images[(self.episode, step)] = frame
                 return value
             if operation == "status":
                 return {"success": self.backend.solved(), "env_steps": self.backend.env_steps()}
@@ -134,8 +292,17 @@ class Simulator:
                 status = {"success": self.backend.solved(), "env_steps": self.backend.env_steps()}
                 from pyrualean.hosts.common import stop_all
                 errors = stop_all(self.toolkit, self.daemons)
-                self.event("episode_end", **status, cleanup_errors=errors)
-                self.toolkit, self.daemons = None, []
+                try:
+                    self.event("episode_end", **status, cleanup_errors=errors)
+                except OSError as exc:
+                    if not self._stereo_observation:
+                        raise
+                    # The simulator is already stopped. Surface the missing receipt
+                    # to the caller without retaining a dead toolkit or retrying close.
+                    errors.append(f"episode_end audit: {type(exc).__name__}")
+                finally:
+                    self.toolkit, self.daemons = None, []
+                    self._clear_snapshots()
                 return {**status, "cleanup_errors": errors}
             raise ValueError("Unknown bridge operation")
 

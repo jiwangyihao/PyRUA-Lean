@@ -857,3 +857,178 @@ def test_sdk_mcp_cancellation_retains_owned_worker_until_drain(backend, tmp_path
         assert surface.calls == 1
         assert sum(name == 'move_to' for name, _ in backend.calls) == 1
 
+
+
+def private_recorded_rgb(backend, monkeypatch):
+    """Offline immutable source: record at action completion, never on image reads."""
+    frames, reads = {}, []
+    execute = backend.execute_tool
+
+    def record(step):
+        buffer = io.BytesIO()
+        Image.new('RGB', (768, 768), (20 + step * 7, 180, 90)).save(buffer, format='PNG')
+        frames[step] = buffer.getvalue()
+
+    record(0)
+
+    def recorded_execute(name, arguments):
+        result = execute(name, arguments)
+        step = result.result.get('step')
+        if type(step) is int and step not in frames:
+            record(step)
+        return result
+
+    def snapshot_image(camera, *, step):
+        assert camera == 'agentview_right' and type(step) is int and step >= 0
+        reads.append((camera, step))
+        return frames[step]
+
+    monkeypatch.setattr(backend, 'execute_tool', recorded_execute)
+    monkeypatch.setattr(backend, 'snapshot_cameras', ('agentview_right',), raising=False)
+    monkeypatch.setattr(backend, 'snapshot_image', snapshot_image, raising=False)
+    return frames, reads
+
+
+@pytest.mark.parametrize('kind', ['v1', 'v2'])
+def test_private_camera_is_not_discovered_without_explicit_backend_negotiation(kind, backend, tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unnegotiated private image source was consulted')
+
+    monkeypatch.setattr(backend, 'snapshot_image', forbidden, raising=False)
+    with running_host(kind, backend, tmp_path) as (surface, request, _):
+        begin(kind, request)
+        assert request(options={'cameras': ['agentview', 'wrist', 'agentview_right'],
+                                'maxImages': 3}) == {'ok': False}
+        assert not surface._snapshots.enabled
+        observed = request()
+        assert observed['configured_cameras'] == ['agentview', 'wrist']
+        assert 'agentview_right' not in observed['available_cameras']
+
+
+@pytest.mark.parametrize('kind', ['v1', 'v2'])
+def test_private_camera_keeps_native_resolution_without_changing_default_or_public_surface(kind, backend, tmp_path, monkeypatch):
+    ordinary_reads = recorded_rgb(backend, monkeypatch, size=(256, 256))
+    frames, private_reads = private_recorded_rgb(backend, monkeypatch)
+    with running_host(kind, backend, tmp_path) as (surface, request, _):
+        begin(kind, request)
+        call(surface, 'move_to', [0, 0, 0.5])
+        assert ordinary_reads == private_reads == []
+        default = request()
+        assert default['configured_cameras'] == ['agentview', 'wrist']
+        identity = call(surface, 'move_to', [0, 0, 0.55]).result['system1_snapshot']
+        assert len(request(**identity)['images']) == 2 and private_reads == []
+        request(options={'cameras': ['agentview', 'wrist', 'agentview_right'],
+                         'maxImages': 3, 'resolution': 'high', 'format': 'image/png'})
+        result = call(surface, 'move_to', [0, 0, 0.6])
+        identity = result.result['system1_snapshot']
+        observed = request(**identity)
+        step = observed['state']['step']
+        assert 'note' not in observed
+        assert [image['name'] for image in observed['images']] == ['agentview', 'wrist', 'agentview_right']
+        assert [decode(image)[1].size for image in observed['images']] == [(256, 256), (256, 256), (768, 768)]
+        assert base64.b64decode(observed['images'][2]['data']) == frames[step]
+        assert private_reads == [('agentview_right', step)]
+        assert [recorded_step for _, recorded_step in ordinary_reads[-2:]] == [step, step]
+        assert request(**identity) == observed and private_reads == [('agentview_right', step)]
+        assert 'error' not in result.result and result.images == []
+        assert all(camera != 'agentview_right' for camera, _ in surface.robo.IMAGE_ARTIFACTS)
+        tools = surface.get_tools_spec()
+        assert [tool['name'] for tool in tools] == ['robot_call', 'robot_get', 'finish']
+        methods = tools[0]['input_schema']['properties']['method']['enum']
+        assert 'snapshot_image' not in methods and 'observe_snapshot' not in methods
+
+
+@pytest.mark.parametrize('kind', ['v1', 'v2'])
+@pytest.mark.parametrize('failure', ['missing', 'exception', 'corrupt'])
+def test_failed_private_frame_is_explicit_and_never_reuses_a_healthy_step(kind, failure, backend, tmp_path, monkeypatch):
+    recorded_rgb(backend, monkeypatch, size=(256, 256))
+    _, reads = private_recorded_rgb(backend, monkeypatch)
+    healthy_source = backend.snapshot_image
+    with running_host(kind, backend, tmp_path) as (surface, request, _):
+        begin(kind, request)
+        request(options={'cameras': ['agentview', 'wrist', 'agentview_right'],
+                         'maxImages': 3, 'resolution': 'high', 'format': 'image/png'})
+        first = call(surface, 'move_to', [0, 0, 0.5]).result['system1_snapshot']
+        healthy = request(**first)
+        assert len(healthy['images']) == 3
+
+        def failed_source(camera, *, step):
+            reads.append((camera, step))
+            if failure == 'corrupt':
+                return b'not a recorded RGB PNG'
+            if failure == 'missing':
+                raise FileNotFoundError('No snapshot recorded for this exact step')
+            raise RuntimeError('Native capture unavailable')
+
+        monkeypatch.setattr(backend, 'snapshot_image', failed_source)
+        result = call(surface, 'move_to', [0, 0, 0.55])
+        unavailable = request(**result.result['system1_snapshot'])
+        assert unavailable['images'] == [] and unavailable['note'].startswith('Snapshot unavailable:')
+        assert unavailable['state']['step'] == healthy['state']['step'] + 1
+        assert reads[-1] == ('agentview_right', unavailable['state']['step'])
+        assert 'error' not in result.result and result.images == []
+        assert request(**first) == healthy
+        monkeypatch.setattr(backend, 'snapshot_image', healthy_source)
+        third = call(surface, 'move_to', [0, 0, 0.6]).result['system1_snapshot']
+        latest = request(**third)
+        assert latest['images'][2]['data'] != healthy['images'][2]['data']
+        assert request(**result.result['system1_snapshot']) == unavailable
+
+
+@pytest.mark.parametrize('kind', ['v1', 'v2'])
+def test_private_source_reads_completed_step_while_next_action_has_advanced(kind, backend, tmp_path, monkeypatch):
+    recorded_rgb(backend, monkeypatch, size=(256, 256))
+    frames, reads = private_recorded_rgb(backend, monkeypatch)
+    execute, source = backend.execute_tool, backend.snapshot_image
+    reading, moving = threading.Event(), threading.Event()
+    release_read, release_move = threading.Event(), threading.Event()
+
+    def delayed_source(camera, *, step):
+        if step == 1:
+            reading.set()
+            assert release_read.wait(5)
+        return source(camera, step=step)
+
+    def next_action(name, arguments):
+        result = execute(name, arguments)
+        if name == 'move_to' and result.result['step'] == 2:
+            moving.set()
+            assert release_move.wait(5)
+        return result
+
+    monkeypatch.setattr(backend, 'snapshot_image', delayed_source)
+    monkeypatch.setattr(backend, 'execute_tool', next_action)
+    with running_host(kind, backend, tmp_path) as (surface, request, _):
+        begin(kind, request)
+        request(options={'cameras': ['agentview', 'wrist', 'agentview_right'], 'maxImages': 3,
+                         'resolution': 'high', 'format': 'image/png', 'captureTimeoutMs': 10000})
+        first = call(surface, 'move_to', [0, 0, 0.5]).result['system1_snapshot']
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                assert reading.wait(2)
+                action = pool.submit(call, surface, 'move_to', [0, 0, 0.6])
+                assert moving.wait(2)
+                assert len(backend.steps) - 1 == 2
+                release_read.set()
+                observed = request(**first)
+                assert observed['state']['step'] == 1
+                assert base64.b64decode(observed['images'][2]['data']) == frames[1]
+                assert reads == [('agentview_right', 1)]
+            finally:
+                release_read.set()
+                release_move.set()
+            second = action.result(2).result['system1_snapshot']
+        latest = request(**second)
+        assert latest['state']['step'] == 2
+        assert base64.b64decode(latest['images'][2]['data']) == frames[2]
+        assert request(**first) == observed
+
+
+@pytest.mark.parametrize('declared', [['agentview_right'], ('agentview',), ('agentview_right', 'agentview_right'), (None,)])
+def test_invalid_private_camera_declaration_does_not_enable_capture(declared, backend, monkeypatch):
+    monkeypatch.setattr(backend, 'snapshot_cameras', declared, raising=False)
+    monkeypatch.setattr(backend, 'snapshot_image', lambda *args, **kwargs: b'', raising=False)
+    cache = snapshots.SnapshotCache(LiberoRobot(backend, primitives='no-vla'), lambda value: value)
+    with pytest.raises(ValueError, match='private backend snapshot cameras'):
+        cache.observe(episode_id='fixture', terminal=False)
+    assert not cache.enabled and cache._worker is None

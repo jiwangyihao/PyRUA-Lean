@@ -1,4 +1,7 @@
 """Offline prompt and launch contracts; these do not establish natural activation."""
+import base64
+import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -77,20 +80,11 @@ def test_candidate_wait_cordis_conversion_preserves_zero_and_default():
     assert settings == ["candidateWaitMs: !!js Number(process.env.DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS ?? 2000)"]
 
 
-@pytest.mark.parametrize("monitor,requested,evolution,expected", [
-    ("admission", None, "none", 2000),
-    ("admission", 0, "none", 0),
-    ("admission", 6000, "none", 6000),
-    ("admission", 15000, "none", 15000),
-    ("none", None, "none", None),
-    ("text", None, "none", None),
-    ("vision", None, "none", None),
-    ("vision", None, "full", None),
-])
-def test_episode_explicit_wait_environment_and_provenance(
-        tmp_path, monkeypatch, monitor, requested, evolution, expected):
+@pytest.fixture
+def episode_launch(tmp_path, monkeypatch):
     captured = {}
     calls = []
+    initial = {"card": {"images": {}}, "pair_hash": "offline-pair", "boot_s": 0}
     bridge_token = tmp_path / "bridge-token"
     bridge_token.write_text("offline-test-capability")
     bridge_token.chmod(0o600)
@@ -103,9 +97,9 @@ def test_episode_explicit_wait_environment_and_provenance(
     }))
 
     def rpc(method, **kwargs):
-        calls.append(method)
+        calls.append((method, kwargs))
         if method == "start":
-            return {"card": {"images": {}}, "pair_hash": "offline-pair", "boot_s": 0}
+            return initial
         if method == "close":
             return {"success": False}
         assert method == "status"
@@ -127,7 +121,9 @@ def test_episode_explicit_wait_environment_and_provenance(
         def write_ledger(self):
             pass
 
-    monkeypatch.setattr(episode, "RemoteBackend", lambda *args: SimpleNamespace(rpc=rpc, cancel=lambda: None))
+    backend = episode.RemoteBackend("http://127.0.0.1:1", "offline-episode", "offline-test-capability")
+    monkeypatch.setattr(backend, "rpc", rpc)
+    monkeypatch.setattr(episode, "RemoteBackend", lambda *args: backend)
     monkeypatch.setitem(sys.modules, "pyrualean.robocasa", SimpleNamespace(
         RobocasaRobot=lambda *args, **kwargs: SimpleNamespace(state=lambda: None)))
     monkeypatch.setitem(sys.modules, "pyrualean.prompt", SimpleNamespace(TaskCard=lambda **kwargs: SimpleNamespace()))
@@ -143,36 +139,56 @@ def test_episode_explicit_wait_environment_and_provenance(
     tools = [{"name": "state", "inputSchema": {"type": "object"}}]
     monkeypatch.setattr(episode, "interface_tools", lambda *args: tools)
     monkeypatch.setenv("DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS", "14999")
+    monkeypatch.setenv("DSH_PTC_SYSTEM1_STEREO_OBSERVATION", "1")
     monkeypatch.setenv("UNRELATED_ENV_MUST_NOT_LEAK", "not-for-child")
 
     def popen(command, **kwargs):
-        captured.update(argv=command, environment=kwargs["env"])
-        provenance = json.loads((tmp_path / "episode" / "command.json").read_text())
-        assert provenance["argv"] == command
-        assert provenance.get("candidate_wait_ms") == expected
-        if expected is None:
-            assert "candidate_wait_ms" not in provenance
-        else:
-            assert "DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS" in provenance["environment_keys"]
+        captured.update(argv=command, environment=kwargs["env"],
+                        provenance=json.loads((tmp_path / "episode" / "command.json").read_text()))
         output = Path(command[command.index("--out") + 1])
         output.write_text(json.dumps({"status": "completed", "errors": []}))
         return SimpleNamespace(pid=1, poll=lambda: 0, wait=lambda **kwargs: 0)
 
     monkeypatch.setattr(episode.subprocess, "Popen", popen)
-    args = SimpleNamespace(monitor=monitor, candidate_wait_ms=requested, evolution=evolution,
+    args = SimpleNamespace(monitor="admission", candidate_wait_ms=None, evolution="none", stereo_observation=False,
                            out=tmp_path / "episode", bridge_token_file=bridge_token,
                            simulator_url="http://127.0.0.1:1", episode="offline-episode", arm="offline-arm",
                            variant="reg-ts", task="PrepareCoffee", seed=1, gateway_ready=gateway_ready,
                            system1_backend="openai-decisions", launch=tmp_path / "launch.js", patch=[],
                            max_env_steps=1200, budget_s=180, extra_prompt="", node=tmp_path / "node", code_repo=None)
+    return SimpleNamespace(args=args, backend=backend, calls=calls, captured=captured, initial=initial, tools=tools)
+
+
+@pytest.mark.parametrize("monitor,requested,evolution,expected", [
+    ("admission", None, "none", 2000),
+    ("admission", 0, "none", 0),
+    ("admission", 6000, "none", 6000),
+    ("admission", 15000, "none", 15000),
+    ("none", None, "none", None),
+    ("text", None, "none", None),
+    ("vision", None, "none", None),
+    ("vision", None, "full", None),
+])
+def test_episode_explicit_wait_environment_and_provenance(episode_launch, monitor, requested, evolution, expected):
+    launch = episode_launch
+    args = launch.args
+    args.monitor, args.candidate_wait_ms, args.evolution = monitor, requested, evolution
     assert episode.run(args) == 0
-    assert calls == ["start", "status", "close"]
-    env = captured["environment"]
+    assert launch.calls == [("start", {"task": "PrepareCoffee", "suite": "target", "seed": 1,
+                                      "max_env_steps": 1200}), ("status", {}), ("close", {})]
+    env = launch.captured["environment"]
+    provenance = launch.captured["provenance"]
+    assert provenance["argv"] == launch.captured["argv"]
+    assert provenance.get("candidate_wait_ms") == expected
     assert "UNRELATED_ENV_MUST_NOT_LEAK" not in env
+    assert "DSH_PTC_SYSTEM1_STEREO_OBSERVATION" not in env
+    assert launch.backend.snapshot_cameras == ()
     if expected is None:
         assert "DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS" not in env
+        assert "candidate_wait_ms" not in provenance
     else:
         assert env["DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS"] == str(expected)
+        assert "DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS" in provenance["environment_keys"]
     assert env["DSH_PTC_SYSTEM1_ADMISSION"] == ("1" if monitor == "admission" else "0")
     assert env["DSH_CODE_EVOLUTION_STREAMING"] == ("0" if evolution == "full" else "1")
     assert env["DSH_CODE_EVOLUTION_LEGACY_BARRIERS"] == ("1" if evolution == "full" else "0")
@@ -181,7 +197,278 @@ def test_episode_explicit_wait_environment_and_provenance(
     assert record.get("candidate_wait_ms") == expected
     if expected is None:
         assert "candidate_wait_ms" not in record
+    for value in (record, provenance):
+        assert "stereo_observation" not in value and "snapshot_cameras" not in value
     ready = json.loads((args.out / "control" / "ready.json").read_text())
     assert ready["prompt"] == "unchanged main prompt"
-    assert ready["surface_manifest"]["interface"]["tools"] == tools
+    assert ready["surface_manifest"]["interface"]["tools"] == launch.tools
     assert "candidate_wait_ms" not in ready
+
+
+@pytest.mark.parametrize("variant", ["reg-ts", "reg-py-json"])
+def test_episode_stereo_negotiation_and_child_environment_are_explicit(episode_launch, variant):
+    launch = episode_launch
+    launch.args.stereo_observation = True
+    launch.args.variant = variant
+    launch.initial["snapshot_cameras"] = ["agentview_right"]
+    assert launch.backend.snapshot_cameras == ()
+    assert episode.run(launch.args) == 0
+    assert launch.calls == [("start", {"task": "PrepareCoffee", "suite": "target", "seed": 1,
+                                      "max_env_steps": 1200, "stereo_observation": True}),
+                            ("status", {}), ("close", {})]
+    assert launch.backend.snapshot_cameras == ("agentview_right",)
+    env = launch.captured["environment"]
+    assert env["DSH_PTC_SYSTEM1_STEREO_OBSERVATION"] == "1"
+    assert env["DSH_PTC_SYSTEM1_ADMISSION"] == "1"
+    assert env["PYRUALEAN_DSH_PTC_VARIANT"] == variant
+    assert "DSH_PTC_SYSTEM1_RESOLUTION" not in env
+    record = json.loads((launch.args.out / "episode.json").read_text())
+    for value in (record, launch.captured["provenance"]):
+        assert value["stereo_observation"] is True
+        assert value["snapshot_cameras"] == ["agentview", "wrist", "agentview_right"]
+    assert record["errors"] == []
+    assert record["pair_hash"] == "offline-pair"
+    assert json.loads((launch.args.out / "initial.json").read_text()) == launch.initial
+    ready = json.loads((launch.args.out / "control" / "ready.json").read_text())
+    assert ready["prompt"] == "unchanged main prompt" and ready["images"] == []
+    assert ready["surface_manifest"]["interface"]["tools"] == launch.tools
+    assert "stereo_observation" not in ready and "snapshot_cameras" not in ready
+
+
+@pytest.mark.parametrize("advertised", [
+    None, [], "agentview_right", ["wrist"], ["agentview_right", "wrist"],
+    ["agentview_right", "agentview_right"], {"agentview_right": True},
+])
+def test_episode_rejects_stereo_negotiation_mismatch_before_model_submission(episode_launch, advertised):
+    launch = episode_launch
+    launch.args.stereo_observation = True
+    if advertised is not None:
+        launch.initial["snapshot_cameras"] = advertised
+    assert episode.run(launch.args) == 1
+    assert [method for method, _ in launch.calls] == ["start", "close"]
+    assert launch.backend.snapshot_cameras == ()
+    assert "argv" not in launch.captured
+    assert not (launch.args.out / "control" / "ready.json").exists()
+    record = json.loads((launch.args.out / "episode.json").read_text())
+    assert record["status"] == "infrastructure_error"
+    assert record["errors"] == ["ValueError: Bridge snapshot camera negotiation mismatch"]
+
+
+def test_episode_rejects_unsolicited_stereo_capability(episode_launch):
+    launch = episode_launch
+    launch.initial["snapshot_cameras"] = ["agentview_right"]
+    assert episode.run(launch.args) == 1
+    assert [method for method, _ in launch.calls] == ["start", "close"]
+    assert "stereo_observation" not in launch.calls[0][1]
+    assert launch.backend.snapshot_cameras == ()
+    assert "argv" not in launch.captured
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+@pytest.mark.parametrize("variant", ["reg-ts", "reg-py-json"])
+def test_episode_cli_stereo_boolean_is_explicit(tmp_path, monkeypatch, stereo, variant):
+    captured = []
+    monkeypatch.setattr(episode, "run", lambda args: captured.append(args) or 0)
+    argv = ["--simulator-url", "http://127.0.0.1:1", "--episode", "test", "--arm", "test",
+            "--variant", variant, "--monitor", "admission"]
+    for name in ("bridge-token-file", "gateway-ready", "launch", "node", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    if stereo:
+        argv.append("--stereo-observation")
+    with pytest.raises(SystemExit) as error:
+        episode.main(argv)
+    assert error.value.code == 0
+    assert len(captured) == 1 and captured[0].stereo_observation is stereo
+
+
+@pytest.mark.parametrize("monitor,extra", [
+    ("none", []), ("text", []), ("vision", []), ("admission", ["false"]),
+])
+def test_episode_cli_rejects_stereo_misuse_before_dispatch(tmp_path, monkeypatch, monitor, extra):
+    monkeypatch.setattr(episode, "run", lambda args: pytest.fail("Invalid stereo condition reached dispatch"))
+    argv = ["--simulator-url", "http://127.0.0.1:1", "--episode", "test", "--arm", "test",
+            "--variant", "reg-ts", "--monitor", monitor, "--stereo-observation", *extra]
+    for name in ("bridge-token-file", "gateway-ready", "launch", "node", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    with pytest.raises(SystemExit) as error:
+        episode.main(argv)
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", "false", [], {}])
+def test_episode_programmatic_stereo_requires_boolean(tmp_path, value):
+    args = SimpleNamespace(stereo_observation=value, out=tmp_path / "out")
+    with pytest.raises(ValueError, match="must be a boolean"):
+        episode.run(args)
+    assert not args.out.exists()
+
+
+@pytest.mark.parametrize("monitor,variant", [
+    ("none", "reg-ts"), ("text", "reg-ts"), ("vision", "reg-ts"),
+    ("admission", "inj-ts"), ("admission", "reg-py-numpy"), ("admission", ["reg-ts", "reg-py-json"]),
+])
+def test_episode_programmatic_stereo_misuse_precedes_filesystem_and_services(tmp_path, monitor, variant):
+    args = SimpleNamespace(stereo_observation=True, monitor=monitor, variant=variant, out=tmp_path / "out")
+    with pytest.raises(ValueError, match="--stereo-observation requires"):
+        episode.run(args)
+    assert not args.out.exists()
+
+
+def test_stereo_cordis_options_preserve_default_and_native_camera_order():
+    patch = Path(__file__).resolve().parents[2] / "packages" / "dsh-ptc-system1" / "cordis.patch.yml"
+    settings = [line.strip() for line in patch.read_text().splitlines()
+                if line.strip().startswith(("resolution:", "maxImages:", "cameras:"))]
+    assert settings == [
+        "resolution: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && 'high' || process.env.DSH_PTC_SYSTEM1_RESOLUTION || 'low'",
+        "maxImages: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && 3 || 2",
+        "cameras: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && ['agentview', 'wrist', 'agentview_right'] || undefined",
+    ]
+
+
+@pytest.fixture
+def snapshot_backend():
+    data = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ1sAAAAASUVORK5CYII=")
+    value = {"episode": "offline-episode", "step": 1, "camera": "agentview_right", "mimeType": "image/png",
+             "data": base64.b64encode(data).decode("ascii"), "sha256": hashlib.sha256(data).hexdigest()}
+    response = {"ok": True, "value": value}
+    requests = []
+
+    def open_rpc(request, timeout):
+        assert request.full_url == "http://127.0.0.1:1/rpc" and timeout == 300
+        requests.append(json.loads(request.data))
+        return BytesIO(json.dumps(response).encode())
+
+    backend = episode.RemoteBackend("http://127.0.0.1:1", "offline-episode", "offline-test-capability")
+    backend.opener = SimpleNamespace(open=open_rpc)
+    return SimpleNamespace(backend=backend, value=value, response=response, requests=requests, data=data)
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_remote_snapshot_requests_exact_negotiated_step_and_validates_bytes(snapshot_backend, step):
+    fixture = snapshot_backend
+    assert fixture.backend.snapshot_cameras == ()
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.value["step"] = step
+    assert fixture.backend.snapshot_image("agentview_right", step=step) == fixture.data
+    assert fixture.requests == [{"op": "snapshot_image", "episode": "offline-episode",
+                                 "camera": "agentview_right", "step": step}]
+
+
+def test_remote_snapshot_requires_negotiated_capability(snapshot_backend):
+    with pytest.raises(ValueError, match="not explicitly negotiated"):
+        snapshot_backend.backend.snapshot_image("agentview_right", step=1)
+    assert snapshot_backend.requests == []
+
+
+@pytest.mark.parametrize("camera,step", [
+    ("agentview", 1), ("wrist", 1), ("robot0_agentview_right", 1), (None, 1),
+    ("agentview_right", -1), ("agentview_right", True), ("agentview_right", False),
+    ("agentview_right", 1.0), ("agentview_right", "1"), ("agentview_right", None),
+])
+def test_remote_snapshot_invalid_request_never_reaches_bridge(snapshot_backend, camera, step):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    with pytest.raises(ValueError):
+        fixture.backend.snapshot_image(camera, step=step)
+    assert fixture.requests == []
+
+
+@pytest.mark.parametrize("key,value", [
+    ("episode", "other"), ("episode", None), ("step", 0), ("step", 2), ("step", True),
+    ("step", 1.0), ("step", "1"), ("step", -1), ("camera", "agentview"),
+    ("camera", "robot0_agentview_right"), ("mimeType", "image/jpeg"), ("mimeType", None),
+    ("sha256", "0" * 64), ("sha256", None), ("sha256", 1), ("data", "%%%"),
+    ("data", ""), ("data", None), ("data", 1),
+])
+def test_remote_snapshot_rejects_wrong_identity_or_integrity(snapshot_backend, key, value):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.value[key] = value
+    with pytest.raises(ValueError):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+    assert len(fixture.requests) == 1
+
+
+@pytest.mark.parametrize("field", ["episode", "step", "camera", "mimeType", "data", "sha256"])
+def test_remote_snapshot_requires_every_identity_and_integrity_field(snapshot_backend, field):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    del fixture.value[field]
+    with pytest.raises(ValueError):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+
+
+@pytest.mark.parametrize("value", [None, [], "snapshot_image_error"])
+def test_remote_snapshot_rejects_malformed_value(snapshot_backend, value):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.response["value"] = value
+    with pytest.raises(ValueError, match="identity mismatch"):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+
+
+def test_remote_snapshot_checks_encoded_bound_before_decoding(snapshot_backend, monkeypatch):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.value["data"] = "A" * (4 * ((episode.SNAPSHOT_IMAGE_MAX_BYTES + 2) // 3) + 4)
+    monkeypatch.setattr(episode.base64, "b64decode", lambda *args, **kwargs: pytest.fail("Oversized snapshot was decoded"))
+    with pytest.raises(ValueError, match="byte bound"):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+
+
+def test_remote_snapshot_checks_decoded_bound(snapshot_backend, monkeypatch):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    monkeypatch.setattr(episode, "SNAPSHOT_IMAGE_MAX_BYTES", len(fixture.data) - 1)
+    with pytest.raises(ValueError, match="bounded PNG"):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+
+
+def test_remote_snapshot_rejects_non_png_even_with_matching_digest(snapshot_backend):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    data = b"not an image"
+    fixture.value.update(data=base64.b64encode(data).decode("ascii"), sha256=hashlib.sha256(data).hexdigest())
+    with pytest.raises(ValueError, match="bounded PNG"):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+
+
+@pytest.mark.parametrize("error", ["snapshot_image_error: PermissionError", "snapshot_image_error: LookupError"])
+def test_remote_snapshot_bridge_error_is_transparent_and_never_falls_back(snapshot_backend, error):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.response.update(ok=False, error=error)
+    with pytest.raises(RuntimeError, match=error):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+    assert [request["op"] for request in fixture.requests] == ["snapshot_image"]
+
+
+@pytest.mark.parametrize("ok", ["false", "true", 1, False, None])
+def test_remote_snapshot_requires_literal_rpc_success(snapshot_backend, ok):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    fixture.response["ok"] = ok
+    with pytest.raises(RuntimeError, match="Bridge response lacks success"):
+        fixture.backend.snapshot_image("agentview_right", step=1)
+    assert [request["op"] for request in fixture.requests] == ["snapshot_image"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_remote_snapshot_rejects_http_error_even_with_success_envelope(snapshot_backend, status):
+    fixture = snapshot_backend
+    fixture.backend.snapshot_cameras = ("agentview_right",)
+    message = "snapshot_image_error: PermissionError"
+    fixture.response["error"] = message
+
+    def denied(request, timeout):
+        fixture.requests.append(json.loads(request.data))
+        raise episode.HTTPError(request.full_url, status, "Denied", None,
+                                BytesIO(json.dumps(fixture.response).encode()))
+
+    fixture.backend.opener = SimpleNamespace(open=denied)
+    with pytest.raises(RuntimeError, match=message) as error:
+        fixture.backend.snapshot_image("agentview_right", step=1)
+    assert isinstance(error.value.__cause__, episode.HTTPError)
+    assert error.value.__cause__.code == status
+    assert [request["op"] for request in fixture.requests] == ["snapshot_image"]

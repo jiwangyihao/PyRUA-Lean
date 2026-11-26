@@ -17,8 +17,10 @@
         policy: !!js process.env.DSH_PTC_SYSTEM1_POLICY || ''
         observation:
           mode: !!js process.env.DSH_PTC_SYSTEM1_OBSERVATION || 'vision'
-          resolution: !!js process.env.DSH_PTC_SYSTEM1_RESOLUTION || 'low'
+          resolution: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && 'high' || process.env.DSH_PTC_SYSTEM1_RESOLUTION || 'low'
           format: !!js process.env.DSH_PTC_SYSTEM1_FORMAT || 'image/png'
+          maxImages: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && 3 || 2
+          cameras: !!js process.env.DSH_PTC_SYSTEM1_STEREO_OBSERVATION === '1' && ['agentview', 'wrist', 'agentview_right'] || undefined
         admission:
           enabled: !!js process.env.DSH_PTC_SYSTEM1_ADMISSION === '1' 
           # Official admission episodes explicitly set 0..15000 ms; other profiles retain 2000 ms.

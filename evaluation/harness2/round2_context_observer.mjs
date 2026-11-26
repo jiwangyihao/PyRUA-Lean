@@ -351,7 +351,8 @@ export function apply(ctx) {
         ...(executorProof ? { executor_program: executorProof } : {}),
         history_verified: historyVerified, history_window: config.recentJudgmentsWindow ?? 3,
         expected_history: retained.map(({ run_id, step_index, entry_sha256, item }) => ({ run_id, step_index, entry_sha256, item })),
-        current: { program: current.program, sequence: current.sequence, step: current.step, item: currentItem },
+        current: { program: current.program, sequence: current.sequence, step: current.step, item: currentItem,
+          camera_names: (current.images ?? []).map(image => image.name ?? null) },
         full_window_resource_estimate_fits: fits, expected_items: expectedItems, expected_input_sha256: expectedInputSha256 })
     } catch (error) {
       record({ event: 'source-error', inference_id: inferenceId, run_id: runId, purpose, agent_id: agent.id, session_id: agent.session.id, error_class: error.name })

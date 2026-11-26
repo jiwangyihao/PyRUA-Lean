@@ -123,11 +123,12 @@ def test_authorization_precedes_mkdir_and_dispatch(tmp_path, monkeypatch):
     assert not args.out.exists()
 
 
-@pytest.mark.parametrize("admission_only,candidate_wait", [
-    (False, None), (True, None), (True, 0), (True, 6000), (True, 15000),
+@pytest.mark.parametrize("admission_only,candidate_wait,stereo", [
+    (False, None, False), (True, None, False), (True, 0, False), (True, 6000, False), (True, 15000, False),
+    (True, None, True), (True, 0, True),
 ])
 def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
-        tmp_path, monkeypatch, admission_only, candidate_wait):
+        tmp_path, monkeypatch, admission_only, candidate_wait, stereo):
     out = tmp_path / "independent"
     ready = tmp_path / "ready.json"
     ready.write_text(json.dumps({"ledger": str(tmp_path / "requests.jsonl")}), encoding="utf-8")
@@ -139,6 +140,7 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
     expected = [(variant, case) for variant in DRIVER.VARIANTS for case in cases]
     effective_wait = 2000 if candidate_wait is None else candidate_wait
     monkeypatch.setenv("DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS", "14999")
+    monkeypatch.setenv("DSH_PTC_SYSTEM1_STEREO_OBSERVATION", "1")
 
     def authorize(path, **kwargs):
         assert not out.exists()
@@ -154,6 +156,12 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
                 assert item["candidate_wait_ms"] == effective_wait
             else:
                 assert "candidate_wait_ms" not in item
+            if stereo:
+                assert item["case"] == "admission"
+                assert item["stereo_observation"] is True
+                assert item["snapshot_cameras"] == ["agentview", "wrist", "agentview_right"]
+            else:
+                assert "stereo_observation" not in item and "snapshot_cameras" not in item
         assert manifest["cases"] == list(cases)
         assert manifest["automatic_retries"] == 0
         assert manifest["budget_s"] == 180
@@ -169,6 +177,7 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
             assert command[command.index("--candidate-wait-ms") + 1] == str(effective_wait)
         else:
             assert "--candidate-wait-ms" not in command
+        assert command.count("--stereo-observation") == int(stereo)
         assert json.loads((out / spec["directory"] / "launch.json").read_text())["argv"] == command
         assert command[command.index("--budget-s") + 1] == "180"
         assert command[command.index("--max-env-steps") + 1] == "1200"
@@ -187,6 +196,8 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
         argv.append("--admission-only")
     if candidate_wait is not None:
         argv.extend(["--candidate-wait-ms", str(candidate_wait)])
+    if stereo:
+        argv.append("--stereo-observation")
     assert DRIVER.main(argv) == 1
     assert len(launches) == len(expected)
     journal = [json.loads(line) for line in (out / "attempts.jsonl").read_text().splitlines()]
@@ -230,6 +241,43 @@ def test_invalid_candidate_wait_configuration_never_dispatches(tmp_path, monkeyp
         DRIVER.main(argv)
     assert error.value.code == 2
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("options", [
+    ["--stereo-observation"],
+    ["--admission-only", "--stereo-observation", "false"],
+    ["--admission-only", "--stereo-observation", "--variant", "reg-ts"],
+    ["--admission-only", "--stereo-observation", "--variant", "reg-py-json"],
+    ["--admission-only", "--stereo-observation", "--variant", "reg-ts", "--variant", "reg-py-json"],
+])
+def test_invalid_stereo_configuration_never_dispatches(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(DRIVER, "run", lambda args: pytest.fail("Invalid stereo pair reached authorization or launch"))
+    argv = ["run", "--simulator-url", "http://127.0.0.1:1", *options]
+    for name in ("authorization", "bridge-token-file", "gateway-ready", "packages", "node", "model-patch", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    with pytest.raises(SystemExit) as error:
+        DRIVER.main(argv)
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("stereo,admission_only,variant", [
+    (value, True, None) for value in (None, 0, 1, "true", "false", [], {})
+] + [
+    (True, False, None), (True, True, ["reg-ts"]), (True, True, ["reg-py-json"]),
+    (True, True, ["reg-ts", "reg-py-json"]),
+])
+def test_programmatic_stereo_misuse_precedes_authorization_and_filesystem(
+        tmp_path, monkeypatch, stereo, admission_only, variant):
+    def forbidden_authorization(*args, **kwargs):
+        pytest.fail("Invalid stereo pair reached authorization")
+
+    monkeypatch.setitem(sys.modules, "round2_gate", SimpleNamespace(require_stage_b=forbidden_authorization))
+    args = SimpleNamespace(stereo_observation=stereo, admission_only=admission_only,
+                           variant=variant, out=tmp_path / "out")
+    with pytest.raises(ValueError, match="stereo"):
+        DRIVER.run(args)
+    assert not args.out.exists()
 
 
 def test_missing_physical_evidence_cannot_pass_monitor_accuracy(tmp_path):

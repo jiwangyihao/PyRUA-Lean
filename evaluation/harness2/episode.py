@@ -9,6 +9,8 @@ never switch artifacts.
 Admission-only --candidate-wait-ms is an integer in 0..15000 ms (default 2000),
 bounded by the configured prewriter lifetime. The host explicitly publishes
 DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS only for admission; ambient values are ignored.
+Admission-only --stereo-observation negotiates one additional recorded native
+camera for System-1 snapshots; the task card and main-model prompt stay unchanged.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 CANDIDATE_WAIT_DEFAULT_MS = 2000
 CANDIDATE_WAIT_MAX_MS = 15000
+SNAPSHOT_IMAGE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def candidate_wait_ms(value):
@@ -53,6 +56,7 @@ class RemoteBackend:
         self.endpoint, self.episode = endpoint, episode
         self.authorization = "Bearer " + token
         self.opener = build_opener(ProxyHandler({}))
+        self.snapshot_cameras = ()
 
     def rpc(self, op, **values):
         body = json.dumps({"op": op, "episode": self.episode, **values}).encode()
@@ -62,9 +66,15 @@ class RemoteBackend:
             with self.opener.open(request, timeout=300) as response:
                 value = json.load(response)
         except HTTPError as error:
-            value = json.load(error)
-        if not value.get("ok"):
-            raise RuntimeError(value.get("error", "Bridge response lacks success"))
+            try:
+                value = json.load(error)
+            except ValueError:
+                value = {}
+            message = value.get("error", str(error)) if isinstance(value, dict) else str(error)
+            raise RuntimeError(message) from error
+        if not isinstance(value, dict) or value.get("ok") is not True:
+            message = value.get("error", "Bridge response lacks success") if isinstance(value, dict) else "Invalid bridge response"
+            raise RuntimeError(message)
         return value["value"]
 
     def execute_tool(self, name, input_dict):
@@ -78,6 +88,27 @@ class RemoteBackend:
         data = base64.b64decode(value["data"], validate=True)
         if hashlib.sha256(data).hexdigest() != value["sha256"]:
             raise ValueError("Simulator artifact digest mismatch")
+        return data
+
+    def snapshot_image(self, camera, *, step):
+        if camera not in self.snapshot_cameras:
+            raise ValueError("Snapshot camera was not explicitly negotiated")
+        if type(step) is not int or step < 0:
+            raise ValueError("Snapshot step must be an exact nonnegative integer")
+        value = self.rpc("snapshot_image", camera=camera, step=step)
+        if (not isinstance(value, dict) or value.get("episode") != self.episode
+                or type(value.get("step")) is not int or value["step"] != step
+                or value.get("camera") != camera or value.get("mimeType") != "image/png"):
+            raise ValueError("Simulator snapshot image identity mismatch")
+        encoded = value.get("data")
+        if (not isinstance(encoded, str) or not encoded
+                or len(encoded) > 4 * ((SNAPSHOT_IMAGE_MAX_BYTES + 2) // 3)):
+            raise ValueError("Simulator snapshot image exceeds byte bound or lacks data")
+        data = base64.b64decode(encoded, validate=True)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > SNAPSHOT_IMAGE_MAX_BYTES:
+            raise ValueError("Simulator snapshot image is not a bounded PNG")
+        if hashlib.sha256(data).hexdigest() != value.get("sha256"):
+            raise ValueError("Simulator snapshot image digest mismatch")
         return data
 
     def env_steps(self):
@@ -177,6 +208,13 @@ def save(path, value):
 
 
 def run(args):
+    stereo = getattr(args, "stereo_observation", False)
+    if type(stereo) is not bool:
+        raise ValueError("--stereo-observation must be a boolean")
+    if stereo and args.monitor != "admission":
+        raise ValueError("--stereo-observation requires --monitor admission")
+    if stereo and args.variant not in ("reg-ts", "reg-py-json"):
+        raise ValueError("--stereo-observation requires a registered TS or Python variant")
     candidate_wait = getattr(args, "candidate_wait_ms", None)
     if candidate_wait is not None and args.monitor != "admission":
         raise ValueError("--candidate-wait-ms requires --monitor admission")
@@ -207,6 +245,8 @@ def run(args):
     record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
     if candidate_wait is not None:
         record["candidate_wait_ms"] = candidate_wait
+    if stereo:
+        record.update(stereo_observation=True, snapshot_cameras=["agentview", "wrist", "agentview_right"])
     surface = mcp = host_control = clock = None
     process = None
     try:
@@ -254,7 +294,11 @@ def run(args):
                               else patch for patch in args.patch]
                 save(controls / "runtime-selection.json", selected)
         initial = backend.rpc("start", task=args.task, suite="target", seed=args.seed,
-                              max_env_steps=args.max_env_steps)
+                              max_env_steps=args.max_env_steps, **({"stereo_observation": True} if stereo else {}))
+        snapshot_cameras = ["agentview_right"] if stereo else []
+        if initial.get("snapshot_cameras", []) != snapshot_cameras:
+            raise ValueError("Bridge snapshot camera negotiation mismatch")
+        backend.snapshot_cameras = tuple(snapshot_cameras)
         save(out / "initial.json", initial)
         record.update(pair_hash=initial["pair_hash"], boot_s=initial["boot_s"])
         card_data = dict(initial["card"])
@@ -337,6 +381,8 @@ def run(args):
                    DSH_CODE_EVOLUTION_LEGACY_BARRIERS="1" if args.evolution == "full" else "0")
         if candidate_wait is not None:
             env["DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS"] = str(candidate_wait)
+        if stereo:
+            env["DSH_PTC_SYSTEM1_STEREO_OBSERVATION"] = "1"
         record.update(monitor=args.monitor, evolution=args.evolution,
                       code_repository=env["DSH_CODE_EVOLUTION_REPO_DIR"])
         repository = Path(env["DSH_CODE_EVOLUTION_REPO_DIR"])
@@ -354,7 +400,9 @@ def run(args):
             command.extend(["--patch", str(patch.resolve())])
         save(out / "command.json", {"argv": command, "cwd": str(workspace),
                                     "environment_keys": sorted(env), "model": "openai-codex/gpt-6-astra",
-                                    **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {})})
+                                    **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {}),
+                                    **({"stereo_observation": True,
+                                        "snapshot_cameras": ["agentview", "wrist", "agentview_right"]} if stereo else {})})
         policy_start = time.monotonic()
         with (out / "host.stdout.log").open("wb") as stdout, (out / "host.stderr.log").open("wb") as stderr:
             process = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
@@ -438,6 +486,8 @@ def main(argv=None):
     parser.add_argument('--system1-backend', choices=('chat', 'openai-decisions'), default='openai-decisions')
     parser.add_argument("--candidate-wait-ms", type=candidate_wait_ms,
                         help="Admission only: maximum post-program candidate wait, 0..15000 ms (default 2000)")
+    parser.add_argument("--stereo-observation", action="store_true",
+                        help="Admission only: add a negotiated same-step native right camera to System-1 observations")
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
     parser.add_argument("--code-repo", type=Path)
     parser.add_argument("--task", default="PrepareCoffee")
@@ -448,6 +498,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.candidate_wait_ms is not None and args.monitor != "admission":
         parser.error("--candidate-wait-ms requires --monitor admission")
+    if args.stereo_observation and args.monitor != "admission":
+        parser.error("--stereo-observation requires --monitor admission")
     raise SystemExit(run(args))
 
 

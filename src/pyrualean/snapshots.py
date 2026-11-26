@@ -2,8 +2,9 @@
 
 Only ``after_action`` runs under the surface's robot lock. It freezes the
 already-recorded state and its absolute step index; a single lazy daemon reads
-that step's artifacts and encodes RGB off the action path. Neither observers nor
-image encoding acquire the robot lock, call a policy tool, or consume show().
+that step's artifacts or negotiated backend snapshots and encodes RGB off the
+action path. Neither observers nor image encoding acquire the robot lock, call a
+policy tool, or consume show().
 Timeouts abandon results, not robot actions. A stalled artifact read occupies at
 most one worker per surface, never an unbounded chain of replacement workers.
 """
@@ -124,6 +125,7 @@ class SnapshotCache:
     def __init__(self, robo: Any, serialize: Callable[[Any], Any]):
         self.robo, self._serialize = robo, serialize
         self.available: tuple[str, ...] = ()
+        self._snapshot_cameras: tuple[str, ...] = ()
         self._cameras_discovered = False
         self._condition = threading.Condition()
         self._options: SnapshotOptions | None = None
@@ -137,10 +139,18 @@ class SnapshotCache:
     def _discover_cameras(self) -> tuple[str, ...]:
         declared = getattr(self.robo, 'CAMERAS', ())
         artifacts = getattr(self.robo, 'IMAGE_ARTIFACTS', {})
-        return tuple(dict.fromkeys(
+        available = tuple(dict.fromkeys(
             [name for name in declared if isinstance(name, str)]
             + [key[0] for key in artifacts if isinstance(key, tuple) and len(key) == 2]
         ))
+        extra = getattr(self.robo._backend, 'snapshot_cameras', ())
+        if (not isinstance(extra, tuple)
+                or any(not isinstance(name, str) or not name or name in available for name in extra)
+                or len(set(extra)) != len(extra)
+                or extra and not callable(getattr(self.robo._backend, 'snapshot_image', None))):
+            raise ValueError('Invalid private backend snapshot cameras')
+        self._snapshot_cameras = extra
+        return available + extra
 
     @property
     def enabled(self) -> bool:
@@ -272,10 +282,13 @@ class SnapshotCache:
                 for camera in record.options.cameras:
                     if time.monotonic() >= record.deadline or record.ready.is_set():
                         raise TimeoutError('Snapshot capture timed out')
-                    # Absolute recorded steps remain stable while the next
-                    # action runs. Bypass robo.artifact's policy ledger only.
-                    source = self.robo._backend.artifact(
-                        self._artifact_name(camera, record.options), step=record.step)
+                    # Both sources are pinned before the action lock releases;
+                    # the private interface never adds a public robot method.
+                    if camera in self._snapshot_cameras:
+                        source = self.robo._backend.snapshot_image(camera, step=record.step)
+                    else:
+                        source = self.robo._backend.artifact(
+                            self._artifact_name(camera, record.options), step=record.step)
                     if record.ready.is_set():
                         break
                     if time.monotonic() >= record.deadline:
