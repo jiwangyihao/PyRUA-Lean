@@ -25,4 +25,6 @@ test('cordis.patch.yml stays model-agnostic and domain-free', async () => {
   assert.match(overlay, /DSH_PTC_SYSTEM1_MODEL/)
   assert.match(overlay, /DSH_PTC_SYSTEM1_PROVIDER/)
   assert.match(overlay, /DSH_PTC_SYSTEM1_PRESET/)
+  assert.match(overlay, /DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS/)
+  assert.match(overlay, /DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS/)
 })

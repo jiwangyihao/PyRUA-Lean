@@ -48,16 +48,38 @@ export function normalizeVerdict(
   }
 }
 
+const PRIOR_STATE_WINDOW = 4
+const MAX_PRIOR_STATE_CHARS = 2400
+const MAX_PRIOR_ARGS_CHARS = 400
+
+function compactPriorState(state: unknown): { observationState?: unknown; observationStateExcerpt?: string } {
+  if (state === undefined) return {}
+  try {
+    const serialized = JSON.stringify(state)
+    if (serialized === undefined) return {}
+    if (serialized.length <= MAX_PRIOR_STATE_CHARS) return { observationState: state }
+    return { observationStateExcerpt: serialized.slice(0, MAX_PRIOR_STATE_CHARS) }
+  } catch {
+    return {}
+  }
+}
+
 export function buildSystem1Prompt(input: System1EvaluateInput): string {
   const policy = input.policy.trim() ? `\nOPERATOR POLICY:\n${input.policy.trim()}` : ''
   const semantics = input.monitoredSpec.description ? ` (${input.monitoredSpec.description})` : ''
-  const prior = input.previousSteps.map(s => ({
-    step: s.stepIndex,
-    tool: s.toolName,
-    kind: s.actionKind,
-    isError: s.isError,
-    result: s.resultText.slice(0, 800),
-  }))
+  const stateStart = Math.max(0, input.previousSteps.length - PRIOR_STATE_WINDOW)
+  const prior = input.previousSteps.map((s, index) => {
+    const argsJson = JSON.stringify(s.args)
+    return {
+      step: s.stepIndex,
+      tool: s.toolName,
+      kind: s.actionKind,
+      ...(argsJson && argsJson.length <= MAX_PRIOR_ARGS_CHARS ? { args: s.args } : {}),
+      isError: s.isError,
+      result: s.resultText.slice(0, 800),
+      ...(index >= stateStart ? compactPriorState(s.observation?.state) : {}),
+    }
+  })
   const current = {
     step: input.step.stepIndex,
     tool: input.step.toolName,
@@ -74,13 +96,13 @@ export function buildSystem1Prompt(input: System1EvaluateInput): string {
     sequence: input.step.observation?.sequence,
     ...(input.executorProgram ? { executorProgram: input.executorProgram } : {}),
   }
-  // Current evidence remains complete; only legacy prior-step summaries are abbreviated.
+  // Current evidence remains complete; recent prior steps keep bounded non-image physical state for transition checks.
   const images = input.step.observation?.images ?? []
   return [
     'You are the asynchronous System 1 execution monitor.',
     `Inspect step #${input.step.stepIndex} (${input.step.toolName}${semantics}) executed inside a running PTC program.`,
     'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
-    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Compare prior-step and current-step physical state transitions and camera views. Stop immediately for positive evidence of a physical failure—including grasp or object loss (empty or closed-shut fingers near zero opening during a lift or carry, the target object visibly absent from between the fingers or left behind instead of moving with the gripper, or state/progress fields regressing from near/held to far)—as well as an unrecovered action/runtime error, collision/jam, severe deviation from the current code intent, or safety violation. Do NOT stop when an object remains visibly clamped with non-zero opening and intact proximity, during normal open-gripper positioning, for bounded-step motion that stops at max_steps while still moving safely toward its target with any held object intact, for incomplete information, or for not yet reaching the final task goal. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
     policy,
     `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`,
     `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,

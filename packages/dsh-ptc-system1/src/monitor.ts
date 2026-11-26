@@ -218,6 +218,7 @@ export class RunMonitorScope {
     if (this.stopLatched) {
       lines.push(`status: stopped_early (actual_judgment=${this.stopActualJudgment})`)
       lines.push(`stop_reason: ${this.stopReason}`)
+      lines.push(`recovery_guidance: Only the remaining primitives of this ${this.service.config.rootToolName ?? 'run_code'} invocation were interrupted so you can inspect the fresh post-state and camera views and replan/recover immediately. The episode is still active; do NOT treat stopped_early as a fatal episode termination or give up as "stuck" unless physical recovery is genuinely impossible after checking the current state.`)
     } else {
       lines.push('status: ok')
     }

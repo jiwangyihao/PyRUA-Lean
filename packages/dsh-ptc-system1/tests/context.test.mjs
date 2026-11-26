@@ -61,6 +61,18 @@ test('chat appends quoted executor program only to current evidence, preserving 
   const before = JSON.stringify(f.session.deriveMessages())
   const prompt = buildSystem1Prompt(input)
   assert.equal(prompt.replace(`,"executorProgram":${JSON.stringify(executorProgram)}`, ''), buildSystem1Prompt(plain))
+  // Verify prior steps retain bounded non-image observationState for state-transition comparison.
+  const withPrior = buildSystem1Prompt({
+    ...plain,
+    previousSteps: [
+      { ...plain.step, stepIndex: 1, toolName: 'set_gripper', args: { gripper: 1 }, observation: { state: { gripper_opening: 0.036, held: true }, images: [image('prior-should-not-inline')] } },
+    ],
+  })
+  const priorJson = JSON.parse(withPrior.split('PREVIOUS MONITORED STEPS:\n')[1].split('\n')[0])
+  assert.equal(priorJson.length, 1)
+  assert.deepEqual(priorJson[0].observationState, { gripper_opening: 0.036, held: true })
+  assert.deepEqual(priorJson[0].args, { gripper: 1 })
+  assert.doesNotMatch(withPrior, /prior-should-not-inline/)
   await new SubagentForkSystem1Evaluator(f.ctx).evaluate(input)
   const request = requests[0], prefix = mainVisibleMessages(f.agent)
   assert.equal(JSON.stringify(request.messages.slice(0, prefix.length)), JSON.stringify(prefix))

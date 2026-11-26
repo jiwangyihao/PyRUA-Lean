@@ -7,7 +7,7 @@ import type { System1Candidate, System1Config, System1PrewriteInput, System1Prew
 export const SYSTEM1_PREWRITE_SCHEMA: ObjectJsonSchema = {
   type: 'object',
   properties: {
-    candidateCode: { type: 'string', description: 'Self-contained executable code for the next safe canonical action, or an empty string if no useful continuation is justified.' },
+    candidateCode: { type: 'string', description: 'Self-contained executable code that includes at least one concrete next physical action primitive (never a read-only inspection-only or finish-only script), or an empty string if no safe physical continuation is justified.' },
     assumedContextSummary: { type: 'string', description: 'Succinct, evidence-relevant preconditions for the next action; distinguish observed facts from unverified conditions.' },
     description: { type: 'string', description: 'Brief description of the next action, not a predicted result.' },
   },
@@ -58,10 +58,11 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     const maxChars = config.maxCandidateChars ?? 16_384
     const prompt = [
       'Draft at most one concise, complete next PTC program for the next safe canonical action while the current program is still executing, using the visible main-session prefix captured at submission.',
+      'The host ONLY executes speculative candidates that invoke at least one concrete physical action primitive (such as motion, grasping, manipulation, or navigation) and do not call finish; read-only inspection-only scripts (e.g., pure state/show/perception queries without physical motion) are unconditionally skipped by the host. Therefore, either draft a safe, self-contained next physical action program (optionally with concise runtime precondition checks before acting) or decline cleanly by returning all three fields as empty strings.',
       'Do not execute code, use tools, modify files, invent observations or safety claims, predict results, or repeat already submitted actions.',
       'Use the same runtime, bindings, call conventions and return-value shapes as the main program. The candidate must be self-contained; do not rely on local variables or helpers from another program unless the runtime explicitly preserves them.',
       'In assumedContextSummary, state only succinct, evidence-relevant preconditions for the next action: distinguish observed facts, still-unverified completion of the current program and checks the candidate itself performs. Missing information is unknown, not positive evidence of success or safety. Do not narrate predicted results.',
-      'Every material precondition must be supported by fresh admission evidence or checked in code before the dependent action. Read-only checks cannot replace visual interpretation when that is required. If a safe, useful continuation cannot be specified or the task should finish, return all three fields as empty strings instead of an explanatory narrative.',
+      'Every material precondition must be supported by fresh admission evidence or checked in code before the dependent action. Read-only checks cannot replace visual interpretation when that is required. If a safe, useful physical continuation cannot be specified or the task should finish, return all three fields as empty strings instead of an explanatory narrative.',
       'Keep description to a brief action label. Use idiomatic executable code with only material checks; avoid repeated context, unnecessary wrappers and verbose commentary. Do not mask errors, fabricate progress or add artificial waits to create overlap.',
       `Maximum candidate length: ${maxChars} characters. Maximum assumptions: 4000 characters. Maximum description: 400 characters.`,
       ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),

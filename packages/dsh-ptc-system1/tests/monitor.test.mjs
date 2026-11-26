@@ -108,6 +108,7 @@ test('System 1 monitor evaluates declared actions asynchronously, aborts run_cod
   const appendedText = finalDecision.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
   assert.match(appendedText, /\[System 1 Monitor\]/)
   assert.match(appendedText, /Target shifted out of gripper zone/)
+  assert.match(appendedText, /recovery_guidance:.*replan\/recover immediately/)
   assert.equal(finalDecision.content.some(b => b.type === 'image'), true)
 })
 

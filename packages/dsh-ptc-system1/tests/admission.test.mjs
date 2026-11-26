@@ -244,6 +244,7 @@ for (const [efforts, expected] of [
     assert.match(prompt, /brief action label/)
     assert.match(prompt, /idiomatic executable code/)
     assert.match(prompt, /fresh admission evidence or checked in code before the dependent action/)
+    assert.match(prompt, /concrete physical action primitive/)
     assert.match(prompt, /Do not mask errors, fabricate progress or add artificial waits/)
     assert.doesNotMatch(prompt, /Late observation after author submission/)
     assert.deepEqual(f.calls, [], 'authoring never executes its candidate')

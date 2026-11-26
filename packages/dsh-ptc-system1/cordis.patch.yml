@@ -25,4 +25,5 @@
           enabled: !!js process.env.DSH_PTC_SYSTEM1_ADMISSION === '1' 
           # Official admission episodes explicitly set 0..15000 ms; other profiles retain 2000 ms.
           candidateWaitMs: !!js Number(process.env.DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS ?? 2000)
+          prewriteTimeoutMs: !!js Number(process.env.DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS ?? 15000)
           evaluateTimeoutMs: 5000
