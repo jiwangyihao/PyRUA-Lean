@@ -38,12 +38,17 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[0])
     parser.add_argument("--task", default="PrepareCoffee")
     parser.add_argument("--budget-s", type=float, default=300)
+    parser.add_argument("--max-turns", type=int, default=40)
+    parser.add_argument("--max-executions", type=int, default=40)
     parser.add_argument("--tag", default="paired")
     args = parser.parse_args()
+    if args.max_turns <= 0 or args.max_executions <= 0:
+        parser.error("--max-turns and --max-executions must be positive integers")
     os.umask(0o077)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     manifest = dict(schema="pyrualean-harness2-matrix-v1", task=args.task, seeds=args.seeds,
                     variant=args.variant, arms=args.arms, budget_s=args.budget_s,
+                    max_turns=args.max_turns, max_executions=args.max_executions,
                     no_vla=True, automatic_retries=0, attempts=[])
     manifest_path = args.out / f"matrix-{args.tag}-{args.variant}.json"
     if manifest_path.exists():
@@ -63,7 +68,8 @@ def main():
                        "--node", str(args.node), "--patch", str(args.model_patch),
                        "--out", str(out), "--episode", episode, "--arm", arm,
                        "--variant", args.variant, "--task", args.task, "--seed", str(seed),
-                       "--budget-s", str(args.budget_s), "--monitor", monitor, "--evolution", evolution]
+                       "--budget-s", str(args.budget_s), "--max-turns", str(args.max_turns),
+                       "--max-executions", str(args.max_executions), "--monitor", monitor, "--evolution", evolution]
             if monitor != "none":
                 command += ["--patch", str(packages / "dsh-ptc-system1" / "cordis.patch.yml")]
             if evolution != "none":

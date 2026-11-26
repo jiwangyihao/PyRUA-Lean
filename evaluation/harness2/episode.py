@@ -226,6 +226,9 @@ def run(args):
                         ("--admission-evaluate-timeout-ms", evaluate_timeout)):
         if value is not None and (args.monitor != "admission" or type(value) is not int or value <= 0):
             raise ValueError(f"{flag} requires admission and a positive integer")
+    for value in (args.max_turns, args.max_executions):
+        if type(value) is not int or value <= 0:
+            raise ValueError("Call limits must be positive integers")
 
     from pyrualean.robocasa import RobocasaRobot
     from pyrualean.prompt import TaskCard
@@ -248,6 +251,7 @@ def run(args):
                   arm=args.arm, variant=args.variant, task=args.task, seed=args.seed,
                   suite="target", no_vla=True, status="starting", success=None,
                   success_source="simulator_predicate", errors=[], boot_s=None)
+    record["limits"] = dict(max_turns=args.max_turns, max_executions=args.max_executions)
     record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
     if candidate_wait is not None:
         record["candidate_wait_ms"] = candidate_wait
@@ -326,7 +330,7 @@ def run(args):
         card = TaskCard(**card_data)
         robo = RobocasaRobot(backend, primitives="no-vla")
         robo.state()
-        surface = SdkPtcSurface(robo, out, "no-vla", args.episode, 40)
+        surface = SdkPtcSurface(robo, out, "no-vla", args.episode, args.max_executions)
         manifest = surface.metadata["surface_manifest"]
         manifest["interface"] = dict(name="registered", data_mode="json", tools=interface_tools(surface))
         surface._metadata = dict(protocol=manifest["protocol"], surface_manifest=manifest,
@@ -364,7 +368,8 @@ def run(args):
                      deadline_ms=deadline, absolute_deadline_ms=deadline,
                      policy_clock_url=f"http://127.0.0.1:{clock.server_port}/v1/policy-clock",
                      capability_env="ATOMIC_RELAY_CAPABILITY", host_control_socket=address,
-                     host_control_token_env="PYRUALEAN_HOST_CONTROL_TOKEN", max_turns=40, max_executions=40,
+                     host_control_token_env="PYRUALEAN_HOST_CONTROL_TOKEN",
+                     max_turns=args.max_turns, max_executions=args.max_executions,
                      vla_enabled=False,
                      out_dir=str(controls), workspace=str(workspace))
         save(controls / "ready.json", ready)
@@ -521,6 +526,8 @@ def main(argv=None):
     parser.add_argument("--task", default="PrepareCoffee")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--budget-s", type=float, default=600)
+    parser.add_argument("--max-turns", type=int, default=40)
+    parser.add_argument("--max-executions", type=int, default=40)
     parser.add_argument("--max-env-steps", type=int, default=1200)
     parser.add_argument("--extra-prompt", default="")
     args = parser.parse_args(argv)
@@ -528,6 +535,8 @@ def main(argv=None):
         parser.error("--candidate-wait-ms requires --monitor admission")
     if args.stereo_observation and args.monitor != "admission":
         parser.error("--stereo-observation requires --monitor admission")
+    if args.max_turns <= 0 or args.max_executions <= 0:
+        parser.error("--max-turns and --max-executions must be positive integers")
     raise SystemExit(run(args))
 
 

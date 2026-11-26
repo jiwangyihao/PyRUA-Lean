@@ -248,7 +248,7 @@ PYTHONPATH="$REPO/src" "$REPO/.venv/bin/python" "$REPO/evaluation/harness2/matri
   --seeds 0 1 --task PrepareCoffee --budget-s 300 --tag paired
 ```
 
-Run `reg-py-json` on a separately owned simulator or after the first matrix, never concurrently through the same bridge. Each episode has exactly 40 program/turn slots and the same policy wall deadline. RoboCasa's simulator-frame limit is nominal in this backend; report actual frames rather than claiming it enforced a frame cap. Arm order reverses on alternate seeds. No automatic retries occur. The source task, seed, initial proprioception and RGB hashes are recorded for pairing.
+Run `reg-py-json` on a separately owned simulator or after the first matrix, never concurrently through the same bridge. Episode and matrix entrypoints default to 40 program/turn slots; use `--max-turns 100 --max-executions 100` explicitly for a 100-call Composite protocol. The selected limits are recorded and applied to both the host ready contract and the owned execution surface; keep them identical across compared arms. The policy wall deadline remains independent. RoboCasa's simulator-frame limit is nominal in this backend; report actual frames rather than claiming it enforced a frame cap. Arm order reverses on alternate seeds. No automatic retries occur. The source task, seed, initial proprioception and RGB hashes are recorded for pairing.
 
 Arms:
 

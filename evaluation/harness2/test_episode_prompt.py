@@ -92,6 +92,7 @@ def episode_launch(tmp_path, monkeypatch):
     gateway_token.write_text("offline-test-gateway")
     gateway_ready = tmp_path / "gateway-ready.json"
     gateway_ready.write_text(json.dumps({
+        "model": "gpt-6-astra",
         "base_url": "http://127.0.0.1:1/v1", "decisions_url": "http://127.0.0.1:1/v1/decisions",
         "decisions_auth_provider": "offline-test", "token_file": str(gateway_token),
     }))
@@ -103,7 +104,7 @@ def episode_launch(tmp_path, monkeypatch):
         if method == "close":
             return {"success": False}
         assert method == "status"
-        return {}
+        return {"success": False}
 
     class Surface:
         def __init__(self, *args):
@@ -155,7 +156,8 @@ def episode_launch(tmp_path, monkeypatch):
                            simulator_url="http://127.0.0.1:1", episode="offline-episode", arm="offline-arm",
                            variant="reg-ts", task="PrepareCoffee", seed=1, gateway_ready=gateway_ready,
                            system1_backend="openai-decisions", launch=tmp_path / "launch.js", patch=[],
-                           max_env_steps=1200, budget_s=180, extra_prompt="", node=tmp_path / "node", code_repo=None)
+                           max_env_steps=1200, budget_s=180, max_turns=40, max_executions=40,
+                           extra_prompt="", node=tmp_path / "node", code_repo=None)
     return SimpleNamespace(args=args, backend=backend, calls=calls, captured=captured, initial=initial, tools=tools)
 
 
@@ -472,3 +474,44 @@ def test_remote_snapshot_rejects_http_error_even_with_success_envelope(snapshot_
     assert isinstance(error.value.__cause__, episode.HTTPError)
     assert error.value.__cause__.code == status
     assert [request["op"] for request in fixture.requests] == ["snapshot_image"]
+
+
+@pytest.mark.parametrize("flag", ["--max-turns", "--max-executions"])
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "nan", "true"])
+def test_episode_invalid_call_limits_never_dispatch(tmp_path, monkeypatch, flag, value):
+    monkeypatch.setattr(episode, "run", lambda args: pytest.fail("Invalid call limit reached dispatch"))
+    argv = ["--simulator-url", "http://127.0.0.1:1", "--episode", "test", "--arm", "test",
+            "--variant", "reg-ts", flag, value]
+    for name in ("bridge-token-file", "gateway-ready", "launch", "node", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    with pytest.raises(SystemExit) as error:
+        episode.main(argv)
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("field", ["max_turns", "max_executions"])
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "2", float("nan")])
+def test_episode_programmatic_invalid_call_limits_precede_services(tmp_path, field, value):
+    args = SimpleNamespace(monitor="none", max_turns=100, max_executions=100, out=tmp_path / "out")
+    setattr(args, field, value)
+    with pytest.raises(ValueError):
+        episode.run(args)
+    assert not args.out.exists()
+
+
+@pytest.mark.parametrize("flag", ["--max-turns", "--max-executions"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_matrix_invalid_call_limits_do_not_create_or_dispatch_a_wave(tmp_path, monkeypatch, flag, value):
+    import matrix
+
+    monkeypatch.setattr(matrix.subprocess, "run", lambda *args, **kwargs: pytest.fail("Invalid wave dispatched"))
+    argv = ["matrix", "--simulator-url", "http://127.0.0.1:1", "--variant", "reg-ts",
+            "--arms", "native-ptc", flag, value]
+    for name in ("bridge-token-file", "gateway-ready", "baseline-root", "candidate-root", "node", "model-patch", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        matrix.main()
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
