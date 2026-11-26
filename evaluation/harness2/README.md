@@ -409,6 +409,15 @@ stopped ownership; a valid environment failure is not retryable. Exhausting the
 listed attempts blocks the batch. Encrypted archiving is bounded and independent
 of the execution slot; unaccepted evidence is never deleted.
 
+Immediately before every episode launch, the node checks the single GPU selected
+by `CUDA_VISIBLE_DEVICES`: NVML must report Default compute mode and at least
+32 GiB free. Missing or ambiguous observations block without claiming the attempt.
+A recorded episode-level CUDA `OutOfMemoryError` stops the batch after preserving
+its archive; it does not automatically spend another authorized attempt. These
+checks are observations, not exclusive leases: shared workloads can still consume
+memory after admission. Any relocation needs stopped ownership and explicitly
+rebound, unused attempt specifications; valid policy outcomes remain non-retryable.
+
 ### Candidate results are not scientific acceptance
 
 `T3_EXECUTION_TERMINAL`, `T3_ARCHIVE_READY` and `T3_BATCH_COMPLETE` are operational

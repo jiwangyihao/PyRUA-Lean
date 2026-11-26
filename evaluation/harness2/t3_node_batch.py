@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,71}\Z")
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
+MIN_GPU_FREE_MIB = 32768
 EVENTS = {"T3_EXECUTION_STARTED", "T3_EXECUTION_TERMINAL", "T3_ARCHIVE_READY",
           "T3_BATCH_BLOCKED", "T3_BATCH_COMPLETE"}
 RUNTIME_ENV = {"LANG", "LC_ALL", "TZ", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
@@ -221,6 +222,34 @@ def environment(plan, attempt):
              "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "NO_PROXY": "127.0.0.1,localhost,::1"}
     value.update(supplied)
     return value
+
+
+def gpu_admission(attempt):
+    """Observe the selected GPU before each launch; this is not a reservation."""
+    selector = attempt.spec["runtime"].get("environment", {}).get("CUDA_VISIBLE_DEVICES")
+    if not isinstance(selector, str) or not selector.strip() or "," in selector:
+        raise Blocked("gpu_binding_unverified", attempt.execution_id)
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid,memory.free,compute_mode",
+             "--format=csv,noheader,nounits", "--id=" + selector],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=10,
+        )
+        lines = result.stdout.strip().splitlines()
+        if len(lines) != 1:
+            raise ValueError("Expected one selected GPU")
+        uuid, free, mode = (value.strip() for value in lines[0].split(","))
+        if not uuid.startswith("GPU-") or not free.isdecimal():
+            raise ValueError("Unverified GPU identity or free memory")
+        free_mib = int(free)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise Blocked("gpu_admission_unavailable", attempt.execution_id) from None
+    if mode != "Default":
+        raise Blocked("gpu_compute_mode_unavailable", attempt.execution_id)
+    if free_mib < MIN_GPU_FREE_MIB:
+        raise Blocked("hard_gpu_memory_stop", attempt.execution_id)
+    return dict(selector=selector, uuid=uuid, free_mib=free_mib, compute_mode=mode,
+                minimum_free_mib=MIN_GPU_FREE_MIB, observed_unix=time.time(), exclusive=False)
 
 
 IMPORT_PROBE = r'''
@@ -517,6 +546,10 @@ def terminal_result(attempt, record):
         statuses = [row.get("upstream_status") for row in relay.get("records", [])]
         statuses.extend(item.get("status") for row in relay.get("records", []) for item in row.get("attempts", []))
         hard_stop = "hard_storage_stop" if 507 in statuses else "hard_budget_stop" if 402 in statuses else None
+        if hard_stop is None and any(
+                isinstance(error, str) and error.startswith("episode: OutOfMemoryError:")
+                and "CUDA out of memory" in error for error in outcome.get("errors", [])):
+            hard_stop = "hard_gpu_memory_stop"
     except Exception:
         raise Blocked("terminal_or_stopped_descendant_proof_unverified", attempt.execution_id) from None
     return dict(candidate=candidate, status=outcome["status"], outcome_sha256=digest(outcome_raw),
@@ -734,6 +767,7 @@ class Batch:
                 raise Blocked("spec_sha_changed", attempt.execution_id)
             verify_imports(self.plan, attempt)
             record["gateway_budget_before"] = gateway_health(attempt)
+            record["gpu_admission"] = gpu_admission(attempt)
             if self.interrupted:
                 raise Blocked("interrupted_before_launch", attempt.execution_id)
             runtime = attempt.spec["runtime"]
@@ -743,7 +777,7 @@ class Batch:
             identity = self.spawn(attempt, record, command, "episode")
             self.checkpoint.emit("T3_EXECUTION_STARTED", case_id=attempt.case_id, execution_id=attempt.execution_id,
                                  spec_sha256=attempt.spec_sha256, out=str(attempt.out), pid=identity["pid"],
-                                 process=identity, argv=command)
+                                 process=identity, argv=command, gpu_admission=record["gpu_admission"])
         elif record["phase"] not in {"claimed", "running", "terminal"}:
             raise Blocked("unknown_checkpoint_phase", attempt.execution_id)
         if record["phase"] != "terminal":

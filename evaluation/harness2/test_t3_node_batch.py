@@ -50,7 +50,7 @@ def make_plan(tmp_path):
                                       repeat=1),
                             runtime=dict(robot="robotwin", python=sys.executable, host_python=sys.executable,
                                          rpent_root=None, cell=dict(task="stack", seed=case_index),
-                                         boot_options=dict(vla_enabled=False), environment={}, sdk={}),
+                                         boot_options=dict(vla_enabled=False), environment={"CUDA_VISIBLE_DEVICES": "0"}, sdk={}),
                             model_route=dict(provider="test", base_url="http://127.0.0.1:12345/v1",
                                              capability_file=str(capability),
                                              capability_binding=dict(execution_id=execution_id, model="gpt-6.2-astra")),
@@ -83,7 +83,8 @@ def checkpoint_factory(tmp_path):
             checkpoint.lock = None
 
 
-def terminal_files(attempt, pid, *, candidate=True, success=False, remaining=None, systemic=False, status=None):
+def terminal_files(attempt, pid, *, candidate=True, success=False, remaining=None, systemic=False, status=None,
+                   errors=None):
     out = attempt.out
     out.mkdir(mode=0o700)
     public = copy.deepcopy(attempt.spec)
@@ -105,7 +106,7 @@ def terminal_files(attempt, pid, *, candidate=True, success=False, remaining=Non
                    candidate_status="valid" if candidate else None,
                    status="unverified" if candidate else "infrastructure_error",
                    observed_environment_success=success if candidate else None,
-                   errors=[] if candidate else ["Transient simulator startup failure"],
+                   errors=errors if errors is not None else ([] if candidate else ["Transient simulator startup failure"]),
                    evidence=dict(manifest=dict(path="evidence.json", sha256=batch.digest(evidence_raw)), local_complete=True))
     save(out / "outcome.json", outcome)
 
@@ -125,6 +126,7 @@ class ChildPool:
         self.pid = 700000
         monkeypatch.setattr(batch, "verify_imports", lambda plan, attempt: None)
         monkeypatch.setattr(batch, "gateway_health", lambda attempt: dict(admission_blocked=False))
+        monkeypatch.setattr(batch, "gpu_admission", lambda attempt: dict(free_mib=65536, exclusive=False))
         monkeypatch.setattr(batch, "process_identity", self.identity)
         monkeypatch.setattr(batch, "children", lambda pid: set())
         monkeypatch.setattr(batch.subprocess, "Popen", self.popen)
@@ -381,6 +383,60 @@ def test_recorded_budget_storage_stop_is_not_retried_after_gateway_recovers(make
     assert pool.episodes() == ["exec-0-a1"]
     assert checkpoint.state["events"][-1]["reason"] == reason
     assert checkpoint.state["events"][-1]["archive_count"] == 1
+
+
+@pytest.mark.parametrize("output,reason", [
+    ("GPU-test, 32767, Default\n", "hard_gpu_memory_stop"),
+    ("GPU-test, N/A, Default\n", "gpu_admission_unavailable"),
+    ("GPU-test, -1, Default\n", "gpu_admission_unavailable"),
+    ("", "gpu_admission_unavailable"),
+    ("GPU-a, 65536, Default\nGPU-b, 65536, Default\n", "gpu_admission_unavailable"),
+    ("GPU-test, 65536, Exclusive_Process\n", "gpu_compute_mode_unavailable"),
+])
+def test_unavailable_gpu_preserves_unclaimed_attempt(make_plan, checkpoint_factory, monkeypatch, output, reason):
+    _, plan = make_plan()
+    admit = batch.gpu_admission
+    pool = ChildPool(plan, monkeypatch)
+    monkeypatch.setattr(batch, "gpu_admission", admit)
+    monkeypatch.setattr(batch.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout=output, stderr=""))
+    checkpoint = checkpoint_factory(plan)
+    assert worker(plan, checkpoint).run() == 2
+    assert pool.episodes() == []
+    assert checkpoint.state["events"][-1]["reason"] == reason
+    assert checkpoint.state["attempts"]["exec-0-a1"]["phase"] == "planned"
+    assert not any(attempt.out.exists() for attempt in plan.attempts)
+
+
+def test_gpu_capacity_is_rechecked_between_episodes(make_plan, checkpoint_factory, monkeypatch):
+    _, plan = make_plan(count=2, attempts=1)
+    admit = batch.gpu_admission
+    pool = ChildPool(plan, monkeypatch)
+    monkeypatch.setattr(batch, "gpu_admission", admit)
+    observations = iter(("GPU-test, 32768, Default\n", "GPU-test, 23, Default\n"))
+    monkeypatch.setattr(batch.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout=next(observations), stderr=""))
+    checkpoint = checkpoint_factory(plan)
+    assert worker(plan, checkpoint).run() == 2
+    assert pool.episodes() == ["exec-0-a1"]
+    assert checkpoint.state["events"][-1]["reason"] == "hard_gpu_memory_stop"
+    assert checkpoint.state["attempts"]["exec-1-a1"]["phase"] == "planned"
+    assert not plan.attempts[1].out.exists()
+    assert checkpoint.state["events"][-1]["archive_count"] == 1
+
+
+def test_cuda_oom_is_archived_without_automatic_retry(make_plan, checkpoint_factory, monkeypatch):
+    _, plan = make_plan()
+    pool = ChildPool(plan, monkeypatch)
+    pool.outcomes["exec-0-a1"] = dict(
+        candidate=False, errors=["episode: OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB."])
+    checkpoint = checkpoint_factory(plan)
+    assert worker(plan, checkpoint).run() == 2
+    assert pool.episodes() == ["exec-0-a1"]
+    assert checkpoint.state["events"][-1]["reason"] == "hard_gpu_memory_stop"
+    assert checkpoint.state["events"][-1]["archive_count"] == 1
+    assert all(checkpoint.state["attempts"][attempt.execution_id]["phase"] == "planned"
+               for attempt in plan.attempts[1:])
 
 
 def test_budget_stop_after_last_candidate_blocks_completion_but_archives(make_plan, checkpoint_factory, monkeypatch):
