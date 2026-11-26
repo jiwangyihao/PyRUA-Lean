@@ -1,0 +1,120 @@
+{
+  "schema": "pyrualean-historical-admitted-stop-handoff-v1",
+  "scope": "Read-only verification of one pre-cutover seed-3 TypeScript episode; not a new experiment or a direct-DAG clean completion.",
+  "implementation_commit": "95b3e0210825c616316a3c0c314203b14e93d924",
+  "placement": "Controller-side coordinator/DSH, independent remote simulator on dag-gpu-9022; these are pre-cutover records, not direct-DAG trials.",
+  "episode": "admission-s3-c4313bbc-01-admission-reg-ts-s3",
+  "source_report": "round2-continuity.json",
+  "raw_root": "/var/tmp/pyrua-r2-evidence-vjdlsupw",
+  "raw_files": {
+    "joined_attempts": {
+      "path": "continuity-6db480a9/admission-s3-joined.json",
+      "sha256": "bf0f33e1e605392e67f51e334e74782d607d5fd3ca78a3f1f83680dcbf3c21a6"
+    },
+    "simulator_ledger": {
+      "path": "continuity-6db480a9/admission-s3-bridge.jsonl",
+      "sha256": "28164dbc2f975cb589e354a732396a11ea015b045fd26fa4d4208950cce63614"
+    },
+    "host_result": {
+      "path": "continuity-6db480a9/episodes/admission-s3/01-admission-reg-ts/episode/control/host-result.json",
+      "sha256": "cbdefe96d7f56f0fb70627d060f21af024a47dcf37f52af13354dd628b6aaea4"
+    },
+    "native_dsh_journal": {
+      "path": "continuity-6db480a9/episodes/admission-s3/01-admission-reg-ts/episode/control/dsh-home/sessions/--var-tmp-pyrua-r2-evidence-vjdlsupw-continuity-6db480a9-episodes-admission-s3-01-admission-reg-ts-episode-workspace--/pyrualean-ce8a65d4-8d91-440e-bbb1-cc653c27d0b5/session.v4.jsonl",
+      "sha256": "33257ae1450408391d99e382990192dbc0bcb0445ee2df287e20bf0570bf9e84"
+    }
+  },
+  "original_requirement": {
+    "document": "T1-T2-round2-fix-plan.md",
+    "line": 151,
+    "document_sha256": "d45caf0ce439758fca432fc483e6a78d2168262a1b14b4a63e92b5069b7d9d78",
+    "text": "实机机制验证（真实仿真 + 真实网关）：T1B 跑通至少 **≥ 1 次活体模型准入裁决（`actualJudgment=true`）且 ≥ 1 次活体预写候选被准入放行并真实执行**，且放行后主 Agent 状态连贯、无重复动作或协议损坏。"
+  },
+  "admission": {
+    "request_id": "b9fbe1fa-bf32-478c-8582-c9787c39001d",
+    "provider_request_status": "completed",
+    "model": "openai/gpt-6-luna-decisions",
+    "predicate_probability": 0.91,
+    "category": "admit_safe",
+    "actual_judgment": true,
+    "admitted": true,
+    "call_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+    "predecessor_call_id": "call_5892bad0fc8b4f6ba2901513837c0199|fc_019d928e165b2f5c016b079d501b9887d081496802d4b941c2",
+    "candidate_sha256": "1e7ac37fc364b275934019b6f4ef7969c458b7df8a1562b818c09e1f10b60323",
+    "prewrite_overlap_ms": 6099,
+    "fresh_predecessor_state": true
+  },
+  "simulator_actions": [
+    {
+      "root_call_id": "call_5892bad0fc8b4f6ba2901513837c0199|fc_019d928e165b2f5c016b079d501b9887d081496802d4b941c2",
+      "step": 1,
+      "name": "set_gripper",
+      "arguments": {
+        "gripper": -1.0,
+        "steps": 80
+      },
+      "measured_opening_m": 0.07988903819281022,
+      "error": null,
+      "begin": "continuity-6db480a9/admission-s3-bridge.jsonl:9",
+      "end": "continuity-6db480a9/admission-s3-bridge.jsonl:10"
+    },
+    {
+      "root_call_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+      "step": 2,
+      "name": "set_gripper",
+      "arguments": {
+        "gripper": 1.0,
+        "steps": 80
+      },
+      "measured_opening_m": 0.0009995529587593912,
+      "error": null,
+      "begin": "continuity-6db480a9/admission-s3-bridge.jsonl:15",
+      "end": "continuity-6db480a9/admission-s3-bridge.jsonl:16"
+    }
+  ],
+  "candidate_end": {
+    "canonical_tool_is_error": true,
+    "program_completed_normally": false,
+    "monitor": "Host fail-closed after the post-action monitor inference failed. This is not a positive model stop decision."
+  },
+  "handoff": {
+    "native_validator": "@deepseek-ai/dsh-session-persistence validateStoredEvents; @deepseek-ai/dsh-session Session.create(...).deriveMessages()",
+    "validation": {
+      "journal_version": 4,
+      "persisted_events": 65,
+      "validator_matches_host_events": true,
+      "projected_messages": 10,
+      "admission_notices": 1,
+      "candidate_text_and_output_unchanged": true,
+      "images_delivered": 2,
+      "candidate_tool_error": true,
+      "next_root_name": "run_code",
+      "next_root_id": "call_6d169f617f754f36b261b14df0274d6d|fc_0e86185a8ce14c81016b079d69a27c87d08c0bb5c8c4d408e4",
+      "next_nested_tools": [
+        "finish"
+      ],
+      "final_tool_status": "stuck",
+      "unpaired_followup": false
+    },
+    "event_seq": {
+      "predecessor_result": 36,
+      "model_grant": 41,
+      "candidate_start": 42,
+      "candidate_end": 51,
+      "committed_notice": 56,
+      "next_main_reply": 57,
+      "next_result": 62
+    },
+    "delivered_result_blocks_sha256": "3101aaedfed2b4f1b25a01719c87091a92a9229b2f8e580c6efb5a4621da771d",
+    "executor_result_blocks_sha256": "3101aaedfed2b4f1b25a01719c87091a92a9229b2f8e580c6efb5a4621da771d",
+    "digest_encoding": "SHA-256 of UTF-8 JSON with sorted keys, compact separators and unescaped Unicode",
+    "duplicate_physical_actions": 0,
+    "scope": "Exactly one independently joined candidate closure. The main agent acknowledged that effect, respected the stop, and made no further physical call."
+  },
+  "disposition": {
+    "written_t1_3_actual_action_and_coherent_handoff": "observed in this one historical episode",
+    "historical_clean_completion": false,
+    "current_direct_dag_clean_completion": "not demonstrated",
+    "current_ablation_authorized": false
+  }
+}
