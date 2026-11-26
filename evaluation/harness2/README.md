@@ -364,3 +364,88 @@ Archive the owned backend output directories and complete local traces, compute 
 `admission-replay-evidence.json` records Main's production admission replay against a real final-program snapshot with two PNG references and zero robot tool calls. It is a capability/contract check, **not** another efficacy episode. Its positive observation candidate and rejected premature-success candidate must not be pooled into the scored admission hit rate.
 
 The frozen TypeScript mechanism diagnostics exposed a child primitive-contract mismatch: forks saw raw Python-style signatures rather than the named-object registered-tool schemas. The maintained host corrected that contract only after the scored runs. Preserve the failed generated calls and identify the affected artifact stamp; do not credit the correction to earlier results or silently retry them.
+
+## T3 fixed-node benchmark selection and interface ablation
+
+T3 runs the complete harness and simulator on explicitly assigned nodes. The
+controller only forwards model traffic, collects evidence and computes statistics;
+`t3_prepare.py` and `t3_node_batch.py` do not invoke a scheduler, select GPUs or
+reserve resources. Shared-GPU utilization is not an exclusive-capacity test.
+
+Freeze the protocol and case manifests before execution. Preparation preserves
+manifest order and scientific budgets, excludes accepted/dispatched cases, and
+creates one to three distinct, explicitly authorized attempt identities per case.
+Confirmation manifests additionally require a bound benchmark-selection record.
+The input archive contains execution-scoped capabilities, never upstream keys or
+the controller signing key. Use a new private directory outside the source tree:
+
+```sh
+python evaluation/harness2/t3_prepare.py \
+  --manifest "$MANIFEST" --manifest-sha256 "$MANIFEST_SHA256" \
+  --template "$EPISODE_TEMPLATE" --placement "$EXPLICIT_PLACEMENT" \
+  --gateway-ready "$GATEWAY_READY" --accepted "$ACCEPTED_LEDGER" \
+  --case-ids "$CASE_IDS" --claimed "$PREVIOUSLY_DISPATCHED_CASE_IDS" \
+  --attempts 3 --out "$NEW_INPUT_DIRECTORY"
+```
+
+After transferring and validating those exact inputs, run on the selected node
+with the frozen source/coordinator `PYTHONPATH`:
+
+```sh
+python -B -m evaluation.harness2.t3_node_batch \
+  --plan "$NODE_PLAN" --checkpoint "$PRIVATE_CHECKPOINT" \
+  --archive-workers 1 --max-unarchived 2
+```
+
+Resume only with the identical plan/checkpoint. A claimed attempt is never
+launched twice. A successor attempt requires an infrastructure failure and proven
+stopped ownership; a valid environment failure is not retryable. Exhausting the
+listed attempts blocks the batch. Encrypted archiving is bounded and independent
+of the execution slot; unaccepted evidence is never deleted.
+
+### Candidate results are not scientific acceptance
+
+`T3_EXECUTION_TERMINAL`, `T3_ARCHIVE_READY` and `T3_BATCH_COMPLETE` are operational
+events, not score receipts. `t3_postflight.py` first verifies every indexed regular
+source file on the stopped node and exports original essential bytes:
+
+```sh
+python t3_postflight.py node-export --episode "$EPISODE" \
+  --archive-receipt "$NODE_ARCHIVE_RECEIPT" --output "$NODE_EXPORT"
+```
+
+Transfer the export and original archive receipt unchanged, then verify on the
+controller against the frozen implementation and all original gateway exchanges:
+
+```sh
+python evaluation/harness2/t3_postflight.py controller-credit \
+  --spec "$ORIGINAL_SPEC" --node-export "$LOCAL_NODE_EXPORT" \
+  --archive-receipt "$LOCAL_ARCHIVE_RECEIPT" --gateway-root "$GATEWAY_ROOT" \
+  --source-root "$FROZEN_SOURCE" --receipt "$NEW_VERIFICATION_RECEIPT" \
+  --outcome "$NEW_ACCEPTED_OUTCOME" --accepted "$ACCEPTED_LEDGER"
+```
+
+Credit is locked, immutable and idempotent for the same execution; a different
+valid attempt for an already accepted case is refused. Both valid successes and
+valid failures enter the ledger. Missing/ambiguous evidence stays unverified,
+never silently becomes a failed task or licenses model replay. The receipt
+distinguishes node-wide source verification plus controller essential-byte
+verification from actual full controller archive restoration. Only supplying
+`--controller-archive` together with `--keyring` performs that restoration.
+
+Keep infrastructure attempts and raw provider errors separately. Known request
+usage may be reported as an observed subtotal, but unknown requests are not free
+and a partial subtotal is not a complete episode cost. Analyze the full frozen
+denominator, not a favorable completed subset:
+
+```sh
+python evaluation/harness2/t3_analyze.py --manifest "$ANALYSIS_MANIFEST" \
+  --results "$NORMALIZED_OUTCOME_SNAPSHOT" --protocol "$FROZEN_PROTOCOL" \
+  --out "$NEW_REPORT_DIRECTORY" --seed 20261126 \
+  --bootstrap-samples 20000 --permutations 20000
+```
+
+Incomplete readouts retain missing-case bounds and cannot select a default PTC
+configuration. RoboDojo uses the frozen RGB adapter: depth and simulator-supplied
+camera matrices remain disabled; its documented `camera_meta` derives calibration
+from fixed camera parameters and robot state, not privileged depth observations.
