@@ -1,8 +1,10 @@
-"""Isolated, loopback-only RPent simulator bridge; no model credentials or VLA.
+"""Isolated, loopback-only RPent bridge; no provider credentials or ambient VLA opt-in.
 
 Run under the simulator's Python environment. The controller must reach this
 listener through an SSH local forward, never expose it on a public interface.
 Each start uses a new output directory and creates its own simulator process.
+Full primitives require operator-pinned --vla-model-path and --vla-manifest,
+matching explicit host negotiation, and the historical RLDX execution limits.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from rldx_policy import apply_profile, pinned_model, primitive_mode
 
 
 _SNAPSHOT_CAMERA = "agentview_right"
@@ -46,6 +50,9 @@ def json_value(value):
 class Simulator:
     def __init__(self, args):
         self.args = args
+        self.primitives = primitive_mode(getattr(args, "primitives", "no-vla"))
+        self.vla_model_path, self.rldx_profile = pinned_model(
+            self.primitives, getattr(args, "vla_model_path", None), getattr(args, "vla_manifest", None))
         self.lock = threading.RLock()
         self.toolkit = None
         self.daemons = []
@@ -161,15 +168,25 @@ class Simulator:
             self._snapshot_attempts.clear()
 
     def start(self, request):
+        if set(request) - {"op", "episode", "task", "suite", "seed", "max_env_steps",
+                           "stereo_observation", "primitives"}:
+            raise ValueError("Unexpected start fields; checkpoint and limits are operator-pinned")
+        if primitive_mode(request.get("primitives", "no-vla")) != self.primitives:
+            raise ValueError("Bridge primitives require matching explicit operator and host opt-in")
         stereo_observation = request.get("stereo_observation", False)
         if type(stereo_observation) is not bool:
             raise ValueError("stereo_observation must be a boolean")
-        from pyrualean.hosts.rpent_robocasa import Cell, boot, dump_card
         if self.toolkit is not None:
             raise RuntimeError("Close the owned episode before starting another")
         episode = request["episode"]
         if not isinstance(episode, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", episode):
             raise ValueError("Invalid episode identifier")
+        if self.rldx_profile is not None:
+            model_path, profile = pinned_model(self.primitives, self.args.vla_model_path, self.args.vla_manifest)
+            if model_path != self.vla_model_path or profile != self.rldx_profile:
+                raise ValueError("Pinned RLDX profile changed before simulator boot")
+            rldx_environment = apply_profile(profile)
+        from pyrualean.hosts.rpent_robocasa import Cell, boot, dump_card
         out = self.args.root / episode
         out.mkdir(mode=0o700)
         self.episode = episode
@@ -179,12 +196,16 @@ class Simulator:
         memory = out / "empty-memory"
         memory.mkdir(mode=0o700)
         (memory / "MEMORY.md").write_text("", encoding="utf-8")
-        self.event("boot_begin", cell=dataclasses.asdict(cell), no_vla=True,
+        self.event("boot_begin", cell=dataclasses.asdict(cell), no_vla=self.primitives == "no-vla",
+                   **({"rldx_profile": self.rldx_profile, "rldx_environment": rldx_environment}
+                      if self.rldx_profile is not None else {}),
                    host=os.uname().nodename, bridge_pid=os.getpid())
         started = time.monotonic()
         self.toolkit, self.daemons = boot(
-            cell, out, rpent_root=str(self.args.rpent), vla_enabled=False,
-            robocasa_assets_path=str(self.args.assets), memory_dir=str(memory))
+            cell, out, rpent_root=str(self.args.rpent), vla_enabled=self.primitives == "full",
+            robocasa_assets_path=str(self.args.assets), memory_dir=str(memory),
+            **({"env_only": False, "vla_model_path": str(self.vla_model_path)}
+               if self.rldx_profile is not None else {}))
         self.backend = __import__("pyrualean.hosts.common", fromlist=["RpentBackend"]).RpentBackend(self.toolkit)
         card = dataclasses.asdict(dump_card(self.toolkit, cell, out))
         images = {}
@@ -222,6 +243,9 @@ class Simulator:
                    image_hashes={name: value["sha256"] for name, value in images.items()})
         response = {"episode": episode, "card": card, "initial": initial, "pair_hash": pair_hash,
                     "boot_s": time.monotonic()-started}
+        if self.rldx_profile is not None:
+            response.update(primitives="full", no_vla=False, vla_enabled=True,
+                            rldx_profile=dict(self.rldx_profile))
         if stereo_observation:
             response["snapshot_cameras"] = [_SNAPSHOT_CAMERA]
         return response
@@ -258,8 +282,9 @@ class Simulator:
                 name = request["name"]
                 from pyrualean.robocasa import STATEFUL_TOOLS
                 allowed = set(STATEFUL_TOOLS) | {"view_env_state", "back_project_batch", "query_world_map"}
-                if name not in allowed or name in {"rldx_skill", "rldx_arm"}:
-                    raise ValueError("Tool is outside the no-VLA robot backend")
+                if name not in allowed or (self.primitives == "no-vla" and name in {"rldx_skill", "rldx_arm"}):
+                    label = "no-VLA" if self.primitives == "no-vla" else "full"
+                    raise ValueError(f"Tool is outside the {label} robot backend")
                 started = time.monotonic()
                 self.event("tool_begin", name=name, arguments=request["arguments"])
                 previous = None
@@ -320,6 +345,9 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--ready-file", type=Path, help="Exclusive owner-private receipt for a directly launched bridge")
+    parser.add_argument("--primitives", choices=("no-vla", "full"), default="no-vla")
+    parser.add_argument("--vla-model-path", type=Path, help="Operator-pinned installed RLDX checkpoint root")
+    parser.add_argument("--vla-manifest", type=Path, help="Existing node model-manifest.json binding that root")
     args = parser.parse_args()
     os.umask(0o077)
     args.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -369,6 +397,8 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     ready = {"event": "bridge_ready", "host": "127.0.0.1", "port": server.server_port,
              "root": str(args.root), "pid": os.getpid(), "node": os.uname().nodename, "gpu": args.gpu}
+    if sim.rldx_profile is not None:
+        ready.update(primitives="full", no_vla=False, vla_enabled=True, rldx_profile=sim.rldx_profile)
     if args.ready_file is not None:
         with args.ready_file.open("x", encoding="utf-8") as stream:
             print(json.dumps(ready), file=stream)

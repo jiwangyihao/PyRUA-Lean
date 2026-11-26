@@ -11,6 +11,8 @@ bounded by the configured prewriter lifetime. The host explicitly publishes
 DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS only for admission; ambient values are ignored.
 Admission-only --stereo-observation negotiates one additional recorded native
 camera for System-1 snapshots; the task card and main-model prompt stay unchanged.
+Full RLDX primitives require --primitives full and an operator-pinned full bridge;
+the bridge's validated checkpoint manifest and execution limits enter host records.
 """
 from __future__ import annotations
 
@@ -31,6 +33,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
+
+from rldx_policy import negotiated_profile, primitive_mode
 
 
 CANDIDATE_WAIT_DEFAULT_MS = 2000
@@ -57,6 +61,8 @@ class RemoteBackend:
         self.authorization = "Bearer " + token
         self.opener = build_opener(ProxyHandler({}))
         self.snapshot_cameras = ()
+        self.primitives = "no-vla"
+        self.rldx_profile = None
 
     def rpc(self, op, **values):
         body = json.dumps({"op": op, "episode": self.episode, **values}).encode()
@@ -78,6 +84,8 @@ class RemoteBackend:
         return value["value"]
 
     def execute_tool(self, name, input_dict):
+        if self.primitives == "no-vla" and name in {"rldx_skill", "rldx_arm"}:
+            raise ValueError("Tool is outside the no-VLA robot backend")
         return self.rpc("execute", name=name, arguments=input_dict)
 
     def solved(self):
@@ -179,9 +187,12 @@ def interface_tools(surface):
     return tools
 
 
-def prompt_for(card, surface, variant, extra):
+def prompt_for(card, surface, variant, extra, primitives="no-vla"):
     from pyrualean.prompt import knowledge_text
     language = "Python" if variant == "reg-py-json" else "TypeScript"
+    primitives = primitive_mode(primitives)
+    vla = ("No VLA is available. " if primitives == "no-vla" else
+           "The frozen RLDX-1 VLA is available through the documented primitives. ")
     return "\n\n".join([
         "# Native programmatic robot control\n"
         f"Solve the benchmark task using a fresh {language} async-function body in run_code. "
@@ -191,13 +202,13 @@ def prompt_for(card, surface, variant, extra):
         "published repository functions, when available, follow the runtime's reuse contract. "
         "Print or return useful results. "
         "Call tools.show({\"camera\": \"agentview\"}) and tools.show({\"camera\": \"wrist\"}) "
-        "when visual feedback is needed; images arrive only at program end. No VLA is available. "
+        "when visual feedback is needed; images arrive only at program end. " + vla +
         "Only the environment's success flag establishes task success. End with "
         "await tools.finish({\"status\": \"success\" or \"failure\" or \"stuck\", \"summary\": ...}); "
         "use syntax appropriate to the selected language. Never infer success from appearance alone. "
         "Use only the documented robot API for actions, no networking, shell, or simulator internals.",
         "# API reference\n" + surface.metadata["surface_manifest"]["api_reference"],
-        knowledge_text("robocasa", primitives="no-vla"), card.render(), extra,
+        knowledge_text("robocasa", primitives=primitives), card.render(), extra,
     ])
 
 
@@ -229,6 +240,7 @@ def run(args):
     for value in (args.max_turns, args.max_executions):
         if type(value) is not int or value <= 0:
             raise ValueError("Call limits must be positive integers")
+    primitives = primitive_mode(getattr(args, "primitives", "no-vla"))
 
     from pyrualean.robocasa import RobocasaRobot
     from pyrualean.prompt import TaskCard
@@ -249,7 +261,7 @@ def run(args):
     started = time.monotonic()
     record = dict(schema="pyrualean-harness2-episode-v1", episode=args.episode,
                   arm=args.arm, variant=args.variant, task=args.task, seed=args.seed,
-                  suite="target", no_vla=True, status="starting", success=None,
+                  suite="target", no_vla=primitives == "no-vla", status="starting", success=None,
                   success_source="simulator_predicate", errors=[], boot_s=None)
     record["limits"] = dict(max_turns=args.max_turns, max_executions=args.max_executions)
     record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
@@ -310,8 +322,15 @@ def run(args):
                               if patch.parent.name in {"dsh-pyrualean", "dsh-code-evolution", "dsh-ptc-system1"}
                               else patch for patch in args.patch]
                 save(controls / "runtime-selection.json", selected)
+        start_options = {"stereo_observation": True} if stereo else {}
+        if primitives == "full":
+            start_options["primitives"] = primitives
         initial = backend.rpc("start", task=args.task, suite="target", seed=args.seed,
-                              max_env_steps=args.max_env_steps, **({"stereo_observation": True} if stereo else {}))
+                              max_env_steps=args.max_env_steps, **start_options)
+        profile = negotiated_profile(initial, primitives)
+        backend.primitives, backend.rldx_profile = primitives, profile
+        if profile is not None:
+            record["rldx_profile"] = profile
         snapshot_cameras = ["agentview_right"] if stereo else []
         if initial.get("snapshot_cameras", []) != snapshot_cameras:
             raise ValueError("Bridge snapshot camera negotiation mismatch")
@@ -328,11 +347,13 @@ def run(args):
             image_blocks.append(image)
         card_data["images"] = image_paths
         card = TaskCard(**card_data)
-        robo = RobocasaRobot(backend, primitives="no-vla")
+        robo = RobocasaRobot(backend, primitives=primitives)
         robo.state()
-        surface = SdkPtcSurface(robo, out, "no-vla", args.episode, args.max_executions)
+        surface = SdkPtcSurface(robo, out, primitives, args.episode, args.max_executions)
         manifest = surface.metadata["surface_manifest"]
         manifest["interface"] = dict(name="registered", data_mode="json", tools=interface_tools(surface))
+        if profile is not None:
+            manifest["rldx_profile"] = profile
         surface._metadata = dict(protocol=manifest["protocol"], surface_manifest=manifest,
                                  surface_digest=hashlib.sha256(canonical_json(manifest).encode()).hexdigest())
         capability, control_token, robot_token = (secrets.token_urlsafe(32) for _ in range(3))
@@ -364,14 +385,16 @@ def run(args):
         threading.Thread(target=clock.serve_forever, daemon=True).start()
         ready = dict(schema="pyrualean-dsh-ready-v2", mode="ptc", episode_id=args.episode,
                      mcp_url=mcp_url, **{key: surface.metadata[key] for key in ("surface_manifest", "surface_digest")},
-                     prompt=prompt_for(card, surface, args.variant, args.extra_prompt), images=image_blocks,
+                     prompt=prompt_for(card, surface, args.variant, args.extra_prompt, primitives), images=image_blocks,
                      deadline_ms=deadline, absolute_deadline_ms=deadline,
                      policy_clock_url=f"http://127.0.0.1:{clock.server_port}/v1/policy-clock",
                      capability_env="ATOMIC_RELAY_CAPABILITY", host_control_socket=address,
                      host_control_token_env="PYRUALEAN_HOST_CONTROL_TOKEN",
                      max_turns=args.max_turns, max_executions=args.max_executions,
-                     vla_enabled=False,
+                     vla_enabled=primitives == "full",
                      out_dir=str(controls), workspace=str(workspace))
+        if profile is not None:
+            ready["rldx_profile"] = profile
         save(controls / "ready.json", ready)
         token = Path(gateway["token_file"]).read_text().strip()
         env = {key: value for key, value in os.environ.items()
@@ -388,6 +411,8 @@ def run(args):
         if "main_reasoning_effort" in gateway:
             env.update(PYRUALEAN_MODEL_REASONING_EFFORT=effort,
                        DSH_CODE_EVOLUTION_SUBAGENT_REASONING=effort)
+        if args.evolution != "none" and gateway.get("code_evolution_low") is True:
+            env["PYRUALEAN_CODE_EVOLUTION_LOW"] = "1"
         if decisions:
             env.update(DSH_PTC_SYSTEM1_BACKEND='openai-decisions', PYRUALEAN_DECISIONS_URL=gateway['decisions_url'])
         env.update(DSH_PTC_SYSTEM1_PROVIDER="omp-codex",
@@ -427,6 +452,7 @@ def run(args):
         save(out / "command.json", {"argv": command, "cwd": str(workspace),
                                     "environment_keys": sorted(env), "model": model,
                                     "main_reasoning_effort": effort,
+                                    **({"rldx_profile": profile} if profile is not None else {}),
                                     **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {}),
                                     **({"prewrite_timeout_ms": prewrite_timeout} if prewrite_timeout is not None else {}),
                                     **({"admission_evaluate_timeout_ms": evaluate_timeout} if evaluate_timeout is not None else {}),
@@ -522,6 +548,8 @@ def main(argv=None):
     parser.add_argument("--stereo-observation", action="store_true",
                         help="Admission only: add a negotiated same-step native right camera to System-1 observations")
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
+    parser.add_argument("--primitives", choices=("no-vla", "full"), default="no-vla",
+                        help="Full requires a bridge explicitly pinned to the RLDX checkpoint manifest")
     parser.add_argument("--code-repo", type=Path)
     parser.add_argument("--task", default="PrepareCoffee")
     parser.add_argument("--seed", type=int, default=0)

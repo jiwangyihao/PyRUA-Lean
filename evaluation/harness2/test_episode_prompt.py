@@ -108,6 +108,7 @@ def episode_launch(tmp_path, monkeypatch):
 
     class Surface:
         def __init__(self, *args):
+            captured['surface_primitives'] = args[2]
             self._metadata = {"surface_manifest": {"protocol": "offline-test"}}
             self.executions_used = 0
             self.calls = 0
@@ -125,8 +126,12 @@ def episode_launch(tmp_path, monkeypatch):
     backend = episode.RemoteBackend("http://127.0.0.1:1", "offline-episode", "offline-test-capability")
     monkeypatch.setattr(backend, "rpc", rpc)
     monkeypatch.setattr(episode, "RemoteBackend", lambda *args: backend)
+    def robot(*args, **kwargs):
+        captured['robot_primitives'] = kwargs['primitives']
+        return SimpleNamespace(state=lambda: None)
+
     monkeypatch.setitem(sys.modules, "pyrualean.robocasa", SimpleNamespace(
-        RobocasaRobot=lambda *args, **kwargs: SimpleNamespace(state=lambda: None)))
+        RobocasaRobot=robot))
     monkeypatch.setitem(sys.modules, "pyrualean.prompt", SimpleNamespace(TaskCard=lambda **kwargs: SimpleNamespace()))
     monkeypatch.setitem(sys.modules, "pyrualean.sdk_ptc_surface", SimpleNamespace(
         SdkPtcSurface=Surface, HostControlServer=lambda *args: SimpleNamespace(
@@ -142,6 +147,7 @@ def episode_launch(tmp_path, monkeypatch):
     monkeypatch.setenv("DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS", "14999")
     monkeypatch.setenv("DSH_PTC_SYSTEM1_STEREO_OBSERVATION", "1")
     monkeypatch.setenv("UNRELATED_ENV_MUST_NOT_LEAK", "not-for-child")
+    monkeypatch.setenv("PYRUALEAN_CODE_EVOLUTION_LOW", "1")
 
     def popen(command, **kwargs):
         captured.update(argv=command, environment=kwargs["env"],
@@ -515,3 +521,130 @@ def test_matrix_invalid_call_limits_do_not_create_or_dispatch_a_wave(tmp_path, m
         matrix.main()
     assert error.value.code == 2
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize('evolution', ['none', 'full', 'streaming'])
+@pytest.mark.parametrize('enabled', [None, False, True, 1, 'true'])
+def test_episode_forwards_low_only_for_explicit_enabled_code_evolution(episode_launch, evolution, enabled):
+    launch = episode_launch
+    launch.args.evolution = evolution
+    gateway = json.loads(launch.args.gateway_ready.read_bytes())
+    if enabled is not None:
+        gateway['code_evolution_low'] = enabled
+    gateway['main_reasoning_effort'] = 'high'
+    launch.args.gateway_ready.write_text(json.dumps(gateway))
+    assert episode.run(launch.args) == 0
+    env = launch.captured['environment']
+    assert env['PYRUALEAN_MODEL_REASONING_EFFORT'] == 'high'
+    assert env['DSH_PTC_SYSTEM1_REASONING'] == 'high'
+    assert env['DSH_CODE_EVOLUTION_SUBAGENT_REASONING'] == 'high'
+    if enabled is True and evolution != 'none':
+        assert env['PYRUALEAN_CODE_EVOLUTION_LOW'] == '1'
+        assert 'PYRUALEAN_CODE_EVOLUTION_LOW' in launch.captured['provenance']['environment_keys']
+    else:
+        assert 'PYRUALEAN_CODE_EVOLUTION_LOW' not in env
+
+
+def _full_reply():
+    return dict(primitives='full', no_vla=False, vla_enabled=True,
+                rldx_profile=dict(model_manifest_sha256='a' * 64, max_chunks=40,
+                                  action_steps_per_chunk=8, settle_patience=999))
+
+
+@pytest.mark.parametrize('variant', ['reg-ts', 'reg-py-json'])
+def test_episode_full_negotiation_binds_every_host_surface(episode_launch, variant):
+    launch = episode_launch
+    launch.args.primitives, launch.args.variant = 'full', variant
+    reply = _full_reply()
+    launch.initial.update(reply)
+    assert episode.run(launch.args) == 0
+    assert launch.calls == [('start', {'task': 'PrepareCoffee', 'suite': 'target', 'seed': 1,
+                                       'max_env_steps': 1200, 'primitives': 'full'}),
+                            ('status', {}), ('close', {})]
+    assert launch.backend.primitives == 'full'
+    assert launch.backend.rldx_profile == reply['rldx_profile']
+    assert launch.captured['robot_primitives'] == launch.captured['surface_primitives'] == 'full'
+    record = json.loads((launch.args.out / 'episode.json').read_text())
+    ready = json.loads((launch.args.out / 'control/ready.json').read_text())
+    assert record['no_vla'] is False and ready['vla_enabled'] is True
+    for value in (record, ready, ready['surface_manifest'], launch.captured['provenance']):
+        assert value['rldx_profile'] == reply['rldx_profile']
+
+
+@pytest.mark.parametrize('change', ['legacy', 'mode', 'enabled', 'no_vla', 'missing_profile', 'limits'])
+def test_episode_refuses_full_bridge_mismatch_before_robot_or_host(episode_launch, change):
+    launch = episode_launch
+    launch.args.primitives = 'full'
+    reply = _full_reply()
+    if change == 'legacy':
+        reply = {}
+    elif change == 'mode':
+        reply['primitives'] = 'no-vla'
+    elif change == 'enabled':
+        reply['vla_enabled'] = False
+    elif change == 'no_vla':
+        reply['no_vla'] = True
+    elif change == 'missing_profile':
+        del reply['rldx_profile']
+    else:
+        reply['rldx_profile']['max_chunks'] = 70
+    launch.initial.update(reply)
+    assert episode.run(launch.args) == 1
+    assert [method for method, _ in launch.calls] == ['start', 'close']
+    assert 'robot_primitives' not in launch.captured and 'argv' not in launch.captured
+    assert launch.backend.primitives == 'no-vla'
+    assert not (launch.args.out / 'control/ready.json').exists()
+
+
+@pytest.mark.parametrize('field', ['primitives', 'no_vla', 'vla_enabled', 'rldx_profile'])
+def test_episode_default_rejects_unsolicited_full_capability(episode_launch, field):
+    launch = episode_launch
+    launch.initial[field] = _full_reply()[field]
+    assert episode.run(launch.args) == 1
+    assert 'primitives' not in launch.calls[0][1]
+    assert 'robot_primitives' not in launch.captured and 'argv' not in launch.captured
+
+
+@pytest.mark.parametrize('primitives', ['no-vla', 'full'])
+def test_prompt_uses_selected_knowledge_without_false_no_vla_claim(monkeypatch, primitives):
+    from pyrualean import prompt as native_prompt
+
+    seen = []
+    def knowledge(robot, *, primitives):
+        seen.append((robot, primitives))
+        return 'selected native knowledge'
+    monkeypatch.setattr(native_prompt, 'knowledge_text', knowledge)
+    card = SimpleNamespace(render=lambda: 'benchmark predicate is authoritative')
+    surface = SimpleNamespace(metadata={'surface_manifest': {'api_reference': 'documented API'}})
+    text = prompt_for(card, surface, 'reg-ts', '', primitives)
+    assert seen == [('robocasa', primitives)]
+    assert ('No VLA is available.' in text) == (primitives == 'no-vla')
+    assert ('frozen RLDX-1 VLA is available' in text) == (primitives == 'full')
+    assert "Only the environment's success flag establishes task success" in text
+
+
+@pytest.mark.parametrize('primitives', [None, 'no-vla', 'full'])
+def test_episode_cli_primitives_are_explicit(tmp_path, monkeypatch, primitives):
+    seen = []
+    monkeypatch.setattr(episode, 'run', lambda args: seen.append(args.primitives) or 0)
+    argv = ['--simulator-url', 'http://127.0.0.1:1', '--episode', 'test', '--arm', 'test', '--variant', 'reg-ts']
+    for name in ('bridge-token-file', 'gateway-ready', 'launch', 'node', 'out'):
+        argv.extend(['--' + name, str(tmp_path / name)])
+    if primitives is not None:
+        argv.extend(['--primitives', primitives])
+    with pytest.raises(SystemExit) as error:
+        episode.main(argv)
+    assert error.value.code == 0 and seen == [primitives or 'no-vla']
+
+
+@pytest.mark.parametrize('name', ['rldx_skill', 'rldx_arm'])
+def test_remote_backend_refuses_full_names_without_negotiation(name):
+    backend = episode.RemoteBackend('http://127.0.0.1:1', 'offline', 'unused')
+    calls = []
+    backend.rpc = lambda *args, **kwargs: calls.append((args, kwargs)) or {'step': 1}
+    with pytest.raises(ValueError, match='no-VLA'):
+        backend.execute_tool(name, {})
+    assert calls == []
+    backend.primitives = 'full'
+    assert backend.execute_tool(name, {}) == {'step': 1}
+    assert calls == [(('execute',), {'name': name, 'arguments': {}})]

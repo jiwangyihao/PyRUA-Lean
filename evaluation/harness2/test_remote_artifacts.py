@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 import json
+import os
 import threading
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ import pytest
 from episode import RemoteBackend
 from remote_bridge import Simulator
 from pyrualean.robocasa import RobocasaRobot
+from test_rldx_policy import pinned_checkpoint
 
 
 def test_success_criteria_reads_session_file_without_redirecting_step_reads(tmp_path):
@@ -103,15 +105,25 @@ class _NativeToolkit:
 
 
 @pytest.fixture
-def native_bridge(tmp_path, monkeypatch):
+def native_bridge(tmp_path, monkeypatch, request):
     from pyrualean.hosts import rpent_robocasa
 
     native = _NativeToolkit()
-    bridge = Simulator(SimpleNamespace(root=tmp_path, gpu=0, rpent=tmp_path, assets=tmp_path))
+    mode = getattr(request, 'param', 'no-vla')
+    args = SimpleNamespace(root=tmp_path, gpu=0, rpent=tmp_path, assets=tmp_path, primitives=mode)
+    if mode == 'full':
+        checkpoint = request.getfixturevalue('pinned_checkpoint')
+        args.vla_model_path, args.vla_manifest = checkpoint.root, checkpoint.manifest
+        for key in ('RLDX_MAX_CHUNKS', 'RLDX_ACTION_STEPS_PER_CHUNK', 'RLDX_SETTLE_PATIENCE'):
+            monkeypatch.setenv(key, '1')
+    bridge = Simulator(args)
     native.bridge = bridge
 
     def boot(cell, out, **options):
-        assert options['vla_enabled'] is False
+        assert options['vla_enabled'] is (mode == 'full')
+        native.boot_options = options
+        native.boot_environment = {key: os.environ.get(key)
+                                   for key in ('RLDX_MAX_CHUNKS', 'RLDX_ACTION_STEPS_PER_CHUNK', 'RLDX_SETTLE_PATIENCE')}
         native.boots += 1
         native.out = out
         return native, [native]
@@ -415,3 +427,98 @@ def test_private_store_collision_is_audited_and_refuses_boot(native_bridge):
     assert native.closed == native.stopped == 1 and not native.render_calls
     event, = _capture_events(bridge)
     assert event['event'] == 'snapshot_image_error' and event['error'] == 'FileExistsError'
+
+
+@pytest.mark.parametrize('native_bridge', ['full'], indirect=True)
+def test_full_bridge_requires_matching_host_opt_in_and_pins_native_boot(native_bridge, pinned_checkpoint):
+    bridge, native = native_bridge
+    response = _start(bridge, primitives='full')
+    assert response['primitives'] == 'full' and response['no_vla'] is False and response['vla_enabled'] is True
+    assert response['rldx_profile'] == pinned_checkpoint.profile
+    assert native.boot_options['vla_enabled'] is True and native.boot_options['env_only'] is False
+    assert native.boot_options['vla_model_path'] == str(pinned_checkpoint.root)
+    environment = {'RLDX_MAX_CHUNKS': '40', 'RLDX_ACTION_STEPS_PER_CHUNK': '8', 'RLDX_SETTLE_PATIENCE': '999'}
+    assert native.boot_environment == environment
+    boot = next(json.loads(row) for row in bridge.audit.read_text().splitlines()
+                if json.loads(row)['event'] == 'boot_begin')
+    assert boot['no_vla'] is False and boot['rldx_profile'] == pinned_checkpoint.profile
+    assert boot['rldx_environment'] == environment
+    for name in ('rldx_skill', 'rldx_arm'):
+        assert bridge.dispatch(dict(op='execute', episode='fixture', name=name, arguments={})) == native.results[-1]
+    assert native.actions == 2 and native.boots == 1
+    assert native.meta_calls == native.render_calls == []
+    assert 'snapshot_cameras' not in response
+
+
+@pytest.mark.parametrize('native_bridge', ['full'], indirect=True)
+@pytest.mark.parametrize('options', [{}, {'primitives': 'no-vla'}])
+def test_full_bridge_refuses_missing_host_opt_in_before_boot(native_bridge, options):
+    bridge, native = native_bridge
+    with pytest.raises(ValueError, match='matching explicit'):
+        _start(bridge, **options)
+    assert native.boots == native.actions == 0
+    assert list(bridge.args.root.iterdir()) == []
+
+
+def test_default_bridge_refuses_full_request_even_with_ambient_model(native_bridge, monkeypatch):
+    bridge, native = native_bridge
+    monkeypatch.setenv('RLDX_MODEL_PATH', '/ambient-path-does-not-opt-in')
+    with pytest.raises(ValueError, match='matching explicit'):
+        _start(bridge, primitives='full')
+    assert native.boots == 0 and list(bridge.args.root.iterdir()) == []
+
+
+@pytest.mark.parametrize('name', ['rldx_skill', 'rldx_arm'])
+def test_default_bridge_refuses_full_tool_names_without_actuation(native_bridge, name):
+    bridge, native = native_bridge
+    response = _start(bridge)
+    assert not {'primitives', 'no_vla', 'vla_enabled', 'rldx_profile'} & response.keys()
+    with pytest.raises(ValueError, match='no-VLA'):
+        bridge.dispatch(dict(op='execute', episode='fixture', name=name, arguments={}))
+    assert native.actions == 0 and native.boot_options['vla_enabled'] is False
+    assert 'vla_model_path' not in native.boot_options and 'env_only' not in native.boot_options
+
+
+@pytest.mark.parametrize('native_bridge', ['full'], indirect=True)
+@pytest.mark.parametrize('field', ['vla_model_path', 'vla_manifest', 'vla_endpoint', 'rldx_profile',
+                                  'RLDX_MAX_CHUNKS', 'env_only'])
+def test_bridge_rpc_cannot_select_model_endpoint_manifest_or_limits(native_bridge, field):
+    bridge, native = native_bridge
+    with pytest.raises(ValueError, match='operator-pinned'):
+        _start(bridge, primitives='full', **{field: 'untrusted-rpc-value'})
+    assert native.boots == native.actions == 0 and list(bridge.args.root.iterdir()) == []
+
+
+@pytest.mark.parametrize('native_bridge', ['full'], indirect=True)
+@pytest.mark.parametrize('change', ['manifest', 'installed_file'])
+def test_bridge_revalidates_pinned_installation_immediately_before_boot(native_bridge, pinned_checkpoint, change):
+    bridge, native = native_bridge
+    if change == 'manifest':
+        pinned_checkpoint.manifest.write_text(json.dumps(pinned_checkpoint.records, indent=2))
+    else:
+        (pinned_checkpoint.root / 'model-00001-of-00001.safetensors').write_bytes(b'truncated')
+    with pytest.raises(ValueError):
+        _start(bridge, primitives='full')
+    assert native.boots == native.actions == 0 and list(bridge.args.root.iterdir()) == []
+
+
+@pytest.mark.parametrize('options', [dict(primitives='full'), dict(primitives='no-vla', vla_model_path='model')])
+def test_bridge_rejects_incomplete_operator_pinning_at_initialization(tmp_path, options):
+    with pytest.raises(ValueError):
+        Simulator(SimpleNamespace(root=tmp_path, **options))
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('primitives', ['no-vla', 'full'])
+def test_native_robot_and_sdk_surface_expose_only_selected_primitives(tmp_path, primitives):
+    from episode import interface_tools
+    from pyrualean.sdk_ptc_surface import SdkPtcSurface
+
+    robot = RobocasaRobot(SimpleNamespace(), primitives=primitives)
+    surface = SdkPtcSurface(robot, tmp_path, primitives, 'offline-primitive-surface')
+    names = {tool['name'] for tool in interface_tools(surface)}
+    if primitives == 'full':
+        assert {'rldx_skill', 'rldx_arm'} <= names
+    else:
+        assert not {'rldx_skill', 'rldx_arm'} & names
+    assert 'move_to' in names and 'show' in names
