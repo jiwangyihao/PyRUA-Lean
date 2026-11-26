@@ -13,6 +13,8 @@ Admission-only --stereo-observation negotiates one additional recorded native
 camera for System-1 snapshots; the task card and main-model prompt stay unchanged.
 Full RLDX primitives require --primitives full and an operator-pinned full bridge;
 the bridge's validated checkpoint manifest and execution limits enter host records.
+LIBERO recording is an explicit full-primitives opt-in with its native suite and
+integer task, paired Pi0.5/SAM3 profile, and no System-1/stereo support.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import shutil
 import subprocess
 import threading
@@ -35,6 +38,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 
 from rldx_policy import negotiated_profile, primitive_mode
+from libero_policy import validate_libero_profile
 
 
 CANDIDATE_WAIT_DEFAULT_MS = 2000
@@ -63,6 +67,8 @@ class RemoteBackend:
         self.snapshot_cameras = ()
         self.primitives = "no-vla"
         self.rldx_profile = None
+        self.robot = "robocasa"
+        self.pi05_profile = None
 
     def rpc(self, op, **values):
         body = json.dumps({"op": op, "episode": self.episode, **values}).encode()
@@ -84,8 +90,11 @@ class RemoteBackend:
         return value["value"]
 
     def execute_tool(self, name, input_dict):
-        if self.primitives == "no-vla" and name in {"rldx_skill", "rldx_arm"}:
+        if self.primitives == "no-vla" and name in {"rldx_skill", "rldx_arm", "pi0_pick", "pi0_doubled"}:
             raise ValueError("Tool is outside the no-VLA robot backend")
+        if ((self.robot == "libero" and name in {"rldx_skill", "rldx_arm"})
+                or (self.robot == "robocasa" and name in {"pi0_pick", "pi0_doubled", "segment"})):
+            raise ValueError("Tool is outside the selected robot backend")
         return self.rpc("execute", name=name, arguments=input_dict)
 
     def solved(self):
@@ -187,11 +196,15 @@ def interface_tools(surface):
     return tools
 
 
-def prompt_for(card, surface, variant, extra, primitives="no-vla"):
+def prompt_for(card, surface, variant, extra, primitives="no-vla", robot="robocasa"):
     from pyrualean.prompt import knowledge_text
     language = "Python" if variant == "reg-py-json" else "TypeScript"
     primitives = primitive_mode(primitives)
+    if robot not in ("robocasa", "libero"):
+        raise ValueError("Unsupported recording robot")
     vla = ("No VLA is available. " if primitives == "no-vla" else
+           "The frozen Pi0.5 VLA and SAM3 segmentation are available through the documented primitives. "
+           if robot == "libero" else
            "The frozen RLDX-1 VLA is available through the documented primitives. ")
     return "\n\n".join([
         "# Native programmatic robot control\n"
@@ -208,7 +221,7 @@ def prompt_for(card, surface, variant, extra, primitives="no-vla"):
         "use syntax appropriate to the selected language. Never infer success from appearance alone. "
         "Use only the documented robot API for actions, no networking, shell, or simulator internals.",
         "# API reference\n" + surface.metadata["surface_manifest"]["api_reference"],
-        knowledge_text("robocasa", primitives=primitives), card.render(), extra,
+        knowledge_text(robot, primitives=primitives), card.render(), extra,
     ])
 
 
@@ -216,6 +229,75 @@ def save(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
         stream.write("\n")
+
+
+def _capture_selection(args):
+    robot, suite, task = getattr(args, "robot", "robocasa"), getattr(args, "suite", "target"), args.task
+    if robot not in ("robocasa", "libero"):
+        raise ValueError("Unsupported recording robot")
+    if robot == "libero":
+        if getattr(args, "monitor", "none") != "none" or getattr(args, "stereo_observation", False):
+            raise ValueError("LIBERO recording does not support stereo/System-1 observations")
+        if primitive_mode(getattr(args, "primitives", "no-vla")) != "full":
+            raise ValueError("LIBERO recording requires --primitives full")
+        if isinstance(task, str) and re.fullmatch(r"0|[1-9][0-9]*", task):
+            task = int(task)
+        if not isinstance(suite, str) or not suite.startswith("libero_") or type(task) is not int or task < 0:
+            raise ValueError("LIBERO recording requires a native --suite and integer --task")
+    elif (not isinstance(task, str) or not task or not isinstance(suite, str)
+          or not suite or suite.startswith("libero_")):
+        raise ValueError("RoboCasa recording requires a named task and RoboCasa suite")
+    return robot, suite, task
+
+
+def _capture_profile(initial, robot, suite, task, seed, primitives):
+    if not isinstance(initial, dict) or initial.get("robot", "robocasa") != robot:
+        raise ValueError("Bridge robot negotiation mismatch")
+    card = initial.get("card")
+    if isinstance(card, dict) and "robot" in card and card["robot"] != robot:
+        raise ValueError("Bridge task card robot negotiation mismatch")
+    for field, expected in (("suite", suite), ("task", task), ("seed", seed)):
+        if (robot == "libero" or field in initial) and (
+                type(initial.get(field)) is not type(expected) or initial[field] != expected):
+            raise ValueError("Bridge benchmark identity mismatch")
+    if robot == "robocasa":
+        if "pi05_profile" in initial or "policy_environment" in initial:
+            raise ValueError("Bridge returned an unsolicited Pi0.5 profile")
+        return negotiated_profile(initial, primitives)
+    if (primitives != "full" or initial.get("primitives") != "full"
+            or initial.get("no_vla") is not False or initial.get("vla_enabled") is not True
+            or "rldx_profile" in initial or "rldx_environment" in initial):
+        raise ValueError("Bridge did not agree to exclusive LIBERO full primitives")
+    if (not isinstance(card, dict) or card.get("robot") != "libero"
+            or any(type(card.get(key)) is not type(value) or card[key] != value
+                   for key, value in (("suite", suite), ("task", task), ("seed", seed)))):
+        raise ValueError("Bridge task card differs from the selected LIBERO benchmark")
+    environment = initial.get("policy_environment")
+    if (not isinstance(environment, dict) or set(environment) != {"PI05_CHECKPOINT_PATH", "SAM3_CHECKPOINT_PATH"}
+            or any(not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts
+                   for path in environment.values())
+            or Path(environment["SAM3_CHECKPOINT_PATH"]).name != "sam3.pt"):
+        raise ValueError("Bridge lacks manifest-derived Pi0.5/SAM3 policy environment")
+    return validate_libero_profile(initial.get("pi05_profile"))
+
+
+def _environment_status(value, *, closing=False):
+    allowed = {"success", "env_steps", "cleanup_errors"} if closing else {"success", "env_steps"}
+    if (not isinstance(value, dict) or set(value) - allowed
+            or type(value.get("success")) is not bool):
+        raise ValueError("Bridge status must contain only native success and environment-step evidence")
+    steps = value.get("env_steps")
+    if steps is not None and (type(steps) is not int or steps < 0):
+        raise ValueError("Bridge status environment steps must be a nonnegative integer or null")
+    if "cleanup_errors" in value and (not isinstance(value["cleanup_errors"], list)
+            or any(not isinstance(error, str) for error in value["cleanup_errors"])):
+        raise ValueError("Bridge close status cleanup errors must be a list of strings")
+    result = {"success": value["success"]}
+    if "env_steps" in value:
+        result["env_steps"] = steps
+    if closing and "cleanup_errors" in value:
+        result["cleanup_errors"] = list(value["cleanup_errors"])
+    return result
 
 
 def run(args):
@@ -241,8 +323,12 @@ def run(args):
         if type(value) is not int or value <= 0:
             raise ValueError("Call limits must be positive integers")
     primitives = primitive_mode(getattr(args, "primitives", "no-vla"))
+    robot, suite, task = _capture_selection(args)
 
-    from pyrualean.robocasa import RobocasaRobot
+    if robot == "libero":
+        from pyrualean.libero import LiberoRobot as Robot
+    else:
+        from pyrualean.robocasa import RobocasaRobot as Robot
     from pyrualean.prompt import TaskCard
     from pyrualean.sdk_ptc_surface import SdkPtcSurface, HostControlServer
     from pyrualean.mcp_server import ArmMcpServer
@@ -260,8 +346,8 @@ def run(args):
                             args.bridge_token_file.read_text(encoding="ascii").strip())
     started = time.monotonic()
     record = dict(schema="pyrualean-harness2-episode-v1", episode=args.episode,
-                  arm=args.arm, variant=args.variant, task=args.task, seed=args.seed,
-                  suite="target", no_vla=primitives == "no-vla", status="starting", success=None,
+                  arm=args.arm, variant=args.variant, robot=robot, task=task, seed=args.seed,
+                  suite=suite, no_vla=primitives == "no-vla", status="starting", success=None,
                   success_source="simulator_predicate", errors=[], boot_s=None)
     record["limits"] = dict(max_turns=args.max_turns, max_executions=args.max_executions)
     record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
@@ -325,12 +411,19 @@ def run(args):
         start_options = {"stereo_observation": True} if stereo else {}
         if primitives == "full":
             start_options["primitives"] = primitives
-        initial = backend.rpc("start", task=args.task, suite="target", seed=args.seed,
+        if robot == "libero":
+            start_options["robot"] = robot
+        initial = backend.rpc("start", task=task, suite=suite, seed=args.seed,
                               max_env_steps=args.max_env_steps, **start_options)
-        profile = negotiated_profile(initial, primitives)
-        backend.primitives, backend.rldx_profile = primitives, profile
+        profile = _capture_profile(initial, robot, suite, task, args.seed, primitives)
+        profile_key = "pi05_profile" if robot == "libero" else "rldx_profile"
+        profile_fields = {profile_key: profile} if profile is not None else {}
+        backend.primitives, backend.robot = primitives, robot
         if profile is not None:
-            record["rldx_profile"] = profile
+            setattr(backend, profile_key, profile)
+        record.update(profile_fields)
+        if robot == "libero":
+            record["policy_environment"] = initial["policy_environment"]
         snapshot_cameras = ["agentview_right"] if stereo else []
         if initial.get("snapshot_cameras", []) != snapshot_cameras:
             raise ValueError("Bridge snapshot camera negotiation mismatch")
@@ -347,13 +440,12 @@ def run(args):
             image_blocks.append(image)
         card_data["images"] = image_paths
         card = TaskCard(**card_data)
-        robo = RobocasaRobot(backend, primitives=primitives)
+        robo = Robot(backend, primitives=primitives)
         robo.state()
         surface = SdkPtcSurface(robo, out, primitives, args.episode, args.max_executions)
         manifest = surface.metadata["surface_manifest"]
         manifest["interface"] = dict(name="registered", data_mode="json", tools=interface_tools(surface))
-        if profile is not None:
-            manifest["rldx_profile"] = profile
+        manifest.update(robot=robot, suite=suite, task=task, no_vla=primitives == "no-vla", **profile_fields)
         surface._metadata = dict(protocol=manifest["protocol"], surface_manifest=manifest,
                                  surface_digest=hashlib.sha256(canonical_json(manifest).encode()).hexdigest())
         capability, control_token, robot_token = (secrets.token_urlsafe(32) for _ in range(3))
@@ -385,7 +477,7 @@ def run(args):
         threading.Thread(target=clock.serve_forever, daemon=True).start()
         ready = dict(schema="pyrualean-dsh-ready-v2", mode="ptc", episode_id=args.episode,
                      mcp_url=mcp_url, **{key: surface.metadata[key] for key in ("surface_manifest", "surface_digest")},
-                     prompt=prompt_for(card, surface, args.variant, args.extra_prompt, primitives), images=image_blocks,
+                     prompt=prompt_for(card, surface, args.variant, args.extra_prompt, primitives, robot), images=image_blocks,
                      deadline_ms=deadline, absolute_deadline_ms=deadline,
                      policy_clock_url=f"http://127.0.0.1:{clock.server_port}/v1/policy-clock",
                      capability_env="ATOMIC_RELAY_CAPABILITY", host_control_socket=address,
@@ -393,8 +485,9 @@ def run(args):
                      max_turns=args.max_turns, max_executions=args.max_executions,
                      vla_enabled=primitives == "full",
                      out_dir=str(controls), workspace=str(workspace))
-        if profile is not None:
-            ready["rldx_profile"] = profile
+        ready.update(robot=robot, suite=suite, task=task, no_vla=primitives == "no-vla", **profile_fields)
+        if robot == "libero":
+            ready["policy_environment"] = initial["policy_environment"]
         save(controls / "ready.json", ready)
         token = Path(gateway["token_file"]).read_text().strip()
         env = {key: value for key, value in os.environ.items()
@@ -452,7 +545,9 @@ def run(args):
         save(out / "command.json", {"argv": command, "cwd": str(workspace),
                                     "environment_keys": sorted(env), "model": model,
                                     "main_reasoning_effort": effort,
-                                    **({"rldx_profile": profile} if profile is not None else {}),
+                                    "robot": robot, "suite": suite, "task": task, "no_vla": primitives == "no-vla",
+                                    **profile_fields,
+                                    **({"policy_environment": initial["policy_environment"]} if robot == "libero" else {}),
                                     **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {}),
                                     **({"prewrite_timeout_ms": prewrite_timeout} if prewrite_timeout is not None else {}),
                                     **({"admission_evaluate_timeout_ms": evaluate_timeout} if evaluate_timeout is not None else {}),
@@ -477,7 +572,7 @@ def run(args):
                           executions_used=surface.executions_used, robot_calls=surface.calls)
         else:
             record["status"] = "host_result_missing"
-        record.update(backend.rpc("status"))
+        record.update(_environment_status(backend.rpc("status")))
     except Exception as error:
         record["status"] = "infrastructure_error"
         record["errors"].append(f"{type(error).__name__}: {error}")
@@ -501,7 +596,7 @@ def run(args):
             clock.shutdown()
             clock.server_close()
         try:
-            record["final_environment"] = backend.rpc("close")
+            record["final_environment"] = _environment_status(backend.rpc("close"), closing=True)
             record["success"] = record["final_environment"]["success"]
         except Exception as error:
             record["errors"].append(f"simulator cleanup: {error}")
@@ -549,8 +644,10 @@ def main(argv=None):
                         help="Admission only: add a negotiated same-step native right camera to System-1 observations")
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
     parser.add_argument("--primitives", choices=("no-vla", "full"), default="no-vla",
-                        help="Full requires a bridge explicitly pinned to the RLDX checkpoint manifest")
+                        help="Full requires a bridge explicitly pinned to the selected robot's checkpoint manifest")
     parser.add_argument("--code-repo", type=Path)
+    parser.add_argument("--robot", choices=("robocasa", "libero"), default="robocasa")
+    parser.add_argument("--suite", default="target")
     parser.add_argument("--task", default="PrepareCoffee")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--budget-s", type=float, default=600)
@@ -565,6 +662,10 @@ def main(argv=None):
         parser.error("--stereo-observation requires --monitor admission")
     if args.max_turns <= 0 or args.max_executions <= 0:
         parser.error("--max-turns and --max-executions must be positive integers")
+    try:
+        args.robot, args.suite, args.task = _capture_selection(args)
+    except ValueError as error:
+        parser.error(str(error))
     raise SystemExit(run(args))
 
 

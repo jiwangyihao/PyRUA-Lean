@@ -36,6 +36,15 @@ and underlying results must bind the same exact rldx_profile (checkpoint manifes
 SHA-256, max_chunks=40, action_steps_per_chunk=8, settle_patience=999). Native
 original results instead bind the qualification's hashed launch and calls ledger
 to the full robot's checkpoint configuration. Legacy no_vla:true is unchanged.
+Full LIBERO Pi0.5/SAM3 is eligible only for evolution. Both takes and their
+qualifications bind robot, suite, integer task/seed and the same pi05_profile;
+the original baseline binds its hashed launch environment and native calls.
+Harness qualification.bridge:{path,sha256}, relative to the qualification,
+binds the recorded boot, actual Pi0.5 environment-step motion and clean successful
+completion to the resulting host. LIBERO requires qualified successful cold and
+warm runs; the existing no-VLA evolution outcome admissions are unchanged.
+LIBERO also requires camera-coverage.json: a positive native final-observation
+receipt matching the complete frames journal, not merely absence of an error log.
 Formal event sources identify one exact record: source.pointer is an RFC6901
 JSON pointer (default root); JSONL additionally needs a 1-based source.line.
 The selected record must match episode, kind, start_ns, end_ns and value (including
@@ -94,8 +103,12 @@ from typing import Any
 
 if __package__:
     from . import demo_metric_cards as metrics
+    from . import demo_camera
+    from . import libero_policy
 else:
     import demo_metric_cards as metrics
+    import demo_camera
+    import libero_policy
 
 NS = 1_000_000_000
 FPS = 30
@@ -352,18 +365,42 @@ def validate_rldx_profile(value: Any) -> dict:
     return value
 
 
+def _libero_take(raw: dict) -> bool:
+    return raw.get("robot") == "libero" or "pi05_profile" in raw
+
+
+def _libero_identity(raw: dict) -> dict:
+    require(raw.get("robot") == "libero" and raw.get("no_vla") is False,
+            "LIBERO Pi0.5 requires robot:libero and no_vla:false")
+    require("rldx_profile" not in raw, "Pi0.5 and RLDX profiles are mutually exclusive")
+    text(raw.get("suite"), "LIBERO suite")
+    integer(raw.get("task"), "LIBERO task")
+    integer(raw.get("seed"), "LIBERO seed")
+    try:
+        return libero_policy.validate_libero_profile(raw.get("pi05_profile"))
+    except ValueError as error:
+        raise InputError(str(error)) from error
+
+
 def validate_policy_pair(left: dict, right: dict, mode: str) -> None:
     require(type(left.get("no_vla")) is bool and type(right.get("no_vla")) is bool,
             "Every take must explicitly declare boolean no_vla")
     require(left["no_vla"] == right["no_vla"], "Pair mismatch: no_vla")
-    if not left["no_vla"]:
+    if _libero_take(left) or _libero_take(right):
+        require(mode == "evolution", "Full LIBERO Pi0.5 takes are only eligible for evolution")
+        require(same_json(_libero_identity(left), _libero_identity(right)), "Pair mismatch: pi05_profile")
+        for key in ("robot", "suite", "task", "seed"):
+            require(same_json(left[key], right[key]), f"Pair mismatch: {key}")
+    elif not left["no_vla"]:
         require(mode == "async_admission", "Full RLDX takes are only eligible for async_admission")
         require(same_json(validate_rldx_profile(left.get("rldx_profile")),
                           validate_rldx_profile(right.get("rldx_profile"))), "Pair mismatch: rldx_profile")
 
 
 def policy_label(raw: dict) -> str:
-    return "no-VLA" if raw["no_vla"] else "RLDX · 匹配检查点 / 参数"
+    if raw["no_vla"]:
+        return "no-VLA"
+    return "Pi0.5 / SAM3 · LIBERO · 匹配检查点" if _libero_take(raw) else "RLDX · 匹配检查点 / 参数"
 
 
 def load_take(path: Path) -> Take:
@@ -371,13 +408,17 @@ def load_take(path: Path) -> Take:
 
     raw = read_json(path)
     require(raw.get("schema") == "pyrua-demo-take-v1", f"Wrong take schema: {path}")
-    for key in ("episode", "arm", "task", "model", "effort", "boot_id"):
+    for key in ("episode", "arm", "model", "effort", "boot_id"):
         text(raw.get(key), key)
     require(raw["arm"] in {"baseline", "harness"}, "Unknown take arm")
     integer(raw.get("seed"), "seed")
     require(type(raw.get("no_vla")) is bool, "Every take must explicitly declare boolean no_vla")
-    if not raw["no_vla"]:
-        validate_rldx_profile(raw.get("rldx_profile"))
+    if _libero_take(raw):
+        _libero_identity(raw)
+    else:
+        text(raw.get("task"), "task")
+        if not raw["no_vla"]:
+            validate_rldx_profile(raw.get("rldx_profile"))
     start = integer(raw.get("started_ns"), "started_ns")
     end = integer(raw.get("ended_ns"), "ended_ns")
     require(end > start, "Take must have a positive measured duration")
@@ -1157,6 +1198,12 @@ def validate_formal_segments(segments: list[Segment], mode: str) -> None:
             and all(segment.phase == "warm" for segment in segments[1:]),
             "Evolution requires an initial phase:cold followed by phase:warm segments")
     cold = segments[0]
+    if any(_libero_take(take.raw) for segment in segments for take in (segment.left, segment.right)):
+        for segment in segments:
+            validate_policy_pair(segment.left.raw, segment.right.raw, mode)
+            for key in ("robot", "suite", "task", "pi05_profile"):
+                require(same_json(segment.left.raw[key], cold.left.raw[key]),
+                        f"LIBERO evolution changes {key} across seeds")
     forks = [e for e in cold.right.events if e.kind == "fork" and e.raw.get("outcome") == "completed"]
     require(len(forks) >= 2, "Cold evolution requires at least two genuinely completed forks")
     versions, fork_ids = set(), set()
@@ -1234,7 +1281,41 @@ def validate_capture(take: Take, reference: dict) -> list[dict]:
             require((view.get("width"), view.get("height")) == getattr(frame, camera + "_size"),
                     "Normalized image dimensions differ from capture metadata")
             require(digest(source_path) == view["sha256"], f"Raw camera image changed: {source_path}")
-    return [capture, {"path": str(header_path.resolve()), "sha256": digest(header_path)}]
+    sources = [capture, {"path": str(header_path.resolve()), "sha256": digest(header_path)}]
+    if _libero_take(take.raw):
+        for key in ("robot", "suite", "task", "seed"):
+            require(same_json(header.get(key), take.raw[key]), f"LIBERO camera identity mismatch: {key}")
+        sources[1]["policy_environment"] = _libero_environment(header)
+        require(header.get("step_source") == "LiberoEnv.elapsed_steps", "LIBERO camera needs its native physical counter")
+        physical_steps, prior = 0, None
+        for row in rows.values():
+            reset = integer(row.get("reset_index"), "LIBERO capture reset_index")
+            step = integer(row.get("step"), "LIBERO capture step")
+            native = integer(row.get("native_step"), "LIBERO capture native_step")
+            sim_time = number(row.get("sim_time_s"), "LIBERO capture native time")
+            require(sim_time >= 0, "LIBERO capture native time must be nonnegative")
+            if row["event"] == "reset":
+                require(physical_steps == 0 and step == 0 and reset == (0 if prior is None else prior[0] + 1),
+                        "LIBERO capture needs a zero-step reset before motion, never a reset after motion")
+            else:
+                require(prior is not None and reset == prior[0] and step == prior[1] + 1
+                        and native == prior[2] + 1 and sim_time > prior[3],
+                        "LIBERO capture has missing, duplicated or unmatched native physical steps")
+                physical_steps += 1
+            prior = (reset, step, native, sim_time)
+        coverage_path = capture_path.with_name("camera-coverage.json")
+        try:
+            coverage_sha256 = digest(coverage_path)
+            coverage = demo_camera.validate_libero_capture_coverage(capture_path, take.raw["episode"])
+        except (OSError, ValueError) as error:
+            raise InputError(f"LIBERO capture coverage: {error}") from error
+        coverage_ref = verified_source(take, {"path": str(coverage_path), "sha256": coverage_sha256},
+                                       "LIBERO capture coverage")
+        coverage_ref["final_observed"] = coverage["final_observed"]
+        require(physical_steps == coverage["final_observed"]["step"], "LIBERO capture final physical count mismatch")
+        coverage_ref["physical_steps"] = physical_steps
+        sources.append(coverage_ref)
+    return sources
 
 
 def validate_native_rldx(take: Take, qualification: dict, proof_path: Path,
@@ -1303,6 +1384,145 @@ def validate_native_rldx(take: Take, qualification: dict, proof_path: Path,
     return [launch_ref, calls_ref]
 
 
+def _libero_environment(record: dict) -> dict:
+    environment = record.get("policy_environment")
+    require(isinstance(environment, dict)
+            and set(environment) == {"PI05_CHECKPOINT_PATH", "SAM3_CHECKPOINT_PATH"},
+            "LIBERO needs the exact Pi0.5/SAM3 checkpoint environment")
+    for key, value in environment.items():
+        require(Path(text(value, key)).is_absolute(), f"LIBERO checkpoint must be absolute: {key}")
+    require(Path(environment["SAM3_CHECKPOINT_PATH"]).name == "sam3.pt",
+            "LIBERO SAM3 checkpoint must select sam3.pt")
+    return environment
+
+
+def _libero_private_boot(options: Any) -> None:
+    require(isinstance(options, dict) and options.get("env_only") is False
+            and ("vla_enabled" not in options or options["vla_enabled"] is True),
+            "LIBERO needs a full native policy boot")
+    require(set(options) <= {"rpent_root", "env_only", "vla_enabled", "vla_endpoint", "sam3_endpoint"}
+            and all(options.get(key) is None for key in ("vla_endpoint", "sam3_endpoint")),
+            "LIBERO must launch private Pi0.5/SAM3 servers, not alternate endpoints or checkpoints")
+
+
+def _libero_records(path: Path):
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                row = json.loads(line, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+                require(isinstance(row, dict), "LIBERO ledger needs native records")
+                yield row
+
+
+def _libero_call_succeeded(payload: Any) -> bool:
+    return (isinstance(payload, dict) and not payload.get("error") and not payload.get("interrupted")
+            and payload.get("code") != "tool_cancelled"
+            and ("success" not in payload or payload["success"] is True))
+
+
+def _validate_native_libero(take: Take, qualification: dict, proof_path: Path,
+                            result: dict, result_path: Path) -> list[dict]:
+    launch_ref = verified_source(take, {"path": str(proof_path.parent / "launch.json"),
+                                       "sha256": qualification.get("launch_sha256")}, "LIBERO launch")
+    launch = read_json(Path(launch_ref["path"]))
+    require(same_json(_libero_identity(launch), take.raw["pi05_profile"]), "LIBERO launch profile mismatch")
+    for key in ("schema", "episode", "arm", "robot", "suite", "task", "seed", "model",
+                "reasoning_effort", "boot_id", "no_vla"):
+        require(same_json(launch.get(key), qualification.get(key)), f"LIBERO launch mismatch: {key}")
+    require(same_json(_libero_environment(launch), _libero_environment(qualification)),
+            "LIBERO launch checkpoint environment mismatch")
+    host = result.get("host")
+    require(isinstance(host, dict) and host.get("primitive_set") == "full", "LIBERO native primitive set mismatch")
+    _libero_private_boot(host.get("boot_options"))
+    calls_ref = verified_source(take, {"path": str(result_path.parent / "calls.jsonl"),
+                                      "sha256": qualification.get("calls_sha256")}, "LIBERO actual calls")
+    actuating, stateful, steps = False, 0, 0
+    for call in _libero_records(Path(calls_ref["path"])):
+        stateful += call.get("stateful") is True
+        if call.get("env_steps") is not None:
+            steps += integer(call["env_steps"], "LIBERO native env_steps")
+        if call.get("tool") not in {"pi0_pick", "pi0_doubled"}:
+            continue
+        require(call.get("stateful") is True and isinstance(call.get("kwargs"), dict),
+                "LIBERO Pi0.5 call must be a native stateful primitive")
+        if call.get("ok") is True and not call.get("error") and _libero_call_succeeded(call.get("summary")):
+            actuating |= integer(call.get("env_steps"), "LIBERO Pi0.5 env_steps") > 0
+    require(actuating, "LIBERO needs an actual successful actuating Pi0.5 primitive")
+    require(same_json(result.get("stateful_calls"), stateful)
+            and same_json(qualification.get("stateful_calls"), stateful)
+            and same_json(result.get("env_steps"), steps)
+            and same_json(qualification.get("env_steps"), steps),
+            "LIBERO native calls contradict the qualified result totals")
+    return [launch_ref, calls_ref]
+
+
+def _validate_bridge_libero(take: Take, qualification: dict, proof_path: Path, result: dict) -> list[dict]:
+    reference = qualification.get("bridge")
+    require(isinstance(reference, dict), "LIBERO harness qualification needs its raw bridge ledger")
+    reference = {**reference, "path": str(local_path(proof_path.parent, reference.get("path"), "LIBERO bridge"))}
+    bridge_ref = verified_source(take, reference, "LIBERO bridge")
+    rows = [row for row in _libero_records(Path(bridge_ref["path"])) if row.get("episode") == take.raw["episode"]]
+    boots = [row for row in rows if row.get("event") == "boot_begin"]
+    ready = [row for row in rows if row.get("event") == "boot_end"]
+    ends = [row for row in rows if row.get("event") == "episode_end"]
+    require(len(boots) == len(ready) == len(ends) == 1, "LIBERO needs one complete native bridge episode")
+    boot, terminal = boots[0], ends[0]
+    require(boot.get("boot_id") == take.raw["boot_id"], "LIBERO bridge clock boot_id mismatch")
+    cell = boot.get("cell")
+    require(isinstance(cell, dict), "LIBERO bridge boot needs its native cell")
+    identity = {**boot, **{key: cell.get(key) for key in ("suite", "task", "seed")}}
+    require(same_json(_libero_identity(identity), take.raw["pi05_profile"]), "LIBERO bridge boot profile mismatch")
+    for key in ("robot", "suite", "task", "seed"):
+        require(same_json(identity.get(key), take.raw[key])
+                and (key not in boot or same_json(boot[key], take.raw[key])), f"LIBERO bridge boot mismatch: {key}")
+    require(boot.get("primitives") == "full" and boot.get("vla_enabled") is True,
+            "LIBERO bridge must record its full policy boot")
+    _libero_private_boot(boot.get("boot_options"))
+    environment = _libero_environment(qualification)
+    require(same_json(_libero_environment(boot), environment)
+            and same_json(_libero_environment(result), environment), "LIBERO bridge/host checkpoint environment mismatch")
+    previous = -1
+    for row in rows:
+        require(same_json(_libero_identity(row), take.raw["pi05_profile"]), "LIBERO bridge record profile mismatch")
+        for key in ("robot", "suite", "task", "seed"):
+            require(same_json(row.get(key), take.raw[key]), f"LIBERO bridge record mismatch: {key}")
+        require(row.get("boot_id") == take.raw["boot_id"], "LIBERO bridge record boot_id mismatch")
+        timestamp = integer(row.get("monotonic_ns"), "LIBERO bridge monotonic_ns")
+        require(timestamp > previous, "LIBERO bridge clocks must be strictly ordered")
+        previous = timestamp
+    require(boot["monotonic_ns"] < ready[0]["monotonic_ns"] < terminal["monotonic_ns"],
+            "LIBERO bridge boot and completion clocks are inconsistent")
+    final = result.get("final_environment")
+    require(isinstance(final, dict) and terminal.get("success") is True and final.get("success") is True
+            and terminal.get("cleanup_errors") == [] and final.get("cleanup_errors") == [],
+            "LIBERO bridge and host must record successful clean completion")
+    total = integer(terminal.get("env_steps"), "LIBERO bridge final env_steps", 1)
+    require(same_json(result.get("env_steps"), total) and same_json(final.get("env_steps"), total),
+            "LIBERO bridge and host final environment steps differ")
+    actuating, begin = False, None
+    for row in rows:
+        if row.get("event") == "tool_begin":
+            begin = row
+        elif row.get("event") == "tool_end":
+            if row.get("name") in {"pi0_pick", "pi0_doubled"}:
+                require(begin is not None and begin.get("name") == row["name"],
+                        "LIBERO Pi0.5 motion needs its matching native tool begin")
+                before = integer(row.get("env_steps_before"), "LIBERO env_steps_before")
+                after = integer(row.get("env_steps_after"), "LIBERO env_steps_after")
+                require(before <= after <= total, "LIBERO Pi0.5 steps contradict the native bridge total")
+                value = row.get("value")
+                payload = value
+                if isinstance(value, dict) and isinstance(value.get("log"), dict) and "state" in value:
+                    payload = value["log"].get("result")
+                actuating |= (after > before and _libero_call_succeeded(payload) and _libero_call_succeeded(value)
+                              and ready[0]["monotonic_ns"] < begin["monotonic_ns"]
+                              and row["monotonic_ns"] < terminal["monotonic_ns"]
+                              and take.started_ns <= begin["monotonic_ns"] < row["monotonic_ns"] <= take.raw["ended_ns"])
+            begin = None
+    require(actuating, "LIBERO harness needs native successful positive-step Pi0.5 motion within the take")
+    return [bridge_ref]
+
+
 def validate_qualification(take: Take, reference: dict, *, evolution=False) -> list[dict]:
     proof = verified_source(take, reference, "verification.qualification")
     proof_path = Path(proof["path"])
@@ -1312,7 +1532,16 @@ def validate_qualification(take: Take, reference: dict, *, evolution=False) -> l
             "Unknown model qualification schema")
     for key in ("episode", "task", "seed", "model", "boot_id", "no_vla"):
         require(same_json(qualification.get(key), take.raw[key]), f"Qualification identity mismatch: {key}")
-    if take.raw["no_vla"] is False:
+    libero = _libero_take(take.raw)
+    if libero:
+        require(evolution, "Full LIBERO Pi0.5 takes are only eligible for evolution")
+        require(native == (take.raw["arm"] == "baseline"),
+                "LIBERO qualification schema must match the native baseline or bridge harness arm")
+        profile = _libero_identity(take.raw)
+        require(same_json(_libero_identity(qualification), profile), "Qualification identity mismatch: pi05_profile")
+        for key in ("robot", "suite"):
+            require(same_json(qualification.get(key), take.raw[key]), f"Qualification identity mismatch: {key}")
+    elif take.raw["no_vla"] is False:
         profile = validate_rldx_profile(take.raw.get("rldx_profile"))
         require(same_json(validate_rldx_profile(qualification.get("rldx_profile")), profile),
                 "Qualification identity mismatch: rldx_profile")
@@ -1326,7 +1555,7 @@ def validate_qualification(take: Take, reference: dict, *, evolution=False) -> l
     require(type(success) is bool and 'transport_terminal' in qualification
             and qualification['transport_terminal'] is None,
             'Model execution and the simulator verdict are required, not a transport failure')
-    if evolution:
+    if evolution and not libero:
         require(status in {'completed', 'call_budget'} and qualification.get('qualified') is (success and status == 'completed'),
                 'Evolution footage needs an observed terminal task outcome')
     else:
@@ -1354,7 +1583,34 @@ def validate_qualification(take: Take, reference: dict, *, evolution=False) -> l
                 and result.get('task') == take.raw['task'] and result.get('seed') == take.raw['seed'],
                 'Task outcome shown in the film differs from the native result')
         raw_result['task_outcome'] = {'success': success, 'host_status': status}
-        if take.raw["no_vla"] is False:
+        if libero:
+            raw_result["policy_environment"] = _libero_environment(qualification)
+            raw_result["physical_steps"] = integer(result.get("env_steps"), "LIBERO result env_steps", 1)
+            if native and "env_steps_total" in result:
+                require(same_json(result["env_steps_total"], raw_result["physical_steps"]),
+                        "LIBERO native final frame counter differs from its complete call ledger")
+            for key in ("robot", "suite", "task", "seed", "model"):
+                require(same_json(result.get(key), take.raw[key]), f"LIBERO raw result mismatch: {key}")
+            require(result.get("reasoning_effort" if native else "main_reasoning_effort") == take.raw["effort"],
+                    "LIBERO raw result effort mismatch")
+            require("rldx_profile" not in result and ("no_vla" not in result or result["no_vla"] is False),
+                    "LIBERO raw result contradicts full Pi0.5")
+            if not native or "pi05_profile" in result:
+                require(same_json(_libero_identity(result), profile), "LIBERO raw result profile mismatch")
+            generation = result.get("generation") or {}
+            require(isinstance(generation, dict) and not generation.get("errors")
+                    and all(not result.get(key) for key in ("error", "errors", "host_errors", "cleanup_errors")),
+                    "LIBERO footage requires clean model and host completion")
+            if "returncode" in generation:
+                require(type(generation["returncode"]) is int and generation["returncode"] == 0,
+                        "LIBERO footage requires a clean model exit")
+            if native:
+                dependencies = _validate_native_libero(take, qualification, proof_path, result, Path(raw_result["path"]))
+            else:
+                require(result.get("episode") == take.raw["episode"] and type(result.get("exit_code")) is int
+                        and result["exit_code"] == 0, "LIBERO footage requires its clean completed host")
+                dependencies = _validate_bridge_libero(take, qualification, proof_path, result)
+        elif take.raw["no_vla"] is False:
             if native:
                 dependencies = validate_native_rldx(take, qualification, proof_path, result, Path(raw_result["path"]))
             else:
@@ -1370,8 +1626,7 @@ def validate_evidence(take: Take, mode: str) -> None:
             "Take needs normalizer verification: pyrua-demo-verification-v1")
     require(verification.get("real_capture") is True and verification.get("clock") == "node_monotonic_ns",
             "Take must bind real node-monotonic camera evidence")
-    require(take.raw.get("no_vla") is True or (take.raw.get("no_vla") is False and mode == "async_admission"),
-            "Full RLDX takes are only eligible for async_admission")
+    validate_policy_pair(take.raw, take.raw, mode)
     sources = validate_capture(take, verification.get("capture"))
     if mode == "acceptance":
         require(take.raw["model"] == "none" and take.raw["effort"] == "none"
@@ -1383,7 +1638,13 @@ def validate_evidence(take: Take, mode: str) -> None:
         require(take.raw["model"].lower() not in {"none", "mock", "fixture", "synthetic"}
                 and verification.get("normal_model_run") is True,
                 "Formal modes require normal real-model evidence on both arms")
-        sources += validate_qualification(take, verification.get('qualification'), evolution=mode == 'evolution')
+        qualified = validate_qualification(take, verification.get('qualification'), evolution=mode == 'evolution')
+        if _libero_take(take.raw):
+            require(same_json(sources[1]["policy_environment"], qualified[1]["policy_environment"]),
+                    "LIBERO camera and qualified policy checkpoint environment mismatch")
+            require(sources[2]["physical_steps"] == qualified[1]["physical_steps"],
+                    "LIBERO camera coverage physical steps differ from the qualified episode")
+        sources += qualified
         require(any(e.kind == "main" and e.end_ns > e.start_ns for e in take.events)
                 and any(e.kind == "action" and e.end_ns > e.start_ns for e in take.events),
                 "Formal takes need measured model and action intervals")

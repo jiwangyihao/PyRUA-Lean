@@ -265,6 +265,14 @@ The full-trigger comparator is a legacy **schedule on the same safe executor**, 
 
 `mechanism.py` now delegates to the round-two controlled driver below. Older Python-only mechanism artifacts remain immutable; the new driver does not resume them or update historical reports.
 
+### Matched LIBERO Pi0.5/SAM3 recording (T2)
+
+For the double-mug task, pass `--robot libero --suite libero_10_swap --task 4 --primitives full` to both `episode.py` and `demo_baseline.py`. Give `remote_bridge.py` and `demo_baseline.py` the same `--vla-manifest` pointing to the installed `models/resource-manifest.json`; start the bridge with `--robot libero --primitives full`. The manifest binds both private model servers to their installed checkpoints. Do not pass RLDX paths or shared policy endpoints. Record each arm with `demo_camera.py wrap --robot libero` before `--`. RoboCasa remains the default.
+
+Run seed 2 with an empty skill repository and seed 3 with that same repository. Each original arm starts fresh. Match main-model effort, camera settings, environment-step limit, turn limit and wall-clock budget. For each take retain the raw result, request and action logs, paired camera frames, and final `camera-coverage.json`. A nonempty journal alone cannot prove the last physical step was captured. The harness qualification also cites the hashed bridge ledger; the original qualification cites its hashed launch and native calls.
+
+Publish only when the simulator reports success on both arms at both seeds, the cold trace shows overlapping completed forks publishing distinct skills, and the warm trace shows completed calls to an unchanged cold version. Report measured overlap separately from wall-clock time or foreground waiting.
+
 ### Matched physical disturbance recording (T1A)
 
 For the disturbed pair, pass `--slip-target OBJECT` before `--` in both `demo_camera.py wrap` invocations. Register the same free task object, scene, seed and camera settings before either take. Without this option the recorder does not intervene. The first uninterrupted native bilateral grasp that lifts the target at least 25 mm triggers one 120 mm translation along world +X before the next physics step. Regrasping cannot trigger it again.

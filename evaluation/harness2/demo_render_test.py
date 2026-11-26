@@ -4,10 +4,13 @@ Run from the repository root:
     python -m unittest evaluation.harness2.demo_render_test
 No rendering, ffmpeg, model, robot, or private network is invoked by these tests.
 """
+from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 import json
+import runpy
+import sys
 import tempfile
 import unittest
 
@@ -378,6 +381,519 @@ class RldxEligibilityTests(unittest.TestCase):
             render.validate_qualification(take, self.bind(take, qualification, result))
             self.assertEqual(render.policy_label(take.raw), "no-VLA")
             self.assertIn("RLDX", render.policy_label({**take.raw, "no_vla": False}))
+
+
+class LiberoEligibilityTests(unittest.TestCase):
+    """Temporary bookkeeping records only, never robot footage or success evidence."""
+
+    PROFILE = {"model_manifest_sha256": "a" * 64,
+               "pi05_revision": "6222623f635769bfc73c9472e29fab9b7fd8e027",
+               "sam3_revision": "3c879f39826c281e95690f02c7821c4de09afae7"}
+    ENVIRONMENT = {"PI05_CHECKPOINT_PATH": "/pinned/pi05", "SAM3_CHECKPOINT_PATH": "/pinned/sam3/sam3.pt"}
+    bind = RldxEligibilityTests.bind
+
+    @classmethod
+    def identity(cls, seed=2):
+        return {"robot": "libero", "suite": "libero_10_swap", "task": 4, "seed": seed,
+                "no_vla": False, "pi05_profile": dict(cls.PROFILE)}
+
+    def fixture(self, directory, *, native=False):
+        root = Path(directory)
+        raw = {**self.identity(), "episode": "libero-contract", "arm": "baseline" if native else "harness",
+               "model": "contract-model", "effort": "high", "boot_id": "contract-boot",
+               "started_ns": 10, "ended_ns": 90}
+        take = render.Take(root / "take.json", "0" * 64, raw, [], [])
+        qualification = {**deepcopy(raw), "schema": "pyrua-demo-model-qualification-v1", "qualified": True,
+                         "environment_success": True, "host_status": "completed", "transport_terminal": None,
+                         "actual_requests": 2, "stateful_calls": 1, "env_steps": 8,
+                         "policy_environment": dict(self.ENVIRONMENT), "started_ns": 0, "ended_ns": 100}
+        result = {**deepcopy(raw), "status": "completed", "success": True, "env_steps": 8,
+                  "main_reasoning_effort": "high", "exit_code": 0, "errors": [], "host_errors": [],
+                  "policy_environment": dict(self.ENVIRONMENT),
+                  "final_environment": {"success": True, "env_steps": 8, "cleanup_errors": []}}
+        if native:
+            qualification.update(schema="pyrua-demo-native-qualification-v1", arm="original-1.0/cells",
+                                 reasoning_effort="high", started_monotonic_ns=0, ended_monotonic_ns=100)
+            # Frozen original results do not acquire recorder-only profile/no_vla fields.
+            result = {"robot": "libero", "suite": "libero_10_swap", "task": 4, "seed": 2,
+                      "model": raw["model"], "reasoning_effort": "high", "status": "completed",
+                      "environment_success": True, "stateful_calls": 1, "env_steps": 8,
+                      "generation": {"errors": []},
+                      "host": {"primitive_set": "full", "boot_options": {"env_only": False}}}
+            (root / "launch.json").write_text(json.dumps(qualification), encoding="utf-8")
+            qualification["launch_sha256"] = render.digest(root / "launch.json")
+            calls = [{"tool": "pi0_pick", "stateful": True, "ok": True, "error": None, "env_steps": 8,
+                      "kwargs": {"prompt": "bookkeeping-only"}, "summary": {"success": True, "chunks_used": 1}}]
+            (root / "calls.jsonl").write_text("".join(json.dumps(row) + "\n" for row in calls), encoding="utf-8")
+            qualification["calls_sha256"] = render.digest(root / "calls.jsonl")
+        else:
+            rows = [{"event": "boot_begin", "monotonic_ns": 0, "robot": "libero", "no_vla": False,
+                     "cell": {"suite": "libero_10_swap", "task": 4, "seed": 2},
+                     "pi05_profile": dict(self.PROFILE), "policy_environment": dict(self.ENVIRONMENT),
+                     "primitives": "full", "vla_enabled": True,
+                     "boot_options": {"env_only": False, "vla_endpoint": None, "sam3_endpoint": None}},
+                    {"event": "boot_end", "monotonic_ns": 5},
+                    {"event": "tool_begin", "monotonic_ns": 20, "name": "pi0_pick", "arguments": {"prompt": "bookkeeping-only"}},
+                    {"event": "tool_end", "monotonic_ns": 80, "name": "pi0_pick", "env_steps_before": 0,
+                     "env_steps_after": 8, "value": {"step": 1, "state": {}, "log": {"result": {"success": True}}}},
+                    {"event": "episode_end", "monotonic_ns": 100, "success": True, "env_steps": 8, "cleanup_errors": []}]
+            self.write_bridge(take, qualification, [{**self.identity(), **row, "episode": raw["episode"],
+                                                    "boot_id": raw["boot_id"]} for row in rows])
+        return take, qualification, result
+
+    @staticmethod
+    def write_bridge(take, qualification, rows):
+        path = take.path.parent / "bridge.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        qualification["bridge"] = {"path": "bridge.jsonl", "sha256": render.digest(path)}
+
+    def capture_fixture(self, take, *, steps=8):
+        from PIL import Image
+
+        root = take.path.parent
+        views = {}
+        for camera in ("main", "wrist"):
+            path = root / (camera + ".png")
+            Image.new("RGB", (1, 1)).save(path)
+            views[camera] = {"path": path.name, "sha256": render.digest(path), "width": 1, "height": 1}
+        (root / "camera.json").write_text(json.dumps({"schema": "pyrua-demo-camera-v1",
+            "episode": take.raw["episode"], "boot_id": take.raw["boot_id"], "host": "contract-host", "mono_ns": 0,
+            **{key: take.raw[key] for key in ("robot", "suite", "task", "seed") if key in take.raw},
+            "policy_environment": dict(self.ENVIRONMENT), "step_source": "LiberoEnv.elapsed_steps"}), encoding="utf-8")
+        rows = []
+        for step in range(steps + 1):
+            timestamp = 10 if step == 0 else 20 + step
+            rows.append({"event": "reset" if step == 0 else "step", "mono_ns": timestamp,
+                         "reset_index": 0, "step": step, "native_step": step, "sim_time_s": step * 0.02,
+                         "physics_begin": {"mono_ns": timestamp - 2},
+                         "physics_return": {"mono_ns": timestamp - 1}, "views": views})
+        journal = root / "frames.jsonl"
+        journal.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        coverage = {"schema": "pyrua-demo-libero-camera-coverage-v1", "robot": "libero", "episode": take.raw["episode"],
+                    "operation_complete": True, "journal_sha256": render.digest(journal), "journal_rows": len(rows),
+                    "last_capture_mono_ns": rows[-1]["mono_ns"], "mono_ns": rows[-1]["mono_ns"] + 2, "unix_ns": 0,
+                    "final_observed": {key: rows[-1][key] for key in ("reset_index", "step", "native_step", "sim_time_s")}}
+        (root / "camera-coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
+        frames = [{"mono_ns": row["mono_ns"], "main": "main.png", "wrist": "wrist.png"} for row in rows]
+        return frames, {"path": journal.name, "sha256": render.digest(journal)}
+
+    def test_both_libero_arms_require_fresh_complete_camera_coverage(self):
+        for native in (False, True):
+            for fault in ("missing", "stale-hash", "stale-tail", "rows", "final-step", "incomplete", "episode"):
+                with self.subTest(native=native, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    take, _, _ = self.fixture(directory, native=native)
+                    frames, reference = self.capture_fixture(take)
+                    take.path.write_text(json.dumps({**take.raw, "schema": "pyrua-demo-take-v1",
+                                                     "frames": frames, "events": []}), encoding="utf-8")
+                    take = render.load_take(take.path)
+                    sources = render.validate_capture(take, reference)
+                    self.assertIn("camera-coverage.json", {Path(source["path"]).name for source in sources})
+                    path = take.path.parent / "camera-coverage.json"
+                    coverage = json.loads(path.read_text())
+                    if fault == "missing":
+                        path.unlink()
+                    elif fault == "stale-tail":
+                        journal = take.path.parent / "frames.jsonl"
+                        row = json.loads(journal.read_text().splitlines()[-1])
+                        row.update(mono_ns=110, step=9, native_step=9, sim_time_s=0.18,
+                                   physics_begin={"mono_ns": 108}, physics_return={"mono_ns": 109})
+                        with journal.open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(row) + "\n")
+                        reference["sha256"] = render.digest(journal)
+                    else:
+                        if fault == "stale-hash":
+                            coverage["journal_sha256"] = "0" * 64
+                        elif fault == "rows":
+                            coverage["journal_rows"] -= 1
+                        elif fault == "final-step":
+                            coverage["final_observed"]["native_step"] += 1
+                        elif fault == "incomplete":
+                            coverage["operation_complete"] = False
+                        else:
+                            coverage["episode"] = "other-episode"
+                        path.write_text(json.dumps(coverage), encoding="utf-8")
+                    with self.assertRaisesRegex(render.InputError, "LIBERO capture coverage"):
+                        render.validate_capture(take, reference)
+
+    def test_robocasa_capture_does_not_require_libero_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            take, _, _ = RldxEligibilityTests.fixture(self, directory, no_vla=True)
+            frames, reference = self.capture_fixture(take)
+            take.path.write_text(json.dumps({**take.raw, "schema": "pyrua-demo-take-v1",
+                                             "frames": frames, "events": []}), encoding="utf-8")
+            (take.path.parent / "camera-coverage.json").unlink()
+            sources = render.validate_capture(render.load_take(take.path), reference)
+            self.assertEqual({Path(source["path"]).name for source in sources}, {"frames.jsonl", "camera.json"})
+
+    def test_libero_camera_identity_and_checkpoint_match_the_qualified_run(self):
+        for native in (False, True):
+            for key, value in (("robot", "robocasa"), ("suite", "libero_10"), ("task", 4.0), ("seed", 3),
+                               ("step_source", "observation_index"),
+                               ("policy_environment", {**self.ENVIRONMENT, "PI05_CHECKPOINT_PATH": "/other/pi05"})):
+                with self.subTest(native=native, key=key), tempfile.TemporaryDirectory() as directory:
+                    take, qualification, result = self.fixture(directory, native=native)
+                    frames, capture = self.capture_fixture(take)
+                    raw = {**take.raw, "schema": "pyrua-demo-take-v1", "frames": frames, "events": [],
+                           "verification": {"schema": "pyrua-demo-verification-v1", "real_capture": True,
+                               "clock": "node_monotonic_ns", "normal_model_run": True, "capture": capture,
+                               "qualification": self.bind(take, qualification, result)}}
+                    take.path.write_text(json.dumps(raw), encoding="utf-8")
+                    take = render.load_take(take.path)
+                    path = take.path.parent / "camera.json"
+                    header = json.loads(path.read_text())
+                    header[key] = value
+                    path.write_text(json.dumps(header), encoding="utf-8")
+                    with self.assertRaisesRegex(render.InputError, "LIBERO camera"):
+                        render.validate_evidence(take, "evolution")
+
+    def test_libero_coverage_cannot_borrow_a_different_episode_step_count(self):
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory, native=native)
+                frames, capture = self.capture_fixture(take, steps=9)
+                raw = {**take.raw, "schema": "pyrua-demo-take-v1", "frames": frames, "events": [],
+                       "verification": {"schema": "pyrua-demo-verification-v1", "real_capture": True,
+                           "clock": "node_monotonic_ns", "normal_model_run": True, "capture": capture,
+                           "qualification": self.bind(take, qualification, result)}}
+                take.path.write_text(json.dumps(raw), encoding="utf-8")
+                with self.assertRaisesRegex(render.InputError, "coverage physical steps differ"):
+                    render.validate_evidence(render.load_take(take.path), "evolution")
+
+    def test_libero_capture_cannot_skip_native_steps_or_reset_after_motion(self):
+        for fault in ("missing-reset", "step-gap", "native-gap", "native-time", "late-reset"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                take, _, _ = self.fixture(directory)
+                _, reference = self.capture_fixture(take)
+                journal = take.path.parent / "frames.jsonl"
+                rows = [json.loads(line) for line in journal.read_text().splitlines()]
+                if fault == "missing-reset":
+                    rows.pop(0)
+                elif fault == "step-gap":
+                    rows.pop(4)
+                elif fault == "native-gap":
+                    rows[4]["native_step"] += 1
+                elif fault == "native-time":
+                    rows[-1]["sim_time_s"] = rows[-2]["sim_time_s"]
+                else:
+                    rows[-1].update(event="reset", reset_index=1, step=0, native_step=0, sim_time_s=0)
+                journal.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                reference["sha256"] = render.digest(journal)
+                path = take.path.parent / "camera-coverage.json"
+                coverage = json.loads(path.read_text())
+                coverage.update(journal_sha256=reference["sha256"], journal_rows=len(rows),
+                    final_observed={key: rows[-1][key] for key in ("reset_index", "step", "native_step", "sim_time_s")})
+                path.write_text(json.dumps(coverage), encoding="utf-8")
+                frames = [{"mono_ns": row["mono_ns"], "main": "main.png", "wrist": "wrist.png"} for row in rows]
+                take.path.write_text(json.dumps({**take.raw, "schema": "pyrua-demo-take-v1",
+                                                 "frames": frames, "events": []}), encoding="utf-8")
+                with self.assertRaisesRegex(render.InputError, "LIBERO capture"):
+                    render.validate_capture(render.load_take(take.path), reference)
+
+    def test_both_pi05_primitives_preserve_recorded_native_success(self):
+        for native in (False, True):
+            for name in ("pi0_pick", "pi0_doubled"):
+                for recorded_success in (False, True):
+                    with self.subTest(native=native, name=name, recorded_success=recorded_success), tempfile.TemporaryDirectory() as directory:
+                        take, qualification, result = self.fixture(directory, native=native)
+                        root = take.path.parent
+                        if native:
+                            call = json.loads((root / "calls.jsonl").read_text())
+                            call["tool"] = name
+                            if not recorded_success:
+                                del call["summary"]["success"]
+                            (root / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+                            qualification["calls_sha256"] = render.digest(root / "calls.jsonl")
+                        else:
+                            rows = [json.loads(line) for line in (root / "bridge.jsonl").read_text().splitlines()]
+                            rows[2]["name"] = rows[3]["name"] = name
+                            payload = rows[3]["value"]["log"]["result"]
+                            if not recorded_success:
+                                del payload["success"]
+                            if name == "pi0_doubled":
+                                rows[3]["value"] = payload
+                            self.write_bridge(take, qualification, rows)
+                        render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_model_tails_are_not_clipped_to_bridge_lifetime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            take, qualification, result = self.fixture(directory)
+            rows = [json.loads(line) for line in (take.path.parent / "bridge.jsonl").read_text().splitlines()]
+            rows[0]["monotonic_ns"], rows[1]["monotonic_ns"] = 5, 10
+            self.write_bridge(take, qualification, rows)
+            take.raw.update(started_ns=0, ended_ns=110)
+            qualification["ended_ns"] = 120
+            render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_real_evidence_entrypoint_rejects_faked_no_vla_and_model_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            take, qualification, result = self.fixture(directory)
+            root = take.path.parent
+            frames, capture = self.capture_fixture(take)
+            events = [{"episode": take.raw["episode"], "kind": kind, "start_ns": a, "end_ns": b,
+                       "label": "bookkeeping-only"} for kind, a, b in (("main", 10, 20), ("action", 20, 80))]
+            (root / "events.json").write_text(json.dumps({"events": events}), encoding="utf-8")
+            raw = {**take.raw, "schema": "pyrua-demo-take-v1",
+                   "frames": frames,
+                   "events": [{**row, "source": {"path": "events.json", "sha256": render.digest(root / "events.json"),
+                                                  "pointer": f"/events/{index}"}} for index, row in enumerate(events)],
+                   "verification": {"schema": "pyrua-demo-verification-v1", "real_capture": True,
+                       "clock": "node_monotonic_ns", "normal_model_run": True,
+                       "capture": capture,
+                       "qualification": self.bind(take, qualification, result)}}
+            take.path.write_text(json.dumps(raw), encoding="utf-8")
+            take = render.load_take(take.path)
+            render.validate_evidence(take, "evolution")
+            take.raw["no_vla"] = True
+            with self.assertRaisesRegex(render.InputError, "no_vla:false"):
+                render.validate_evidence(take, "evolution")
+            take.raw["no_vla"] = False
+            result["generation"] = {"errors": [], "returncode": 1}
+            take.raw["verification"]["qualification"] = self.bind(take, qualification, result)
+            with self.assertRaisesRegex(render.InputError, "clean model exit"):
+                render.validate_evidence(take, "evolution")
+
+    def test_only_exact_matched_full_libero_evolution_is_eligible(self):
+        left = self.identity()
+        render.validate_policy_pair(left, self.identity(), "evolution")
+        for mode in ("acceptance", "early_stop", "async_admission"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(render.InputError, "only eligible for evolution"):
+                render.validate_policy_pair(left, self.identity(), mode)
+        variants = [{"robot": "robocasa"}, {"suite": "libero_10"}, {"task": "4"}, {"task": 4.0},
+                    {"task": True}, {"seed": 3}, {"seed": 2.0}, {"no_vla": True},
+                    {"rldx_profile": RldxEligibilityTests.PROFILE}, {"pi05_profile": None}]
+        variants += [{"pi05_profile": {**self.PROFILE, key: value}} for key, value in (
+            ("model_manifest_sha256", "b" * 64), ("model_manifest_sha256", "A" * 64),
+            ("pi05_revision", "b" * 40), ("sam3_revision", "b" * 40), ("extra", True))]
+        for variant in variants:
+            with self.subTest(variant=variant), self.assertRaises(render.InputError):
+                render.validate_policy_pair(left, {**self.identity(), **variant}, "evolution")
+        self.assertIn("Pi0.5", render.policy_label(left))
+        self.assertIn("SAM3", render.policy_label(left))
+        self.assertNotIn("RLDX", render.policy_label(left))
+
+    def test_integer_task_loads_and_standalone_import_uses_shared_profile_validation(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as directory:
+            take, _, _ = self.fixture(directory)
+            for camera in ("main", "wrist"):
+                Image.new("RGB", (1, 1)).save(take.path.parent / (camera + ".png"))
+            raw = {**take.raw, "schema": "pyrua-demo-take-v1", "events": [],
+                   "frames": [{"mono_ns": 10, "main": "main.png", "wrist": "wrist.png"}]}
+            take.path.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertEqual(render.load_take(take.path).raw["task"], 4)
+            for task in ("4", 4.0, True):
+                take.path.write_text(json.dumps({**raw, "task": task}), encoding="utf-8")
+                with self.subTest(task=task), self.assertRaisesRegex(render.InputError, "LIBERO task"):
+                    render.load_take(take.path)
+        original_path = sys.path[:]
+        try:
+            sys.path.insert(0, str(Path(render.__file__).parent))
+            standalone = runpy.run_path(render.__file__, run_name="renderer_import_contract")
+            standalone["validate_policy_pair"](self.identity(), self.identity(), "evolution")
+        finally:
+            sys.path[:] = original_path
+
+    def test_native_and_harness_bind_qualification_and_raw_result_identities(self):
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory, native=native)
+                sources = render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+                expected = {"qualification.json", "result.json"} | ({"launch.json", "calls.jsonl"} if native else {"bridge.jsonl"})
+                self.assertEqual({Path(source["path"]).name for source in sources}, expected)
+                if native:
+                    self.assertNotIn("no_vla", result)
+                    self.assertNotIn("pi05_profile", result)
+            for source in ("qualification", "result"):
+                for key, value in (("robot", "robocasa"), ("suite", "libero_10"), ("task", 5), ("task", 4.0),
+                                   ("seed", 3), ("seed", 2.0), ("model", "other-model"), ("no_vla", True),
+                                   ("pi05_profile", {**self.PROFILE, "model_manifest_sha256": "b" * 64}),
+                                   ("rldx_profile", RldxEligibilityTests.PROFILE)):
+                    with self.subTest(native=native, source=source, key=key, value=value), tempfile.TemporaryDirectory() as directory:
+                        take, qualification, result = self.fixture(directory, native=native)
+                        target = qualification if source == "qualification" else result
+                        target[key] = value
+                        if key == "pi05_profile":
+                            target["no_vla"] = False
+                        with self.assertRaises(render.InputError):
+                            render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_libero_qualification_schema_cannot_substitute_the_other_arm(self):
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory, native=native)
+                take.raw["arm"] = "harness" if native else "baseline"
+                if not native:
+                    qualification["arm"] = "baseline"
+                    self.assertFalse((take.path.parent / "launch.json").exists())
+                    self.assertFalse((take.path.parent / "calls.jsonl").exists())
+                with self.assertRaisesRegex(render.InputError, "LIBERO qualification schema must match"):
+                    render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_native_launch_checkpoints_and_successful_actuation_cannot_be_substituted(self):
+        faults = ("launch-profile", "launch-environment", "launch-identity", "launch-hash", "calls-hash",
+                  "endpoint", "env-only", "primitive-set", "missing-macro", "no-actuation", "failed-call",
+                  "native-failure", "native-error", "native-interrupted", "wrong-totals")
+        for fault in faults:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory, native=True)
+                root = take.path.parent
+                if fault in {"launch-profile", "launch-environment", "launch-identity"}:
+                    launch = json.loads((root / "launch.json").read_text())
+                    if fault == "launch-profile":
+                        launch["pi05_profile"]["model_manifest_sha256"] = "b" * 64
+                    elif fault == "launch-environment":
+                        launch["policy_environment"]["SAM3_CHECKPOINT_PATH"] = "/other/sam3.pt"
+                    else:
+                        launch["seed"] = 3
+                    (root / "launch.json").write_text(json.dumps(launch), encoding="utf-8")
+                    qualification["launch_sha256"] = render.digest(root / "launch.json")
+                elif fault in {"launch-hash", "calls-hash"}:
+                    qualification[fault.split("-")[0] + "_sha256"] = "0" * 64
+                elif fault == "endpoint":
+                    result["host"]["boot_options"]["vla_endpoint"] = "127.0.0.1:9000"
+                elif fault == "env-only":
+                    result["host"]["boot_options"]["env_only"] = True
+                elif fault == "primitive-set":
+                    result["host"]["primitive_set"] = "no-vla"
+                elif fault == "wrong-totals":
+                    result["env_steps"] = 9
+                else:
+                    call = json.loads((root / "calls.jsonl").read_text())
+                    if fault == "missing-macro":
+                        call["tool"] = "set_gripper"
+                    elif fault == "no-actuation":
+                        call["env_steps"] = result["env_steps"] = qualification["env_steps"] = 0
+                    elif fault == "failed-call":
+                        call["ok"] = False
+                    elif fault == "native-failure":
+                        call["summary"]["success"] = False
+                    elif fault == "native-error":
+                        call["summary"]["error"] = "native primitive failure"
+                    else:
+                        call["summary"]["interrupted"] = True
+                    (root / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+                    qualification["calls_sha256"] = render.digest(root / "calls.jsonl")
+                with self.assertRaises(render.InputError):
+                    render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_harness_requires_real_bridge_motion_boot_and_clean_terminal_result(self):
+        faults = ("missing-bridge", "hash", "boot-profile", "boot-environment", "host-environment", "boot-cell",
+                  "boot-top-level", "boot-endpoint", "boot-clock", "call-clock", "missing-call-clock", "call-profile", "no-actuation",
+                  "step-index-only", "native-failure", "envelope-failure", "native-error", "interrupted",
+                  "wrong-tool", "unmatched-start", "outside-take", "terminal-failure", "bridge-cleanup",
+                  "host-cleanup", "final-steps", "other-episode")
+        for fault in faults:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory)
+                rows = [json.loads(line) for line in (take.path.parent / "bridge.jsonl").read_text().splitlines()]
+                boot, call, terminal = rows[0], rows[3], rows[-1]
+                if fault == "boot-profile":
+                    boot["pi05_profile"]["model_manifest_sha256"] = "b" * 64
+                elif fault in {"boot-environment", "host-environment"}:
+                    (boot if fault == "boot-environment" else result)["policy_environment"]["PI05_CHECKPOINT_PATH"] = "/other/pi05"
+                elif fault == "boot-cell":
+                    boot["cell"]["task"] = 4.0
+                elif fault == "boot-top-level":
+                    boot["seed"] = 3
+                elif fault == "boot-endpoint":
+                    boot["boot_options"]["sam3_endpoint"] = "127.0.0.1:9000"
+                elif fault == "boot-clock":
+                    boot["boot_id"] = "other-boot"
+                elif fault == "call-clock":
+                    call["boot_id"] = "other-boot"
+                elif fault == "missing-call-clock":
+                    del call["boot_id"]
+                elif fault == "call-profile":
+                    call["pi05_profile"]["model_manifest_sha256"] = "b" * 64
+                elif fault == "no-actuation":
+                    call["env_steps_after"] = call["env_steps_before"]
+                elif fault == "step-index-only":
+                    del call["env_steps_after"]
+                    call["value"]["step"] = 900
+                elif fault == "native-failure":
+                    call["value"]["log"]["result"]["success"] = False
+                elif fault == "envelope-failure":
+                    call["value"]["success"] = False
+                elif fault == "native-error":
+                    call["value"]["log"]["result"]["error"] = "native primitive failure"
+                elif fault == "interrupted":
+                    call["value"]["log"]["result"]["interrupted"] = True
+                elif fault == "wrong-tool":
+                    rows[2]["name"] = call["name"] = "set_gripper"
+                elif fault == "unmatched-start":
+                    rows[2]["name"] = "pi0_doubled"
+                elif fault == "outside-take":
+                    take.raw["ended_ns"] = 79
+                elif fault == "terminal-failure":
+                    terminal["success"] = False
+                elif fault == "bridge-cleanup":
+                    terminal["cleanup_errors"] = ["shutdown failed"]
+                elif fault == "host-cleanup":
+                    result["final_environment"]["cleanup_errors"] = ["shutdown failed"]
+                elif fault == "final-steps":
+                    result["final_environment"]["env_steps"] = 9
+                elif fault == "other-episode":
+                    for row in rows:
+                        row["episode"] = "other-episode"
+                self.write_bridge(take, qualification, rows)
+                if fault == "missing-bridge":
+                    del qualification["bridge"]
+                elif fault == "hash":
+                    qualification["bridge"]["sha256"] = "0" * 64
+                with self.assertRaises(render.InputError):
+                    render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_libero_evolution_requires_qualified_success_and_clean_host(self):
+        for native in (False, True):
+            for fault in ("failed", "call-budget", "unqualified", "transport", "raw-outcome", "model-errors", "host-errors"):
+                with self.subTest(native=native, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    take, qualification, result = self.fixture(directory, native=native)
+                    success_key = "environment_success" if native else "success"
+                    if fault == "failed":
+                        qualification.update(qualified=False, environment_success=False)
+                        result[success_key] = False
+                    elif fault == "call-budget":
+                        qualification.update(qualified=False, host_status="call_budget")
+                        result["status"] = "call_budget"
+                    elif fault == "unqualified":
+                        qualification["qualified"] = False
+                    elif fault == "transport":
+                        qualification["transport_terminal"] = {"kind": "transport_error"}
+                    elif fault == "raw-outcome":
+                        result[success_key] = False
+                    elif fault == "model-errors":
+                        result["generation"] = {"errors": ["provider failure"]}
+                    else:
+                        result["host_errors"] = ["host failure"]
+                    with self.assertRaises(render.InputError):
+                        render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_no_vla_evolution_still_admits_observed_unsuccessful_outcomes(self):
+        for status in ("completed", "call_budget"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = RldxEligibilityTests.fixture(self, directory, no_vla=True)
+                qualification.update(qualified=False, environment_success=False, host_status=status)
+                result.update(status=status, success=False)
+                render.validate_qualification(take, self.bind(take, qualification, result), evolution=True)
+
+    def test_libero_cold_and_warm_must_keep_one_policy_and_cell(self):
+        def pair():
+            cold = FormalEvidenceTests.segment("cold", 2, [], FormalEvidenceTests.cold_forks())
+            warm = FormalEvidenceTests.segment("warm", 3, [], [FormalEvidenceTests.warm_hit()])
+            for segment in (cold, warm):
+                for take in (segment.left, segment.right):
+                    take.raw.update(self.identity(take.raw["seed"]))
+            return cold, warm
+
+        render.validate_formal_segments(list(pair()), "evolution")
+        for key, value in (("suite", "libero_10"), ("task", 5),
+                           ("pi05_profile", {**self.PROFILE, "model_manifest_sha256": "b" * 64})):
+            cold, warm = pair()
+            for take in (warm.left, warm.right):
+                take.raw[key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(render.InputError, "across seeds"):
+                render.validate_formal_segments([cold, warm], "evolution")
 
 
 class QuantitativeCardTests(unittest.TestCase):

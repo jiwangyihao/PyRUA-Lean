@@ -4,8 +4,8 @@ The transport records the node's wall and monotonic clocks. A rejected request
 ends the take before the original runtime's 429 retry loop; it is not a robot
 failure. The policy, prompt, tool implementation and success predicate are the
 ones imported from the explicitly selected original checkout.
-Default no-vla behavior is unchanged. Full requires operator-pinned model and
-integrity-manifest paths; launch and qualification bind the historical RLDX limits.
+Default no-vla RoboCasa behavior is unchanged. Full RoboCasa binds the historical
+RLDX limits; explicit LIBERO binds Pi0.5/SAM3 from its integrity manifest.
 """
 from __future__ import annotations
 
@@ -37,13 +37,40 @@ class StopTake(BaseException):
 
 
 def run(args):
+    robot = getattr(args, 'robot', 'robocasa')
+    if robot not in ('robocasa', 'libero'):
+        raise ValueError('Unsupported recording robot')
     primitives = primitive_mode(getattr(args, 'primitives', 'no-vla'))
-    model_path, profile = pinned_model(primitives, getattr(args, 'vla_model_path', None),
-                                       getattr(args, 'vla_manifest', None))
-    rldx_environment = apply_profile(profile) if profile is not None else None
+    suite = getattr(args, 'suite', None)
+    task = args.task
+    policy_environment = None
+    if robot == 'libero':
+        from libero_policy import pinned_libero
+
+        if primitives != 'full' or getattr(args, 'vla_model_path', None) is not None:
+            raise ValueError('LIBERO recording requires full primitives and manifest-selected Pi0.5/SAM3')
+        if not isinstance(suite, str) or not suite.strip():
+            raise ValueError('LIBERO recording requires an explicit suite')
+        if isinstance(task, bool) or not isinstance(task, (int, str)):
+            raise ValueError('LIBERO task must be an integer')
+        task = int(task)
+        if task < 0:
+            raise ValueError('LIBERO task must be nonnegative')
+        profile, policy_environment = pinned_libero(getattr(args, 'vla_manifest', None))
+        os.environ.update(policy_environment)
+    else:
+        suite = suite or 'target'
+        if getattr(args, 'assets', None) is None:
+            raise ValueError('RoboCasa recording requires an assets directory')
+        model_path, profile = pinned_model(primitives, getattr(args, 'vla_model_path', None),
+                                           getattr(args, 'vla_manifest', None))
+        rldx_environment = apply_profile(profile) if profile is not None else None
     import httpx
     from pyrualean import play
-    from pyrualean.hosts import rpent_robocasa as host
+    if robot == 'libero':
+        from pyrualean.hosts import rpent_libero as host
+    else:
+        from pyrualean.hosts import rpent_robocasa as host
 
     source = args.source.resolve(strict=True)
     if any(not Path(m.__file__).resolve().is_relative_to(source / 'src') for m in (play, host)):
@@ -70,20 +97,29 @@ def run(args):
     directory = args.out.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     episode = directory / 'original'
-    memory = directory / 'empty-memory'
-    memory.mkdir(mode=0o700)
-    (memory / 'MEMORY.md').touch(mode=0o600)
-    cell = host.Cell(suite='target', task=args.task, seed=args.seed, max_episode_steps=args.max_steps,
+    boot_options = {'env_only': primitives == 'no-vla'}
+    if robot == 'robocasa':
+        memory = directory / 'empty-memory'
+        memory.mkdir(mode=0o700)
+        (memory / 'MEMORY.md').touch(mode=0o600)
+        boot_options.update(memory_dir=str(memory), robocasa_assets_path=str(args.assets))
+        if profile is not None:
+            boot_options['vla_model_path'] = str(model_path)
+    cell = host.Cell(suite=suite, task=task, seed=args.seed, max_episode_steps=args.max_steps,
                      cuda_device=args.gpu)
     header = {'schema': 'pyrua-demo-native-qualification-v1', 'episode': args.episode,
               'node': socket.gethostname(), 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-              'task': args.task, 'seed': args.seed, 'arm': 'original-1.0/cells', 'no_vla': primitives == 'no-vla',
+              'robot': robot, 'suite': suite, 'task': task, 'seed': args.seed,
+              'arm': 'original-1.0/cells', 'no_vla': primitives == 'no-vla',
               'revision': commit, 'source_module_sha256': digest(Path(play.__file__)),
               'model': model, 'reasoning_effort': effort, 'gpu_uuid': gpu_uuid,
               'max_programs': args.turns, 'max_turns': args.turns, 'budget_s': args.budget_s,
+              'max_episode_steps': args.max_steps,
               'gateway_session': ready['gateway_session_id'], 'started_unix_ns': time.time_ns(),
               'started_monotonic_ns': time.monotonic_ns()}
-    if profile is not None:
+    if policy_environment is not None:
+        header.update(pi05_profile=profile, policy_environment=policy_environment)
+    elif profile is not None:
         header.update(rldx_profile=profile, vla_model_path=str(model_path), rldx_environment=rldx_environment)
     write_new(directory / 'launch.json', header)
     terminal = None
@@ -124,10 +160,8 @@ def run(args):
 
         result = play.play_episode(cell, episode, arm='cells', model=model, reasoning_effort=effort,
             runtime='openai', budget_s=args.budget_s, max_turns=args.turns, max_programs=args.turns,
-            max_attempts=1, primitives=primitives, robot='robocasa', rpent_root=str(args.rpent),
-            base_url=ready['base_url'], boot_options={'env_only': primitives == 'no-vla', 'memory_dir': str(memory),
-            'robocasa_assets_path': str(args.assets),
-            **({'vla_model_path': str(model_path)} if profile is not None else {})},
+            max_attempts=1, primitives=primitives, robot=robot, rpent_root=str(args.rpent),
+            base_url=ready['base_url'], boot_options=boot_options,
             openai_options={'transport': post, 'retries': 0,
             'extra_body': {'reasoning_effort': effort}, 'max_tokens': None,
             'request_timeout_s': args.request_timeout_s})
@@ -150,17 +184,30 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('source', 'gateway', 'out', 'rpent', 'assets'):
+    for name in ('source', 'gateway', 'out', 'rpent'):
         parser.add_argument('--'+name, type=Path, required=True)
     for name in ('revision', 'gpu-uuid', 'model', 'effort', 'episode', 'task'):
         parser.add_argument('--'+name, required=True)
     for name in ('seed', 'gpu', 'turns', 'budget-s', 'max-steps', 'request-timeout-s'):
         parser.add_argument('--'+name, type=int, required=True)
+    parser.add_argument('--robot', choices=('robocasa', 'libero'), default='robocasa')
+    parser.add_argument('--suite', help='Required native suite for LIBERO; RoboCasa defaults to target')
+    parser.add_argument('--assets', type=Path, help='Required only for RoboCasa')
     parser.add_argument('--primitives', choices=('no-vla', 'full'), default='no-vla')
     parser.add_argument('--vla-model-path', type=Path, help='Operator-pinned installed RLDX checkpoint root')
-    parser.add_argument('--vla-manifest', type=Path, help='Existing node model-manifest.json binding that root')
+    parser.add_argument('--vla-manifest', type=Path, help='Existing integrity manifest for the selected robot models')
     os.umask(0o077)
-    return run(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    if args.robot == 'libero':
+        if not args.suite:
+            parser.error('--robot libero requires --suite')
+        try:
+            args.task = int(args.task)
+        except ValueError:
+            parser.error('--robot libero requires an integer --task')
+    elif args.assets is None:
+        parser.error('--robot robocasa requires --assets')
+    return run(args)
 
 
 if __name__ == '__main__':
