@@ -13,7 +13,9 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 
@@ -638,3 +640,93 @@ def test_batch_claims_cannot_hide_as_console_metadata(wave, kind, schema, reason
     code, state, transport = run(wave)
     assert code == 2 and reason in reasons(state)
     assert transport.calls == [] and not wave.episode.ledger.exists()
+
+
+@pytest.fixture
+def master_wave(wave):
+    with tempfile.TemporaryDirectory(prefix="t3-master-") as directory, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        control = Path(directory) / "control"
+        listener.bind(str(control))
+        control.chmod(0o600)
+        info = control.lstat()
+        binding = dict(schema="t3-ssh-master-binding-v1", ssh_host="isolated-node",
+                       node_hostname=os.uname().nodename, control_path=str(control),
+                       socket_identity=dict(device=info.st_dev, inode=info.st_ino,
+                                            uid=info.st_uid, ctime_ns=info.st_ctime_ns),
+                       host_key_checking="yes", agent_forwarding=False)
+        binding_path = wave.root / "master.json"
+        put(binding_path, binding)
+        wave.value["ssh_prefix"] = ["ControlPath=" + str(control) if item == "ControlPath=none" else item
+                                    for item in SSH] + ["-o", "ProxyCommand=/bin/false", "-o", "ProxyUseFdpass=no"]
+        wave.value["ssh_master"] = dict(path=str(binding_path), sha256=postflight.sha(binding_path.read_bytes()))
+        put(wave.plan_path, wave.value)
+        wave.plan = collect.load_plan(wave.plan_path)
+        yield SimpleNamespace(wave=wave, control=control, listener=listener,
+                              binding=binding, binding_path=binding_path)
+
+
+class BoundLocalTransport(LocalTransport):
+    def remote_argv(self, host, argv):
+        collect.Transport.remote_argv(self, host, argv)
+        return argv
+
+
+def test_bound_master_collects_and_verifies_original_evidence(master_wave):
+    wave = master_wave.wave
+    wave.append(*wave.rows())
+    code, state, _transport = run(wave, transport=BoundLocalTransport(wave.plan))
+    assert code == 0 and state["completion"]["scientific_complete"] is True
+    accepted = [json.loads(line) for line in wave.episode.ledger.read_text().splitlines()]
+    assert [row["execution_id"] for row in accepted] == [wave.execution]
+    assert wave.episode.episode.exists() and wave.episode.archive_path.exists()
+    master_wave.control.unlink()
+    historical = collect.load_plan(wave.plan_path)
+    assert collect.matching_acceptance(historical, historical.attempts[wave.execution], wave.rows()[2]) == accepted[0]
+
+
+@pytest.mark.parametrize("change,reason", [("replace", "ssh_master_identity"),
+                                           ("remove", "ssh_master_unavailable"),
+                                           ("public-parent", "ssh_master_private_parent"),
+                                           ("binding-bytes", "ssh_master_binding")])
+def test_changed_master_refuses_delivery_without_scientific_credit(master_wave, change, reason):
+    wave, control = master_wave.wave, master_wave.control
+    replacement = None
+    if change in {"replace", "remove"}:
+        control.unlink()
+        if change == "replace":
+            replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            replacement.bind(str(control))
+            control.chmod(0o600)
+    elif change == "public-parent":
+        control.parent.chmod(0o755)
+    else:
+        master_wave.binding_path.write_bytes(master_wave.binding_path.read_bytes() + b" ")
+    try:
+        wave.append(*wave.rows())
+        code, state, _transport = run(wave, transport=BoundLocalTransport(wave.plan))
+        assert code == 2 and reason in reasons(state)
+        assert not wave.episode.ledger.exists()
+        assert wave.episode.episode.exists() and wave.episode.archive_path.exists()
+    finally:
+        if replacement is not None:
+            replacement.close()
+
+
+@pytest.mark.parametrize("change,reason", [("wrong-host", "ssh_master_host"),
+                                           ("missing-binding", "ssh_master_binding"),
+                                           ("network-fallback", "ssh_transport")])
+def test_master_plan_rejects_misbound_or_reconnecting_transport(master_wave, change, reason):
+    wave = master_wave.wave
+    if change == "wrong-host":
+        master_wave.binding["ssh_host"] = "other-node"
+        put(master_wave.binding_path, master_wave.binding)
+        wave.value["ssh_master"]["sha256"] = postflight.sha(master_wave.binding_path.read_bytes())
+    elif change == "missing-binding":
+        del wave.value["ssh_master"]
+    else:
+        wave.value["ssh_prefix"] = ["ProxyCommand=none" if item == "ProxyCommand=/bin/false" else item
+                                    for item in wave.value["ssh_prefix"]]
+    put(wave.plan_path, wave.value)
+    with pytest.raises(postflight.Pending, match=reason):
+        collect.load_plan(wave.plan_path)
+    assert not wave.episode.ledger.exists()

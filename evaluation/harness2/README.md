@@ -474,6 +474,20 @@ checks, including the original verdict and ownership hash. The collector retains
 infrastructure archives without scoring them and delegates scientific credit to
 the same postflight verifier; it never starts models or removes source evidence.
 
+For a node that rejects new handshakes with `Exceeded MaxStartups`, an operator
+may first authenticate a dedicated SSH master and verify its node identity.
+Collection clients still require `ControlMaster=no`, strict host-key checking
+and no agent forwarding. A non-`none` `ControlPath` requires one assigned host,
+`ProxyUseFdpass=no`, `ProxyCommand=/bin/false` (no new-connection fallback), and
+`ssh_master` containing the absolute `path` and `sha256` of a frozen binding.
+The `t3-ssh-master-binding-v1` binding records `ssh_host`, `node_hostname`,
+`control_path`, `host_key_checking="yes"`, `agent_forwarding=false`, and
+`socket_identity` (`device`, `inode`, `uid`, `ctime_ns`). Binding bytes and host
+are checked when loading the plan; before every remote command the collector also
+requires an owner-private parent and the same owned socket identity. Historical
+acceptance remains readable after the connection closes. A lost or replaced socket
+refuses delivery; it does not reconnect or authorize a model replay.
+
 Inotify is registered before the initial scan. If notification resources are
 exhausted, the collector records and reports a one-second timed-rescan mode while
 still checking parent-directory identities and waking immediately for completed

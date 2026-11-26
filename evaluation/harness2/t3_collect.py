@@ -92,6 +92,42 @@ class Plan:
     postflight_sha256: str
 
 
+def _ssh_master(value, host=None, *, live=True):
+    reference = value.get("ssh_master")
+    if reference is None:
+        return None
+    require(isinstance(reference, dict) and set(reference) == {"path", "sha256"}, "ssh_master_binding")
+    raw = postflight.read_bytes(absolute(reference["path"]))
+    require(postflight.sha(raw) == sha256(reference["sha256"]), "ssh_master_binding")
+    binding = postflight.parse(raw, "SSH master binding")
+    require(isinstance(binding, dict) and binding.get("schema") == "t3-ssh-master-binding-v1"
+            and binding.get("host_key_checking") == "yes" and binding.get("agent_forwarding") is False,
+            "ssh_master_binding")
+    require(isinstance(binding.get("ssh_host"), str) and HOST.fullmatch(binding["ssh_host"])
+            and isinstance(binding.get("node_hostname"), str) and binding["node_hostname"], "ssh_master_binding")
+    require(host is None or binding["ssh_host"] == host, "ssh_master_host")
+    path = absolute(binding.get("control_path"))
+    expected = binding.get("socket_identity")
+    fields = ("device", "inode", "uid", "ctime_ns")
+    require(isinstance(expected, dict) and set(expected) == set(fields)
+            and all(type(expected[key]) is int and expected[key] >= 0 for key in fields), "ssh_master_binding")
+    if not live:
+        return binding
+    try:
+        with postflight.directory_fd(path.parent) as parent:
+            parent_info = os.fstat(parent)
+            require(parent_info.st_uid == os.getuid() and parent_info.st_mode & 0o077 == 0,
+                    "ssh_master_private_parent")
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    except OSError as error:
+        raise postflight.Pending("ssh_master_unavailable", type(error).__name__) from None
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+            "ssh_master_identity")
+    require((info.st_dev, info.st_ino, info.st_uid, info.st_ctime_ns)
+            == tuple(expected[key] for key in fields), "ssh_master_identity")
+    return binding
+
+
 def load_plan(path):
     raw = postflight.read_bytes(path)
     value = postflight.parse(raw, "collection plan")
@@ -121,7 +157,7 @@ def load_plan(path):
         index += 2
     require(options.get("BatchMode") == "yes" and options.get("StrictHostKeyChecking") == "yes"
             and options.get("ForwardAgent") == "no" and options.get("ControlMaster") == "no"
-            and options.get("ControlPath") == "none" and "-T" in prefix and "-x" in prefix, "ssh_transport")
+            and "-T" in prefix and "-x" in prefix, "ssh_transport")
     # ProxyCommand is operator-supplied transport, never derived from worker data.
     require(isinstance(value.get("workers"), list) and value["workers"], "workers_missing")
     workers, attempts, specs, logs, outputs = {}, {}, {}, set(), set()
@@ -156,6 +192,16 @@ def load_plan(path):
             specs[execution] = spec_raw
             outputs.add(source)
         workers[worker_id] = worker
+    if options.get("ControlPath") == "none":
+        require(value.get("ssh_master") is None, "ssh_master_binding")
+    else:
+        hosts = {worker["ssh_host"] for worker in workers.values()}
+        require(len(hosts) == 1, "ssh_master_host")
+        binding = _ssh_master(value, next(iter(hosts)), live=False)
+        require(binding is not None, "ssh_master_binding")
+        require(options.get("ControlPath") == binding["control_path"]
+                and options.get("ProxyCommand") == "/bin/false"
+                and options.get("ProxyUseFdpass") == "no", "ssh_transport")
     return Plan(value, postflight.sha(raw), workers, attempts, specs,
                 postflight.sha(postflight.read_bytes(value["controller_postflight"])))
 
@@ -298,6 +344,7 @@ class Transport:
 
     def remote_argv(self, host, argv):
         require(host in self.hosts, "host_not_allowed")
+        _ssh_master(self.plan.value, host)
         return [*self.plan.value["ssh_prefix"], host, shlex.join(argv)]
 
     def command(self, argv, root, label, *, remote=None):
