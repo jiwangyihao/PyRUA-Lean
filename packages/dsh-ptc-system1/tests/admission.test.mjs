@@ -433,6 +433,33 @@ test('denied admission returns final observations and reason without dispatch or
   } finally { await f.dispose() }
 })
 
+for (const outcome of ['admit_safe', 'visual_state_mismatch']) test(`Decisions denial with ${outcome} preserves audit and only reports a replan reason`, async () => {
+  const f = await fixture()
+  const rawDecision = { answers: [
+    { type: 'predicate', name: 'admit_candidate', probability: 0.45 },
+    { type: 'choice', name: 'admission_outcome', choice: outcome, confidence: 0.9,
+      probabilities: [outcome, ...['admit_safe', 'visual_state_mismatch'].filter(value => value !== outcome)]
+        .map((value, i) => ({ value, probability: i === 0 ? 0.9 : 0.1 })) },
+  ] }
+  f.service.setEvaluator({ name: 'judge', evaluate: async () => ({ stop: false, replan: false, reason: 'ok', actualJudgment: true }),
+    evaluateAdmission: async () => ({ admit: false, reason: `admission_outcome=${outcome}`, actualJudgment: true,
+      evaluator: 'judge', latencyMs: 1, rawDecision }),
+  })
+  try {
+    const result = await f.execute()
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    const [audit] = f.events('plugin:dsh-ptc-system1/admission')
+    assert.equal(audit.data.verdict.admit, false)
+    assert.deepEqual(audit.data.verdict.rawDecision, rawDecision)
+    if (outcome === 'admit_safe') assert.deepEqual(result.additionalContexts, [])
+    else {
+      assert.match(contextText(result), /visual_state_mismatch/)
+      assert.ok(result.additionalContexts.some(message => message.content.some(block => block.type === 'image')))
+    }
+  } finally { await f.dispose() }
+})
+
 test('missing optional admission evaluator and failClosed evaluator errors safely replan', async () => {
   for (const mode of ['missing', 'throws', 'unjudged-admit']) {
     const f = await fixture()

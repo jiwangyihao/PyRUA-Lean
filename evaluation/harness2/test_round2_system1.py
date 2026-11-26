@@ -310,6 +310,28 @@ def test_dispatch_start_is_not_completed_candidate_execution(tmp_path):
     assert report["gates"]["live_candidate_execution"]["status"] != "pass"
 
 
+def test_only_informative_denial_allows_main_inbox_notice(tmp_path):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    events = []
+    for run, choice in (("threshold", "admit_safe"), ("mismatch", "visual_state_mismatch")):
+        verdict = {"actualJudgment": True, "admit": False, "rawDecision": {"answers": [
+            {"name": "admit_candidate", "type": "predicate", "probability": 0.45},
+            {"name": "admission_outcome", "type": "choice", "choice": choice},
+        ]}}
+        events.append({"type": DRIVER.PREFIX + "admission", "data": {"runId": run, "verdict": verdict}})
+        events.append({"type": "user/message", "data": {
+            "source": {"kind": "system1-admission", "runId": run},
+            "content": [{"type": "text", "text": choice}],
+        }})
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])
+    gate = report["gates"]["no_host_skip_inbox_noise"]
+    assert gate["status"] == "fail"
+    assert [n["run_id"] for n in gate["unexpected_notices"]] == ["threshold"]
+
+
 def test_aggregate_never_hides_unobserved_or_failed_gate():
     assert DRIVER.all_gate([DRIVER.gate("pass", "observed"), DRIVER.gate("unobserved", "missing")], "all")["status"] == "unobserved"
     assert DRIVER.all_gate([DRIVER.gate("unobserved", "missing"), DRIVER.gate("fail", "violation")], "all")["status"] == "fail"

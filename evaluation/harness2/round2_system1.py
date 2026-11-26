@@ -172,6 +172,19 @@ def texts(result):
             if part.get("type") == "text" and isinstance(part.get("text"), str)]
 
 
+def informative_denial(verdict):
+    if verdict.get("actualJudgment") is not True or verdict.get("admit") is not False:
+        return False
+    decision = verdict.get("rawDecision")
+    if decision is None:  # Free-text evaluators report their rejection reason without a choice question.
+        return True
+    if not isinstance(decision, dict) or not isinstance(decision.get("answers"), list):
+        return False
+    choices = [a.get("choice") for a in decision["answers"] if isinstance(a, dict)
+               and a.get("type") == "choice" and a.get("name") == "admission_outcome"]
+    return len(choices) == 1 and bool(choices[0]) and choices[0] != "admit_safe"
+
+
 def public_notices(value):
     """Select only typed, public admission notices, never assistant reasoning blocks."""
     if isinstance(value, dict):
@@ -734,7 +747,7 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
                          "prewrite_count": sum(p["preceding_call_id"] == call_id for p in prewrites)})
     notices = [notice for event, _ in events for notice in public_notices(event)]
     host_decisions = [item for item in plugin["admission"] if item.get("verdict", {}).get("actualJudgment") is False]
-    informative = {item.get("runId") for item in plugin["admission"] if item.get("verdict", {}).get("actualJudgment") is True and item.get("verdict", {}).get("admit") is False}
+    informative = {item.get("runId") for item in plugin["admission"] if informative_denial(item.get("verdict", {}))}
     informative.update(item["run_id"] for item in dispatches if item["actual_model_admit"] and item["production_code_match"] and item["execution_end_observed"])
     noise = [notice for notice in notices if notice["run_id"] not in informative]
     inference = [{key: item.get(key) for key in ("inferenceId", "runId", "purpose", "provider", "model", "status", "latencyMs", "usage", "cost", "billingMode", "rawDecision", "context", "error", "time_ms", "ref")}

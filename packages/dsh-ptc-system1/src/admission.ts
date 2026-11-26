@@ -75,6 +75,14 @@ function verdictValid(verdict: System1AdmissionVerdict): boolean {
     && (!verdict.admit || verdict.actualJudgment)
 }
 
+function shouldNotifyDenial(verdict: System1AdmissionVerdict): boolean {
+  // A below-threshold predicate denies dispatch. An admit_safe category identifies no anomaly to replan around.
+  if (!verdict.actualJudgment || verdict.admit) return false
+  if (!verdict.rawDecision) return true // Free-text evaluators supply the reason directly.
+  const outcome = verdict.rawDecision.answers.find(answer => answer.name === 'admission_outcome')
+  return outcome?.type === 'choice' && outcome.choice !== 'admit_safe'
+}
+
 function remainingTimeout(host: System1AdmissionHost, configured: number): number {
   const remaining = host.remainingTimeMs?.() ?? configured
   return Number.isFinite(remaining) ? Math.max(0, Math.min(configured, remaining)) : 0
@@ -367,7 +375,7 @@ export class System1AdmissionCoordinator {
         const { images: _images, ...state } = observation ?? {}
         recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/admission', { runId: pending.runId, verdict, ...(observation ? { observation: state } : {}) })
         if (!verdict.admit || !candidate) {
-          if (verdict.actualJudgment && !verdict.admit) contexts.push(await this.notice(pending, verdict.reason, observation))
+          if (shouldNotifyDenial(verdict)) contexts.push(await this.notice(pending, verdict.reason, observation))
           break
         }
         const callId = ToolCallId(pending.runId)
