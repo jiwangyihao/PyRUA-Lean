@@ -2,6 +2,10 @@
 
   python demo_camera.py wrap --out NEW_DIR --episode ID --rpent RPENT -- SCRIPT [args...]
 
+For a matched T1A pair, pass the same --slip-target OBJECT to both recordings.
+Only that free body is displaced, once, at the next physical step after a
+native bilateral grasp lifts it by 25 mm. The default is observation only.
+
 The wrapped program must boot and stop exactly one local no-VLA environment.
 Use a separate process/directory for each take. The parent-watch pipe, reserved
 listener FD, original GPU selection, seed, simulator and agent-facing camera
@@ -45,6 +49,78 @@ def original(args):
     return args.rpent.resolve(strict=True) / 'robots/robocasa/env_server.py'
 
 
+class _SlipAfterLift:
+    """One trial-local intervention; never expose simulator state to the policy."""
+
+    lift_m = 0.025
+    shift_x_m = 0.12
+
+    def __init__(self, env, target):
+        self.target = target
+        self.obj = env.objects[target]
+        self.joint, = self.obj.joints
+        data = env.sim.data
+        if data.get_joint_qpos(self.joint).shape != (7,) or data.get_joint_qvel(self.joint).shape != (6,):
+            raise ValueError(f'Disturbance target is not a single free body: {target}')
+        self.first_step = None
+        self.first_z = None
+        self.spent = False
+
+    def before_step(self, env, episode):
+        if self.spent:
+            return None
+        gripper = env.robots[0].gripper
+        if not env._check_grasp(gripper, self.obj):
+            self.first_step = None
+            return None
+        sim = env.sim
+        native_step = int(env.timestep)
+        pose = sim.data.get_joint_qpos(self.joint)
+        z = float(pose[2])
+        if self.first_step is None:
+            self.first_step, self.first_z = native_step, z
+            return None
+        if native_step <= self.first_step or z - self.first_z < self.lift_m:
+            return None
+
+        # Before the next native step, not after it: obs, reward, success and
+        # both camera views must all see the same altered simulation state.
+        # At a control boundary qpos has been integrated; cached xpos and
+        # contacts may still describe the last integration substep.
+        sim.forward()
+        if not env._check_grasp(gripper, self.obj):
+            self.first_step = None
+            return None
+        self.spent = True
+        start = clock()
+        sim_time = float(sim.data.time)
+        before = sim.data.get_body_xpos(self.obj.root_body).copy()
+        shifted = pose.copy()
+        shifted[0] += self.shift_x_m
+        sim.data.set_joint_qpos(self.joint, shifted)
+        sim.forward()  # rebuild world transforms and contacts without advancing time
+        after = sim.data.get_body_xpos(self.obj.root_body).copy()
+        delta = after - before
+        detached = not env._check_grasp(gripper, self.obj)
+        if (not detached or float(sim.data.time) != sim_time or
+                not all(math.isclose(a, b, abs_tol=1e-8, rel_tol=0)
+                        for a, b in zip(delta, (self.shift_x_m, 0.0, 0.0)))):
+            raise RuntimeError(f'Slip mismatch: delta_m={delta.tolist()}, detached={detached}, '
+                               f'sim_time_s={sim_time}->{float(sim.data.time)}')
+        end = clock()
+        return {'episode': episode, 'kind': 'disturbance', 'outcome': 'applied', 'physical': True,
+                'start_ns': start['mono_ns'], 'end_ns': end['mono_ns'],
+                'start_unix_ns': start['unix_ns'], 'end_unix_ns': end['unix_ns'],
+                'disturbance_spec': {'operation': 'slip_after_lift', 'target': self.target,
+                                     'parameters': {'world_delta_m': [self.shift_x_m, 0.0, 0.0],
+                                                    'orientation_and_velocity': 'unchanged'},
+                                     'trigger': {'contact': 'uninterrupted_native_bilateral_grasp',
+                                                 'min_lift_m': self.lift_m, 'limit': 1}},
+                'contact_start_step': self.first_step, 'before_native_step': native_step + 1,
+                'sim_time_s': sim_time, 'held_lift_m': z - self.first_z,
+                'before_xyz_m': before.tolist(), 'after_xyz_m': after.tolist(), 'detached': detached}
+
+
 def serve(args, rest):
     import numpy as np
     from PIL import Image
@@ -67,6 +143,7 @@ def serve(args, rest):
         _seen = -1
         _reset_index = -1
         _failed = False
+        _slip = None
 
         def _record(self, kind, begin, returned):
             if self._failed:
@@ -118,11 +195,25 @@ def serve(args, rest):
         def reset(self):
             begin = clock()
             result = super().reset()
+            if args.slip_target is not None:
+                if self._seen > 0 or (self._slip is not None and self._slip.spent):
+                    raise RuntimeError('Cannot rearm a disturbance during a take')
+                self._slip = _SlipAfterLift(self.env, args.slip_target)
             self._record('reset', begin, clock())
             return result
 
         def step(self, flat_action):
             begin = clock()
+            if self._slip is not None and not self._failed:
+                try:
+                    event = self._slip.before_step(self.env, args.episode)
+                    if event is not None:
+                        receipt(capture / 'disturbance.json', event)
+                except Exception as exc:
+                    self._failed = True
+                    receipt(capture / 'disturbance-error.json', {'episode': args.episode,
+                            'error': type(exc).__name__, 'detail': str(exc), **clock()})
+                    raise
             result = super().step(flat_action)
             self._record('step', begin, clock())
             return result
@@ -154,11 +245,13 @@ def wrap(args, rest):
             count += 1
             cmd = [cmd[0], str(own), 'serve', '--rpent', str(args.rpent.resolve()), '--out', str(out),
                    '--episode', args.episode, '--main-size', str(args.main_size), '--wrist-size', str(args.wrist_size),
+                   *(['--slip-target', args.slip_target] if args.slip_target is not None else []),
                    '--', *cmd[2:]]
         return old_init(daemon, name, cmd, *a, **kw)
 
     receipt(out / 'launch.json', {'schema': 'pyrua-demo-camera-launch-v1', 'episode': args.episode,
             'boot_id': boot_id(), 'entry': str(script), 'entry_sha256': hashlib.sha256(script.read_bytes()).hexdigest(),
+            'slip_target': args.slip_target,
             'recorder_sha256': hashlib.sha256(own.read_bytes()).hexdigest(), **clock()})
     ProcessDaemon.__init__ = init
     sys.path.insert(0, str(script.parent))
@@ -175,9 +268,12 @@ def wrap(args, rest):
         ProcessDaemon.__init__ = old_init
         journal = out / 'frames.jsonl'
         valid = count == 1 and journal.is_file() and journal.stat().st_size > 0 and not (out/'camera-error.json').exists()
+        slip_ok = args.slip_target is None or ((out/'disturbance.json').is_file() and
+                                              not (out/'disturbance-error.json').exists())
         receipt(out / 'capture-result.json', {'episode': args.episode, 'program_ok': program_ok,
-                'server_spawns': count, 'nonempty_camera_journal_without_reported_error': valid, **clock()})
-    if not valid:
+                'server_spawns': count, 'nonempty_camera_journal_without_reported_error': valid,
+                'required_disturbance_applied': slip_ok if args.slip_target is not None else None, **clock()})
+    if not valid or not slip_ok:
         raise RuntimeError(f'Capture failed; see {out}. Do not reuse the recording or replay an action.')
 
 
@@ -193,6 +289,7 @@ def main():
     p.add_argument('--episode', required=True)
     p.add_argument('--main-size', type=int, default=768)
     p.add_argument('--wrist-size', type=int, default=320)
+    p.add_argument('--slip-target', metavar='OBJECT', help='apply a measured one-shot slip to this task object')
     a = p.parse_args(args[:sep]); rest = args[sep+1:]
     if not rest or not a.episode or not all(64 <= side <= 1536 for side in (a.main_size, a.wrist_size)):
         p.error('Missing owned command/episode or camera size outside 64..1536')

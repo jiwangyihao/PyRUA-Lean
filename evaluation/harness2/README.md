@@ -265,6 +265,12 @@ The full-trigger comparator is a legacy **schedule on the same safe executor**, 
 
 `mechanism.py` now delegates to the round-two controlled driver below. Older Python-only mechanism artifacts remain immutable; the new driver does not resume them or update historical reports.
 
+### Matched physical disturbance recording (T1A)
+
+For the disturbed pair, pass `--slip-target OBJECT` before `--` in both `demo_camera.py wrap` invocations. Register the same free task object, scene, seed and camera settings before either take. Without this option the recorder does not intervene. The first uninterrupted native bilateral grasp that lifts the target at least 25 mm triggers one 120 mm translation along world +X before the next physics step. Regrasping cannot trigger it again.
+
+`disturbance.json` records the native step, host clocks, measured positions, detachment and the exact trigger/parameters for the renderer. A requested slip that never fires or cannot be verified invalidates the disturbed take. A slip receipt alone does not prove an online early stop, successful recovery or a matched task result.
+
 ### Round-two System 1 admission pair
 
 `run --admission-only --stereo-observation` adds the native right-side RoboCasa camera to the private System 1 view list (`agentview`, `wrist`, `agentview_right`). The first two remain the recorded RGB images; the third is rendered at 768×768 before the physical action lock is released. Reads require an absolute recorded step and never render again. The right frame is published only after the native end receipt; capture or ledger failure cannot turn an already completed action into another action. The default two-camera evidence and the model-visible tool surface are unchanged. A stereo trial must join the native camera, step and PNG digest to the actual outbound judge request (`native_stereo_wire_identity`), in addition to the physical execution gates.
