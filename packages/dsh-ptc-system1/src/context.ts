@@ -185,6 +185,13 @@ export type DecisionsInputItem =
   | { readonly type: 'function_call'; readonly call_id: string; readonly name: string; readonly arguments: string }
   | { readonly type: 'function_call_output'; readonly call_id: string; readonly output: string | readonly DecisionsContent[] }
 
+// Responses adapters store the call_id and the response item id as one SDK identity.
+// The Decisions wire pairs on call_id alone. Keep opaque ids and pending evidence untouched.
+function decisionsCallId(id: string): string {
+  const pair = /^(call_[\w.-]+)\|fc_[\w.-]+$/.exec(id)
+  return pair?.[1] ?? id
+}
+
 /** Native multi-turn wire projection, not the SDK's single-user state encoder. */
 export async function decisionsInput(ctx: Context, messages: readonly RequestMessage[], signal: AbortSignal): Promise<DecisionsInputItem[]> {
   const input: DecisionsInputItem[] = []
@@ -192,7 +199,7 @@ export async function decisionsInput(ctx: Context, messages: readonly RequestMes
     let content: DecisionsContent[] = []
     const flush = (): void => {
       if (!content.length) return
-      if (message.role === 'tool') input.push({ type: 'function_call_output', call_id: message.toolCallId, output: content })
+      if (message.role === 'tool') input.push({ type: 'function_call_output', call_id: decisionsCallId(message.toolCallId), output: content })
       else input.push({ role: message.role, content })
       content = []
     }
@@ -204,11 +211,11 @@ export async function decisionsInput(ctx: Context, messages: readonly RequestMes
         content.push({ type: 'input_image', image_url: `data:${image.ref.mediaType};base64,${Buffer.from(image.data).toString('base64')}` })
       } else if (block.type === 'tool-call') {
         flush()
-        input.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: block.arguments })
+        input.push({ type: 'function_call', call_id: decisionsCallId(block.id), name: block.name, arguments: block.arguments })
       }
     }
     if (message.role === 'tool' && !content.length) {
-      input.push({ type: 'function_call_output', call_id: message.toolCallId, output: '' })
+      input.push({ type: 'function_call_output', call_id: decisionsCallId(message.toolCallId), output: '' })
     }
     flush()
   }

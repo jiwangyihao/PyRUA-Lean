@@ -16,15 +16,16 @@ test('native projection keeps complete public roles, images and exact pending ar
     { role: 'user', content: [{ type: 'image', attachment: ref }] },
     { role: 'assistant', source: { replay: { reasoning: 'PRIVATE_REPLAY' } }, content: [
       { type: 'reasoning', text: 'PRIVATE_REASONING' },
-      { type: 'tool-call', id: 'done', name: 'run_code', arguments: '{}' },
+      { type: 'tool-call', id: 'call_done|fc_prior', name: 'run_code', arguments: '{}' },
     ] },
-    { role: 'tool', toolCallId: 'done', content: [{ type: 'text', text: 'real result' }] },
+    { role: 'tool', toolCallId: 'call_done|fc_prior', content: [{ type: 'text', text: 'real result' }] },
     { role: 'assistant', content: [{ type: 'tool-call', id: 'pending', name: 'run_code', arguments: args }] },
   ]
   const observed = await sourceWire(messages, attachments)
   assert.deepEqual(observed.proof.items.slice(0, 3).map(item => item.role), ['system', 'developer', 'user'])
   assert.equal(observed.proof.items[3].type, 'function_call')
   assert.equal(observed.proof.items[4].type, 'function_call_output')
+  assert.deepEqual(observed.proof.items.slice(3, 5).map(item => item.call_id), ['call_done', 'call_done'])
   assert.equal(observed.proof.items[5].role, 'assistant')
   assert.equal(observed.pending.length, 1)
   assert.equal(observed.pending[0].arguments_sha256, sha256(args))

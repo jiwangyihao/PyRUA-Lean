@@ -43,6 +43,7 @@ function omittedImage(ref) {
 export async function sourceWire(messages, attachments, signal) {
   const answered = new Set(messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
   const wire = [], pending = [], calls = []
+  const providerCallId = id => /^call_[\w.-]+\|fc_[\w.-]+$/.test(id) ? id.slice(0, id.indexOf('|')) : id
   let images = 0, pixels = 0, byteUpperBound = 0
   for (const message of messages) {
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role)) throw new Error('UnknownPublicRole')
@@ -50,7 +51,7 @@ export async function sourceWire(messages, attachments, signal) {
     let emitted = false
     const flush = () => {
       if (!content.length) return
-      wire.push(message.role === 'tool' ? { type: 'function_call_output', call_id: message.toolCallId, output: content }
+      wire.push(message.role === 'tool' ? { type: 'function_call_output', call_id: providerCallId(message.toolCallId), output: content }
         : { role: message.role, content })
       emitted = true
       content = []
@@ -69,7 +70,7 @@ export async function sourceWire(messages, attachments, signal) {
             text: PENDING + JSON.stringify({ id: block.id, name: block.name, arguments: block.arguments }) })
         } else {
           flush()
-          wire.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: block.arguments })
+          wire.push({ type: 'function_call', call_id: providerCallId(block.id), name: block.name, arguments: block.arguments })
           emitted = true
         }
       } else if (block.type === 'image' && !block.offloaded) {
@@ -89,7 +90,7 @@ export async function sourceWire(messages, attachments, signal) {
       }
     }
     flush()
-    if (message.role === 'tool' && !emitted) wire.push({ type: 'function_call_output', call_id: message.toolCallId, output: '' })
+    if (message.role === 'tool' && !emitted) wire.push({ type: 'function_call_output', call_id: providerCallId(message.toolCallId), output: '' })
     byteUpperBound += 4096
   }
   byteUpperBound += Buffer.byteLength(JSON.stringify(wire))

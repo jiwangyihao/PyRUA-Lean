@@ -61,6 +61,17 @@ test('native wire keeps closed calls and exact current call context, without a s
   assert.doesNotMatch(JSON.stringify(wire), /PRIVATE_/)
 })
 
+test('Responses composite ids pair multiple historical results without changing the source log', async () => {
+  const f = contextFixture()
+  const ids = ['call_move|fc_first', 'call_state|fc_second']
+  const messages = [{ role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'run_code', arguments: '{}' })) },
+    ...ids.map((id, index) => ({ role: 'tool', toolCallId: id, content: index ? [{ type: 'text', text: 'observed' }] : [] }))]
+  const wire = await decisionsInput(f.ctx, messages, signal())
+  assert.deepEqual(wire.map(item => [item.type, item.call_id]), [
+    ['function_call','call_move'], ['function_call','call_state'], ['function_call_output','call_move'], ['function_call_output','call_state']])
+  assert.deepEqual(messages[0].content.map(block => block.id), ids)
+})
+
 test('reasoning/replay getters are not consumed and offloaded images are not resurrected', async () => {
   const f = contextFixture()
   const hidden = { type: 'reasoning', get text() { assert.fail('private reasoning must not be read') } }
