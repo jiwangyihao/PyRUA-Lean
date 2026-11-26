@@ -223,6 +223,163 @@ class FormalEvidenceTests(unittest.TestCase):
             render.validate_formal_segments([self.segment(None, 1, [disturbance], [changed, stop])], "early_stop")
 
 
+class RldxEligibilityTests(unittest.TestCase):
+    PROFILE = {"model_manifest_sha256": "a" * 64, "max_chunks": 40,
+               "action_steps_per_chunk": 8, "settle_patience": 999}
+
+    def fixture(self, directory, *, native=False, no_vla=False):
+        root = Path(directory)
+        raw = {"episode": "profile-contract", "arm": "baseline" if native else "harness",
+               "task": "ScrubCuttingBoard", "seed": 2, "model": "contract-model", "effort": "high",
+               "boot_id": "contract-boot", "no_vla": no_vla, "started_ns": 10, "ended_ns": 90}
+        if not no_vla:
+            raw["rldx_profile"] = dict(self.PROFILE)
+        take = render.Take(root / "take.json", "0" * 64, raw, [], [])
+        qualification = {**raw, "schema": "pyrua-demo-model-qualification-v1", "qualified": True,
+                         "environment_success": True, "host_status": "completed", "transport_terminal": None,
+                         "actual_requests": 2, "stateful_calls": 1, "started_ns": 0, "ended_ns": 100}
+        if not no_vla:
+            qualification["rldx_profile"] = dict(self.PROFILE)
+        result = {"task": raw["task"], "seed": raw["seed"], "status": "completed", "success": True,
+                  "no_vla": no_vla, **({"rldx_profile": dict(self.PROFILE)} if not no_vla else {})}
+        if native:
+            qualification.update(schema="pyrua-demo-native-qualification-v1", arm="original-1.0/cells",
+                                 reasoning_effort=raw["effort"], started_monotonic_ns=0, ended_monotonic_ns=100,
+                                 vla_model_path="/pinned/rldx/checkpoint",
+                                 rldx_environment={"RLDX_MAX_CHUNKS": "40", "RLDX_ACTION_STEPS_PER_CHUNK": "8",
+                                                   "RLDX_SETTLE_PATIENCE": "999"})
+            result = {"task": raw["task"], "seed": raw["seed"], "status": "completed", "environment_success": True,
+                      "robot": "robocasa", "model": raw["model"], "reasoning_effort": raw["effort"],
+                      "task_language": "Scrub the cutting board.",
+                      "host": {"primitive_set": "full", "boot_options": {"env_only": False,
+                               "vla_model_path": qualification["vla_model_path"]}}}
+            (root / "launch.json").write_text(json.dumps(qualification), encoding="utf-8")
+            qualification["launch_sha256"] = render.digest(root / "launch.json")
+            calls = [{"tool": "rldx_skill", "stateful": True, "ok": True, "error": None, "env_steps": 320,
+                      "kwargs": {"prompt": result["task_language"], "max_chunks": 70,
+                                 "n_action_steps": 8, "settle_patience": 999},
+                      "summary": {"chunks": 40, "steps_applied": 320, "status": "cap"}}]
+            (root / "calls.jsonl").write_text("".join(json.dumps(v) + "\n" for v in calls), encoding="utf-8")
+            qualification["calls_sha256"] = render.digest(root / "calls.jsonl")
+        return take, qualification, result
+
+    def bind(self, take, qualification, result):
+        root = take.path.parent
+        (root / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        if qualification["schema"] == "pyrua-demo-native-qualification-v1":
+            qualification.update(original_result="result.json", result_sha256=render.digest(root / "result.json"))
+        else:
+            qualification["source"] = {"path": "result.json", "sha256": render.digest(root / "result.json")}
+        (root / "qualification.json").write_text(json.dumps(qualification), encoding="utf-8")
+        return {"path": "qualification.json", "sha256": render.digest(root / "qualification.json")}
+
+    def test_full_rldx_only_allows_matched_async_admission(self):
+        left = {"no_vla": False, "rldx_profile": dict(self.PROFILE)}
+        right = {"no_vla": False, "rldx_profile": dict(self.PROFILE)}
+        render.validate_policy_pair(left, right, "async_admission")
+        for mode in ("acceptance", "early_stop", "evolution"):
+            with self.subTest(mode=mode), self.assertRaises(render.InputError):
+                render.validate_policy_pair(left, right, mode)
+        for key, value in (("model_manifest_sha256", "b" * 64), ("max_chunks", 70),
+                           ("action_steps_per_chunk", 4), ("settle_patience", 5)):
+            with self.subTest(key=key), self.assertRaises(render.InputError):
+                render.validate_policy_pair(left, {**right, "rldx_profile": {**self.PROFILE, key: value}}, "async_admission")
+        for profile in (None, {}, {**self.PROFILE, "max_chunks": 40.0}, {**self.PROFILE, "extra": 1},
+                        {**self.PROFILE, "model_manifest_sha256": "A" * 64}):
+            with self.subTest(profile=profile), self.assertRaises(render.InputError):
+                render.validate_policy_pair(left, {**right, "rldx_profile": profile}, "async_admission")
+        with self.assertRaises(render.InputError):
+            render.validate_policy_pair(left, {"no_vla": True}, "async_admission")
+
+    def test_qualification_and_underlying_result_each_bind_profile(self):
+        for source in ("qualification", "result"):
+            for key, value in (("model_manifest_sha256", "b" * 64), ("max_chunks", 70),
+                               ("action_steps_per_chunk", 4), ("settle_patience", 5)):
+                with self.subTest(source=source, key=key), tempfile.TemporaryDirectory() as directory:
+                    take, qualification, result = self.fixture(directory)
+                    target = qualification if source == "qualification" else result
+                    target["rldx_profile"][key] = value
+                    with self.assertRaises(render.InputError):
+                        render.validate_qualification(take, self.bind(take, qualification, result))
+        with tempfile.TemporaryDirectory() as directory:
+            take, qualification, result = self.fixture(directory)
+            render.validate_qualification(take, self.bind(take, qualification, result))
+            for key in ("rldx_profile", "no_vla"):
+                missing = {k: v for k, v in result.items() if k != key}
+                with self.subTest(missing=key), self.assertRaises(render.InputError):
+                    render.validate_qualification(take, self.bind(take, qualification, missing))
+
+    def test_native_launch_robot_and_actual_macro_are_all_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            take, qualification, result = self.fixture(directory, native=True)
+            sources = render.validate_qualification(take, self.bind(take, qualification, result))
+            self.assertEqual({Path(s["path"]).name for s in sources},
+                             {"qualification.json", "result.json", "launch.json", "calls.jsonl"})
+        for fault in ("checkpoint", "environment", "profile", "robot", "hash", "missing-macro", "no-actuation", "too-many-steps"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                take, qualification, result = self.fixture(directory, native=True)
+                root = Path(directory)
+                if fault == "checkpoint":
+                    result["host"]["boot_options"]["vla_model_path"] = "/other/checkpoint"
+                elif fault in {"environment", "profile"}:
+                    launch = json.loads((root / "launch.json").read_text())
+                    if fault == "environment":
+                        launch["rldx_environment"]["RLDX_ACTION_STEPS_PER_CHUNK"] = "4"
+                    else:
+                        launch["rldx_profile"]["model_manifest_sha256"] = "b" * 64
+                    (root / "launch.json").write_text(json.dumps(launch), encoding="utf-8")
+                    qualification["launch_sha256"] = render.digest(root / "launch.json")
+                elif fault == "robot":
+                    result["host"]["boot_options"]["env_only"] = True
+                elif fault == "hash":
+                    qualification["launch_sha256"] = "0" * 64
+                else:
+                    call = json.loads((root / "calls.jsonl").read_text())
+                    if fault == "missing-macro":
+                        call["tool"] = "set_gripper"
+                    elif fault == "no-actuation":
+                        call["summary"].update(chunks=0, steps_applied=0)
+                        call["env_steps"] = 0
+                    else:
+                        call["summary"]["steps_applied"] = call["env_steps"] = 321
+                    (root / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+                    qualification["calls_sha256"] = render.digest(root / "calls.jsonl")
+                with self.assertRaises(render.InputError):
+                    render.validate_qualification(take, self.bind(take, qualification, result))
+
+    def test_admitted_macro_cannot_borrow_another_checkpoint_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            take, _, _ = self.fixture(directory)
+            refs = []
+            for name in ("host.json", "physical.json"):
+                path = Path(directory) / name
+                path.write_text("{}", encoding="utf-8")
+                refs.append({"path": name, "sha256": render.digest(path), "pointer": ""})
+            host = {"root_call_id": "root", "call_id": "macro", "start_ns": 30, "end_ns": 70,
+                    "clock": "host_monotonic_ns", "raw_sources": [refs[0]]}
+            physical = {"root_call_id": "root", "action_call_id": "macro", "name": "rldx_skill",
+                        "start_ns": 1, "end_ns": 5, "clock": "bridge_monotonic_ns", "motion_observed": True,
+                        "raw_sources": [refs[1]], "rldx_execution": {"rldx_profile": dict(self.PROFILE)}}
+            raw = {"kind": "admit", "outcome": "admitted", "actual_judgment": True, "execution_completed": True,
+                   "run_id": "run", "call_id": "root", "clock": "host_monotonic_ns", "action_call_ids": ["macro"],
+                   "action_spans": [host], "independent_physical_actions": [physical],
+                   "execution_span": {"start_ns": 20, "end_ns": 80, "clock": "host_monotonic_ns", "raw_sources": [refs[0]]}}
+            event = render.Event(0, "admit", 20, 20, "contract-only", None, raw)
+            render.verified_metric_fields(take, event, raw)
+            physical["rldx_execution"]["rldx_profile"]["model_manifest_sha256"] = "b" * 64
+            with self.assertRaisesRegex(render.InputError, "physical action profile"):
+                render.verified_metric_fields(take, event, raw)
+
+    def test_no_vla_contract_and_policy_labels_remain_explicit(self):
+        for mode in render.MODES:
+            render.validate_policy_pair({"no_vla": True}, {"no_vla": True}, mode)
+        with tempfile.TemporaryDirectory() as directory:
+            take, qualification, result = self.fixture(directory, no_vla=True)
+            render.validate_qualification(take, self.bind(take, qualification, result))
+            self.assertEqual(render.policy_label(take.raw), "no-VLA")
+            self.assertIn("RLDX", render.policy_label({**take.raw, "no_vla": False}))
+
+
 class QuantitativeCardTests(unittest.TestCase):
     """Small arithmetic examples, not capture fixtures or performance claims."""
 

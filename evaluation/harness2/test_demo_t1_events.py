@@ -43,6 +43,8 @@ class Capture:
                        "agentId": "agent", "host": "host-node", "monotonicNs": str(BASE)}]
         self.bridge = []
         self.context = []
+        self.metadata = {"episode": EPISODE}
+        self.initial = {"episode": EPISODE, "initial": state(0, 0.04)}
 
     def plugin(self, kind, when, **data):
         event = {"type": PREFIX + kind, "seq": len(self.events) + 1,
@@ -100,8 +102,8 @@ class Capture:
         host = self.path / "host"
         (host / "control").mkdir(parents=True, exist_ok=True)
         (self.path / "sim").mkdir(exist_ok=True)
-        (host / "episode.json").write_text(json.dumps({"episode": EPISODE}), encoding="utf-8")
-        (host / "initial.json").write_text(json.dumps({"episode": EPISODE, "initial": state(0, 0.04)}), encoding="utf-8")
+        (host / "episode.json").write_text(json.dumps(self.metadata), encoding="utf-8")
+        (host / "initial.json").write_text(json.dumps(self.initial), encoding="utf-8")
         if journal:
             file = host / "control/dsh-home/sessions/main/session.v4.jsonl"
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +248,154 @@ def test_read_only_candidate_is_not_a_handoff(tmp_path):
     capture.trace = [v for v in capture.trace if v.get("callId") != "candidate/action"]
     capture.bridge = capture.bridge[:2]
     assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+def rldx_admitted(path):
+    capture = admitted(path)
+    profile = {"model_manifest_sha256": "a" * 64, "max_chunks": 40,
+               "action_steps_per_chunk": 8, "settle_patience": 999}
+    capture.metadata.update(no_vla=False, rldx_profile=dict(profile))
+    capture.initial.update(no_vla=False, primitives="full", vla_enabled=True, rldx_profile=dict(profile))
+    instruction = "Scrub the cutting board."
+    capture.initial["initial"]["task_language"] = instruction
+    code = "await tools.rldx_skill({})"
+    for event in capture.events:
+        if event["type"] == PREFIX + "prewrite-end":
+            event["data"]["candidate"]["candidateCode"] = code
+        elif event["type"] == PREFIX + "execution-start":
+            event["data"]["arguments"] = json.dumps({"code": code, "description": DESCRIPTION})
+    for row in capture.trace:
+        if row.get("callId") == "candidate" and row["event"] == "tools/execute-start":
+            row["arguments"] = json.dumps({"code": code, "description": DESCRIPTION})
+        if row.get("callId") == "candidate/action":
+            row["name"] = "rldx_skill"
+            if row["event"] == "tools/execute-start":
+                row["arguments"] = {}
+            elif row["event"] == "tools/result":
+                row["result"] = {"isError": False, "content": [], "structuredContent": {"value": {
+                    "status": "cap", "chunks_used": 40, "steps_applied": 320, "max_chunks": 40,
+                    "instruction": instruction, "base_clip": None}}}
+    capture.bridge[-2].update(name="rldx_skill", arguments={"prompt": instruction, "base_clip": None,
+                             "max_chunks": 70, "force_reset": False, "n_action_steps": 8,
+                             "settle_patience": 999, "settle_eps": 0.012})
+    capture.bridge[-1]["name"] = "rldx_skill"
+    capture.bridge[-1]["value"]["log"] = {"tool": "rldx_skill", "result": {
+        "status": "cap", "chunks": 40, "steps_applied": 320, "effective_max_chunks": 40,
+        "effective_prompt": instruction, "base_clip": None}}
+    capture.bridge.insert(0, {"event": "boot_begin", "episode": EPISODE, "no_vla": False,
+                             "rldx_profile": dict(profile), "rldx_environment": {
+                                 "RLDX_MAX_CHUNKS": "40", "RLDX_ACTION_STEPS_PER_CHUNK": "8",
+                                 "RLDX_SETTLE_PATIENCE": "999"}})
+    return capture
+
+
+def test_real_rldx_macro_binds_nested_result_absolute_step_and_independent_motion(tmp_path):
+    capture = rldx_admitted(tmp_path)
+    events = collect_t1(capture.save())
+    event = event_of(events, "admit")
+    physical = event["independent_physical_actions"][0]
+    assert event["action_call_ids"] == ["candidate/action"]
+    assert physical["name"] == "rldx_skill" and physical["native_step"] == 2
+    assert physical["motion_observed"] is True
+    assert physical["clock"] == "bridge_monotonic_ns" and physical["start_ns"] == 20
+    assert event["action_spans"][0]["start_ns"] == BASE + 141
+    assert event["execution_span"]["end_ns"] == BASE + 200
+    proof = physical["rldx_execution"]
+    assert proof["steps_applied"] == 320 and proof["chunks"] == proof["effective_max_chunks"] == 40
+    assert proof["rldx_profile"] == capture.metadata["rldx_profile"]
+    assert {Path(ref["path"]).name for ref in physical["raw_sources"]} == {"bridge.jsonl", "episode.json", "initial.json"}
+    assert PRIVATE not in json.dumps(events) and "Scrub the cutting board." not in json.dumps(events)
+    for reference in physical["raw_sources"]:
+        assert isinstance(select(reference), dict)
+
+
+@pytest.mark.parametrize("fault", ["missing-native-result", "missing-host-result", "mismatched-result", "wrong-instruction",
+                                   "unmatched-arguments", "missing-motion", "non-actuating", "unchanged-state",
+                                   "missing-state", "old-step", "wrong-cap", "wrong-status", "missing-profile",
+                                   "wrong-checkpoint", "wrong-parameters", "missing-boot", "wrong-environment"])
+def test_rldx_admission_requires_matched_actuating_native_macro(tmp_path, fault):
+    capture = rldx_admitted(tmp_path)
+    end = capture.bridge[-1]["value"]
+    native = end["log"]["result"]
+    host_result = next(v["result"] for v in capture.trace
+                       if v.get("callId") == "candidate/action" and v["event"] == "tools/result")
+    value = host_result["structuredContent"]["value"]
+    if fault == "missing-native-result":
+        del end["log"]["result"]
+    elif fault == "missing-host-result":
+        del host_result["structuredContent"]
+    elif fault == "mismatched-result":
+        value["steps_applied"] = 319
+    elif fault == "wrong-instruction":
+        capture.bridge[-2]["arguments"]["prompt"] = "Unrelated task."
+    elif fault == "unmatched-arguments":
+        capture.bridge[-2]["arguments"]["settle_eps"] = 0.02
+    elif fault == "missing-motion":
+        capture.bridge = capture.bridge[:-2]
+    elif fault == "non-actuating":
+        native.update(chunks=0, steps_applied=0)
+        value.update(chunks_used=0, steps_applied=0)
+    elif fault == "unchanged-state":
+        end["state"] = state(2, 0.08)["state"]
+    elif fault == "missing-state":
+        del end["state"]
+    elif fault == "old-step":
+        end["step"] = 1
+    elif fault == "wrong-cap":
+        native["effective_max_chunks"] = value["max_chunks"] = 70
+    elif fault == "wrong-status":
+        native["status"] = value["status"] = "error"
+    elif fault == "missing-profile":
+        del capture.metadata["rldx_profile"]
+    elif fault == "wrong-checkpoint":
+        capture.initial["rldx_profile"]["model_manifest_sha256"] = "b" * 64
+    elif fault == "wrong-parameters":
+        capture.metadata["rldx_profile"]["action_steps_per_chunk"] = 4
+    elif fault == "missing-boot":
+        capture.bridge.pop(0)
+    else:
+        capture.bridge[0]["rldx_environment"]["RLDX_MAX_CHUNKS"] = "70"
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+@pytest.mark.parametrize("field", ["prompt", "base_clip", "max_chunks", "force_reset",
+                                   "n_action_steps", "settle_patience", "settle_eps"])
+def test_rldx_bridge_arguments_cannot_borrow_missing_request_defaults(tmp_path, field):
+    capture = rldx_admitted(tmp_path)
+    del capture.bridge[-2]["arguments"][field]
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+@pytest.mark.parametrize("field,value", [("max_chunks", 70.0), ("max_chunks", "70"),
+                                          ("n_action_steps", 8.0), ("settle_patience", 999.0),
+                                          ("force_reset", 0), ("settle_eps", "0.012")])
+def test_rldx_bridge_arguments_must_already_have_native_types(tmp_path, field, value):
+    capture = rldx_admitted(tmp_path)
+    capture.bridge[-2]["arguments"][field] = value
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+def test_native_default_expansion_preserves_exact_explicit_arguments(tmp_path):
+    capture = admitted(tmp_path)
+    start = next(v for v in capture.trace if v.get("callId") == "candidate/action" and v["event"] == "tools/execute-start")
+    del start["arguments"]["steps"]
+    capture.bridge[-2]["arguments"]["steps"] = 10
+    assert event_of(collect_t1(capture.save()), "admit")["call_id"] == "candidate"
+
+
+@pytest.mark.parametrize("unreported", [False, True])
+def test_unrelated_host_prevalidation_failure_does_not_discard_matched_execution(tmp_path, unreported):
+    capture = rldx_admitted(tmp_path)
+    identity = {"episode": EPISODE, "sessionId": "session", "agentId": "agent", "nested": True,
+                "callId": "predecessor/invalid", "name": "move_to"}
+    payload = {"value": {}} if unreported else {"error": "ValueError: target exceeds 0.3 m reach"}
+    capture.trace.extend([
+        dict(identity, event="tools/execute-start", monotonicNs=str(BASE + 40), arguments={"xyz": [20, 20, 20]}),
+        dict(identity, event="tools/execute-end", monotonicNs=str(BASE + 45)),
+        dict(identity, event="tools/result", monotonicNs=str(BASE + 46),
+             result={"isError": not unreported, "content": [{"type": "text", "text": json.dumps(payload)}]}),
+    ])
+    assert any(e["kind"] == "admit" for e in collect_t1(capture.save())) is (not unreported)
 
 
 def test_three_positive_judgments_without_dispatch_are_not_handoffs(tmp_path):

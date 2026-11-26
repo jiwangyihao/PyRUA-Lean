@@ -31,6 +31,11 @@ host_status:"completed", transport_terminal:null, positive actual_requests and
 stateful_calls, and source:{path,sha256} pointing to the raw result. That last
 source path is relative to the qualification JSON. Native baseline receipts
 (pyrua-demo-native-qualification-v1) are accepted with their original field names.
+Full RLDX is eligible only for async_admission: both takes, their qualifications
+and underlying results must bind the same exact rldx_profile (checkpoint manifest
+SHA-256, max_chunks=40, action_steps_per_chunk=8, settle_patience=999). Native
+original results instead bind the qualification's hashed launch and calls ledger
+to the full robot's checkpoint configuration. Legacy no_vla:true is unchanged.
 Formal event sources identify one exact record: source.pointer is an RFC6901
 JSON pointer (default root); JSONL additionally needs a 1-based source.line.
 The selected record must match episode, kind, start_ns, end_ns and value (including
@@ -335,6 +340,32 @@ def pack_lanes(events: list[Event]) -> tuple[dict[int, int], int]:
     return result, max(1, len(ends))
 
 
+def validate_rldx_profile(value: Any) -> dict:
+    limits = {"max_chunks": 40, "action_steps_per_chunk": 8, "settle_patience": 999}
+    require(isinstance(value, dict) and set(value) == {"model_manifest_sha256", *limits},
+            "RLDX needs the exact checkpoint/parameter profile")
+    require(isinstance(value["model_manifest_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["model_manifest_sha256"]) is not None,
+            "RLDX model_manifest_sha256 must be lowercase SHA-256")
+    for key, expected in limits.items():
+        require(type(value[key]) is int and value[key] == expected, f"RLDX profile mismatch: {key}")
+    return value
+
+
+def validate_policy_pair(left: dict, right: dict, mode: str) -> None:
+    require(type(left.get("no_vla")) is bool and type(right.get("no_vla")) is bool,
+            "Every take must explicitly declare boolean no_vla")
+    require(left["no_vla"] == right["no_vla"], "Pair mismatch: no_vla")
+    if not left["no_vla"]:
+        require(mode == "async_admission", "Full RLDX takes are only eligible for async_admission")
+        require(same_json(validate_rldx_profile(left.get("rldx_profile")),
+                          validate_rldx_profile(right.get("rldx_profile"))), "Pair mismatch: rldx_profile")
+
+
+def policy_label(raw: dict) -> str:
+    return "no-VLA" if raw["no_vla"] else "RLDX · 匹配检查点 / 参数"
+
+
 def load_take(path: Path) -> Take:
     from PIL import Image
 
@@ -344,7 +375,9 @@ def load_take(path: Path) -> Take:
         text(raw.get(key), key)
     require(raw["arm"] in {"baseline", "harness"}, "Unknown take arm")
     integer(raw.get("seed"), "seed")
-    require(raw.get("no_vla") is True, "Every take must explicitly declare no_vla:true")
+    require(type(raw.get("no_vla")) is bool, "Every take must explicitly declare boolean no_vla")
+    if not raw["no_vla"]:
+        validate_rldx_profile(raw.get("rldx_profile"))
     start = integer(raw.get("started_ns"), "started_ns")
     end = integer(raw.get("ended_ns"), "ended_ns")
     require(end > start, "Take must have a positive measured duration")
@@ -416,6 +449,7 @@ def load_plan(path: Path) -> Plan:
                 "Pair requires two separate recorded takes")
         for key in ("task", "seed", "model", "effort", "no_vla"):
             require(left.raw[key] == right.raw[key], f"Pair mismatch: {key}")
+        validate_policy_pair(left.raw, right.raw, raw["mode"])
         for take in (left, right):
             validate_evidence(take, raw["mode"])
         for camera in ("main_size", "wrist_size"):
@@ -647,7 +681,7 @@ class Painter:
         title = "工程验收·无模型 — " + self.plan.raw["title"] if self.acceptance else self.plan.raw["title"]
         self.line(draw, (24, 14), title, 32, "#e8b365" if self.acceptance else "#e6edf3", 1860)
         meta = segment.left.raw
-        self.line(draw, (24, 58), f"{segment.title} · {meta['task']} · seed={meta['seed']} · no-VLA", 24, width=1840)
+        self.line(draw, (24, 58), f"{segment.title} · {meta['task']} · seed={meta['seed']} · {policy_label(meta)}", 24, width=1840)
         mode = "非策略比较；无模型成功或收益结论" if self.acceptance else f"model={meta['model']} · effort={meta['effort']}"
         self.line(draw, (24, 99), mode, 18, "#a2a9b7", 1140)
         playback = "共同焦点 1×" if focus else f"共同播放 {float(rate):g}×"
@@ -668,7 +702,8 @@ class Painter:
         if self.acceptance:
             lines = ["真实录制 / 静止保持 · 仅核对采集、对时、排版与导出", "不是模型演示、策略比较、成功率或反事实收益证据"]
         else:
-            lines = ["相同任务 / seed / model / effort；每段独立配对，no-VLA", "仅显示来源中已有的事件与测量；不外推速度收益或成功率"]
+            policies = " / ".join(dict.fromkeys(policy_label(segment.left.raw) for segment in self.plan.segments))
+            lines = [f"相同任务 / seed / model / effort；每段独立配对，{policies}", "仅显示来源中已有的事件与测量；不外推速度收益或成功率"]
         lines += ["共同墙钟起点、共同播放速度；焦点区间双方均为 1×", "不跳过等待，不补造机器人运动；无新观测时保持已观测图像",
                   "已结束的一侧冻结本 take 计时，不把结束后的画面保持算作等待"]
         if outro:
@@ -683,14 +718,15 @@ class Painter:
         draw = self.ImageDraw.Draw(canvas)
         phase = {"cold": "冷启动", "warm": "热复用"}.get(card["phase"], "独立配对")
         self.line(draw, (80, 70), f"{phase} · 本对实测数字  {index + 1}/{len(self.metric_cards)}", 40, width=1760)
-        self.line(draw, (80, 132), f"{card['title']} · seed={card['seed']} · no-VLA", 24, width=1760)
+        meta = self.plan.segments[index].left.raw
+        self.line(draw, (80, 132), f"{card['title']} · seed={card['seed']} · {policy_label(meta)}", 24, width=1760)
         self.line(draw, (80, 178), "Δ = Harness − Baseline；只描述本对，不外推提速、节省或成功率", 24, "#e8b365", 1760)
         if 'task_outcomes' in card:
             def task_label(arm):
                 outcome = card['task_outcomes'][arm]
                 task = '成功' if outcome['success'] else '未完成'
                 return task + ('（达到调用上限）' if outcome['host_status'] == 'call_budget' else '')
-            self.line(draw, (80, 212), '模拟器叠碗结果：原版 ' + task_label('baseline')
+            self.line(draw, (80, 212), f"模拟器任务结果（{meta['task']}）：原版 " + task_label('baseline')
                       + ' ｜ Harness ' + task_label('harness'), 20, width=1760)
         for x, label, width in ((80, "指标 / 单位", 560), (650, "Baseline", 350),
                                 (1060, "Harness", 350), (1470, "本对 Δ", 350)):
@@ -1021,6 +1057,11 @@ def verified_metric_fields(take: Take, event: Event, record: dict) -> list[dict]
             host_refs.update(bind_refs(span["raw_sources"], "admit action span"))
         for span in event.raw["independent_physical_actions"]:
             refs = bind_refs(span["raw_sources"], "admit physical action")
+            if span.get("name") in {"rldx_skill", "rldx_arm"}:
+                macro = span.get("rldx_execution")
+                require(take.raw.get("no_vla") is False and isinstance(macro, dict)
+                        and same_json(macro.get("rldx_profile"), take.raw.get("rldx_profile")),
+                        "RLDX physical action profile differs from the qualified take")
             require(bool(refs - host_refs), "Admit physical action needs independent evidence, not the host span alone")
     if "child_wait_intervals" in event.raw:
         waits = event.raw["child_wait_intervals"]
@@ -1196,6 +1237,72 @@ def validate_capture(take: Take, reference: dict) -> list[dict]:
     return [capture, {"path": str(header_path.resolve()), "sha256": digest(header_path)}]
 
 
+def validate_native_rldx(take: Take, qualification: dict, proof_path: Path,
+                         result: dict, result_path: Path) -> list[dict]:
+    """Bind unmodified original results to the actual launch, robot and call ledger."""
+    profile = take.raw["rldx_profile"]
+    launch_ref = verified_source(take, {"path": str(proof_path.parent / "launch.json"),
+                                       "sha256": qualification.get("launch_sha256")}, "RLDX launch")
+    launch = read_json(Path(launch_ref["path"]))
+    for key in ("schema", "episode", "arm", "task", "seed", "model", "reasoning_effort", "boot_id", "no_vla"):
+        require(same_json(launch.get(key), qualification.get(key)), f"RLDX launch mismatch: {key}")
+    require(same_json(validate_rldx_profile(launch.get("rldx_profile")), profile),
+            "RLDX launch mismatch: rldx_profile")
+    environment = {"RLDX_MAX_CHUNKS": "40", "RLDX_ACTION_STEPS_PER_CHUNK": "8", "RLDX_SETTLE_PATIENCE": "999"}
+    require(launch.get("rldx_environment") == qualification.get("rldx_environment") == environment,
+            "RLDX launch must attest the pinned effective parameters")
+    checkpoint = text(launch.get("vla_model_path"), "RLDX vla_model_path")
+    require(Path(checkpoint).is_absolute() and qualification.get("vla_model_path") == checkpoint,
+            "RLDX checkpoint selection mismatch")
+    host = result.get("host") or {}
+    options = host.get("boot_options") or {}
+    require(result.get("robot") == "robocasa" and host.get("primitive_set") == "full"
+            and options.get("env_only") is False
+            and ("vla_enabled" not in options or options["vla_enabled"] is True)
+            and options.get("vla_model_path") == checkpoint, "Native result RLDX robot/checkpoint mismatch")
+    for key in ("model", "reasoning_effort"):
+        require(result.get(key) == qualification.get(key), f"Native result mismatch: {key}")
+    if "no_vla" in result:
+        require(result["no_vla"] is False, "Native result contradicts full RLDX")
+    if "rldx_profile" in result:
+        require(same_json(validate_rldx_profile(result["rldx_profile"]), profile), "Native result RLDX profile mismatch")
+    calls_ref = verified_source(take, {"path": str(result_path.parent / "calls.jsonl"),
+                                      "sha256": qualification.get("calls_sha256")}, "RLDX actual calls")
+    calls = []
+    with Path(calls_ref["path"]).open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                row = json.loads(line, parse_constant=_bad_constant, object_pairs_hook=_unique_object)
+                require(isinstance(row, dict), "RLDX calls ledger needs native records")
+                if row.get("tool") in {"rldx_skill", "rldx_arm"}:
+                    calls.append(row)
+    instruction = result.get("task_language")
+    require(isinstance(instruction, str) and bool(instruction.strip()), "Native result needs live task_language")
+    actuating = False
+    for call in calls:
+        arguments, summary = call.get("kwargs"), call.get("summary")
+        require(isinstance(arguments, dict) and arguments.get("prompt") == instruction
+                and isinstance(summary, dict) and call.get("stateful") is True,
+                "RLDX actual call must bind the live task and native result")
+        # Requested defaults (notably max_chunks=70) may be overridden by the
+        # hashed launch's environment. Never confuse the request with the cap.
+        for key in ("max_chunks", "n_action_steps", "settle_patience"):
+            integer(arguments.get(key), f"RLDX requested {key}", 1)
+        if call.get("ok") is not True or call.get("error"):
+            continue
+        chunks = integer(summary.get("chunks"), "RLDX native chunks")
+        steps = integer(summary.get("steps_applied"), "RLDX native steps_applied")
+        require(chunks <= profile["max_chunks"] and steps <= chunks * profile["action_steps_per_chunk"]
+                and type(call.get("env_steps")) is int and call["env_steps"] == steps,
+                "RLDX actual call exceeds or contradicts pinned parameters")
+        if "effective_max_chunks" in summary:
+            require(summary["effective_max_chunks"] == profile["max_chunks"], "RLDX effective_max_chunks mismatch")
+        require(summary.get("status") in {"cap", "success", "settled"}, "RLDX actual call lacks an actuating result")
+        actuating |= steps > 0
+    require(actuating, "Full RLDX needs an actual actuating macro, not only a launch declaration")
+    return [launch_ref, calls_ref]
+
+
 def validate_qualification(take: Take, reference: dict, *, evolution=False) -> list[dict]:
     proof = verified_source(take, reference, "verification.qualification")
     proof_path = Path(proof["path"])
@@ -1204,7 +1311,11 @@ def validate_qualification(take: Take, reference: dict, *, evolution=False) -> l
     require(native or qualification.get("schema") == "pyrua-demo-model-qualification-v1",
             "Unknown model qualification schema")
     for key in ("episode", "task", "seed", "model", "boot_id", "no_vla"):
-        require(qualification.get(key) == take.raw[key], f"Qualification identity mismatch: {key}")
+        require(same_json(qualification.get(key), take.raw[key]), f"Qualification identity mismatch: {key}")
+    if take.raw["no_vla"] is False:
+        profile = validate_rldx_profile(take.raw.get("rldx_profile"))
+        require(same_json(validate_rldx_profile(qualification.get("rldx_profile")), profile),
+                "Qualification identity mismatch: rldx_profile")
     effort_key = "reasoning_effort" if native else "effort"
     require(qualification.get(effort_key) == take.raw["effort"], "Qualification effort mismatch")
     expected_arm = "original-1.0/cells" if native else take.raw["arm"]
@@ -1236,13 +1347,21 @@ def validate_qualification(take: Take, reference: dict, *, evolution=False) -> l
     source["path"] = str(local_path(proof_path.parent, source.get("path"), "qualification source"))
     raw_result = verified_source(take, source, "qualification source")
     require(raw_result["path"] != proof["path"], "Qualification cannot cite itself")
-    if evolution:
+    dependencies = []
+    if evolution or take.raw["no_vla"] is False:
         result = read_json(Path(raw_result['path']))
         require(result.get('status') == status and result.get('environment_success' if native else 'success') is success
                 and result.get('task') == take.raw['task'] and result.get('seed') == take.raw['seed'],
                 'Task outcome shown in the film differs from the native result')
         raw_result['task_outcome'] = {'success': success, 'host_status': status}
-    return [proof, raw_result]
+        if take.raw["no_vla"] is False:
+            if native:
+                dependencies = validate_native_rldx(take, qualification, proof_path, result, Path(raw_result["path"]))
+            else:
+                require(result.get("no_vla") is False
+                        and same_json(validate_rldx_profile(result.get("rldx_profile")), profile),
+                        "Raw result identity mismatch: rldx_profile/no_vla")
+    return [proof, raw_result, *dependencies]
 
 
 def validate_evidence(take: Take, mode: str) -> None:
@@ -1251,6 +1370,8 @@ def validate_evidence(take: Take, mode: str) -> None:
             "Take needs normalizer verification: pyrua-demo-verification-v1")
     require(verification.get("real_capture") is True and verification.get("clock") == "node_monotonic_ns",
             "Take must bind real node-monotonic camera evidence")
+    require(take.raw.get("no_vla") is True or (take.raw.get("no_vla") is False and mode == "async_admission"),
+            "Full RLDX takes are only eligible for async_admission")
     sources = validate_capture(take, verification.get("capture"))
     if mode == "acceptance":
         require(take.raw["model"] == "none" and take.raw["effort"] == "none"

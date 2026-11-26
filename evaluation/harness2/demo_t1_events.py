@@ -23,17 +23,19 @@ actual source field. Older monitor captures additionally support the measured
 context-source -> accepted-judgment interval, explicitly NOT full request latency.
 Historical prewrites lacking native endpoints are unobserved, not reconstructed.
 
-Physical primitives reuse round2_system1's COMPLETE ordered method/argument join.
-Their bridge_monotonic_ns spans remain separate from host_monotonic_ns spans,
-even when the numbers look similar. The parent must establish same-node camera
-eligibility. A stopped_early executor report is NOT a measured physical-halt
-instant: no stop_confirmed or confirmed_stop_ns is invented. Task success,
-recovery, qualification and matched disturbance are separate parent gates.
+Physical primitives use a complete ordered native method/argument join, with
+adapter defaults expanded and explicitly host-rejected pre-validation calls
+excluded only when no bridge call matches. RLDX additionally binds the live task,
+absolute recorded step, actual result and pinned profile. Independent changing
+bridge state is required; an actuator name or temporal proximity is not proof.
+Bridge clocks remain separate from host clocks. No physical halt, task success,
+recovery, qualification or matched disturbance is inferred here.
 """
 from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -55,6 +57,25 @@ IDENTITIES = {"run_id": "runId", "inference_id": "inferenceId", "call_id": "call
               "preceding_call_id": "precedingCallId"}
 CAUSE = re.compile(r"fault_category=([a-z_]+); must_stop=([0-9.eE+-]+); "
                    r"capture_fault=([0-9.eE+-]+); stop=(true|false)")
+RLDX = {"rldx_skill", "rldx_arm"}
+# Literal adapter defaults, never inferred from a nearby bridge call. Data-
+# dependent prompt text comes only from the episode's initial native state.
+DEFAULTS = {
+    "set_gripper": {"gripper": 1.0, "steps": 10},
+    "release": {"steps": 10},
+    "move_to": {"gripper": "hold", "step_clip": 0.02, "max_steps": 200, "tol": 0.012},
+    "move_delta": {"gripper": "hold", "step_clip": 0.02, "max_steps": 80},
+    "rotate_pitch": {"target_pitch": 0.6, "gripper": 1.0, "n": 12},
+    "scripted_grasp": {"approach_z": 0.10, "grasp_z_offset": 0.0, "step_clip": 0.02},
+    "navigate_to": {"tol": 0.20, "max_steps": 300, "gripper": "hold"},
+    "move_base": {"forward": 0.0, "lateral": 0.0, "turn": 0.0, "steps": 10, "gripper": "hold"},
+    "rldx_skill": {"base_clip": None, "max_chunks": 70, "force_reset": False,
+                   "n_action_steps": 8, "settle_patience": 999, "settle_eps": 0.012},
+    "rldx_arm": {"base_clip": 0.1, "max_chunks": 70, "force_reset": False,
+                 "n_action_steps": 8, "settle_patience": 999, "settle_eps": 0.012},
+}
+COORDINATES = {"move_to": ("xyz", 3), "move_delta": ("dxyz", 3),
+               "scripted_grasp": ("xyz", 3), "navigate_to": ("xy", 2)}
 
 
 def _one(values):
@@ -237,13 +258,144 @@ def _pose(value):
             and all(type(v) in (int, float) and math.isfinite(v) for v in coords)}
 
 
-def _physical(trace, bridge, initial, initial_ref, sources):
+def _native_arguments(name, arguments, instruction, *, bridge=False):
+    """Reproduce the adapter's normalization, not arbitrary subset matching."""
+    if name not in DEFAULTS or not isinstance(arguments, dict):
+        return None
+    defaults = DEFAULTS[name]
+    coordinate = COORDINATES.get(name)
+    allowed = set(defaults) | ({coordinate[0]} if coordinate else set())
+    if bridge and name in RLDX:
+        # _skill_kwargs emits every field, already typed. Missing native data
+        # must never be repaired from defaults intended for the nested request.
+        allowed.add("prompt")
+        if (set(arguments) != allowed or not isinstance(instruction, str) or not instruction.strip()
+                or arguments["prompt"] != instruction or type(arguments["force_reset"]) is not bool):
+            return None
+        if any(type(arguments[key]) is not int or arguments[key] < 1
+               for key in ("max_chunks", "n_action_steps", "settle_patience")):
+            return None
+        for key in ("base_clip", "settle_eps"):
+            value = arguments[key]
+            if key == "base_clip" and value is None:
+                continue
+            if type(value) is not float or not math.isfinite(value) or value <= 0:
+                return None
+        return arguments
+    if set(arguments) - allowed:
+        return None
+    result = {**defaults, **arguments}
+    try:
+        for key, default in defaults.items():
+            value = result[key]
+            if key == "gripper" and default == "hold" and value in (None, "hold"):
+                result[key] = "hold"
+            elif key == "force_reset":
+                result[key] = bool(value)
+            elif key == "base_clip" and value is None:
+                result[key] = None
+            elif type(default) is int:
+                result[key] = int(value)
+            else:
+                result[key] = float(value)
+                if not math.isfinite(result[key]):
+                    return None
+        if coordinate:
+            key, size = coordinate
+            values = result.get(key)
+            if not isinstance(values, list) or len(values) not in ({2, 3} if name == "navigate_to" else {size}):
+                return None
+            result[key] = [float(v) for v in values[:size]]
+            if not all(math.isfinite(v) for v in result[key]):
+                return None
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if name in RLDX:
+        if not isinstance(instruction, str) or not instruction.strip():
+            return None
+        result["prompt"] = instruction
+    return result
+
+
+def _call_payload(call, by_ref):
+    result = by_ref.get(call.get("result_ref"), {}).get("result") or {}
+    candidates = []
+    if isinstance(result.get("structuredContent"), dict):
+        candidates.append(result["structuredContent"])
+    for text in texts(result):
+        try:
+            value = json.loads(text)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, dict):
+            candidates.append(value)
+    return candidates[0] if candidates and all(v == candidates[0] for v in candidates) else {}
+
+
+def _host_rejected(call, by_ref):
+    payload = _call_payload(call, by_ref)
+    error = payload.get("error")
+    return (isinstance(error, str) and error.startswith(("ValueError:", "TypeError:"))
+            and "value" not in payload and "system1_snapshot" not in payload)
+
+
+def _macro_result(action, call, by_ref, instruction, profile):
+    """Native Skill projection + absolute bridge step; never a macro-name claim."""
+    if (not isinstance(profile, dict) or set(profile) != {"model_manifest_sha256", "max_chunks",
+            "action_steps_per_chunk", "settle_patience"}
+            or not isinstance(profile.get("model_manifest_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", profile["model_manifest_sha256"]) is None
+            or any(type(profile.get(k)) is not int or profile[k] != v for k, v in
+                   (("max_chunks", 40), ("action_steps_per_chunk", 8), ("settle_patience", 999)))):
+        return None
+    raw = by_ref.get(action["end_ref"], {}).get("value") or {}
+    log = raw.get("log") or {}
+    native = log.get("result")
+    payload = _call_payload(call, by_ref)
+    value = payload.get("value", payload)
+    if (call.get("is_error") is not False or payload.get("error") or action.get("error")
+            or type(raw.get("step")) is not int or raw["step"] < 1
+            or log.get("tool") != call["name"] or not isinstance(native, dict)
+            or not isinstance(value, dict)):
+        return None
+    chunks, steps, limit = (native.get(k) for k in ("chunks", "steps_applied", "effective_max_chunks"))
+    if (type(chunks) is not int or not 0 < chunks <= profile["max_chunks"]
+            or type(steps) is not int or not 0 < steps <= chunks * profile["action_steps_per_chunk"]
+            or type(limit) is not int or limit != profile["max_chunks"]
+            or native.get("status") not in {"cap", "success", "settled"}
+            or native.get("effective_prompt", instruction) != instruction):
+        return None
+    expected = {"status": native["status"], "chunks_used": chunks, "steps_applied": steps,
+                "max_chunks": limit, "instruction": instruction,
+                "base_clip": native.get("base_clip", action["arguments"].get("base_clip"))}
+    if any(value.get(key) != item for key, item in expected.items()):
+        return None
+    return {"steps_applied": steps, "chunks": chunks, "effective_max_chunks": limit,
+            "arguments_sha256": hashlib.sha256(canonical(action["arguments"]).encode()).hexdigest(),
+            "result_sha256": hashlib.sha256(canonical(native).encode()).hexdigest(),
+            "rldx_profile": profile}
+
+
+def _physical(trace, bridge, initial, initial_ref, sources, profile=None, profile_refs=()):
     roots, nested, verdicts, feedback = execution_trace(trace)
     actions, diagnostics = bridge_actions(bridge, physical_state(initial))
     calls = [n for n in nested if n["name"] in MOTIONS]
-    aligned = (_serial_trace(trace) and not diagnostics and bool(actions) and len(actions) == len(calls)
-               and all(a["name"] == n["name"] and a["arguments"] == n["arguments"] for a, n in zip(actions, calls)))
     by_ref = {r: v for v, r in trace + bridge}
+    instruction = initial.get("task_language")
+    matched, cursor = [], 0
+    aligned = _serial_trace(trace) and not diagnostics and bool(actions)
+    if aligned:
+        for call in calls:
+            expected = _native_arguments(call["name"], call["arguments"], instruction)
+            action = actions[cursor] if cursor < len(actions) else None
+            if (action and expected is not None and action["name"] == call["name"]
+                    and _native_arguments(action["name"], action["arguments"], instruction, bridge=True) == expected):
+                matched.append((action, call))
+                cursor += 1
+            elif not _host_rejected(call, by_ref):
+                aligned = False
+                break
+        aligned = aligned and cursor == len(actions)
     prior, prior_step, prior_ref = _pose(initial), initial.get("step"), initial_ref
     observations = {}
     for value, ref in bridge:
@@ -262,7 +414,7 @@ def _physical(trace, bridge, initial, initial_ref, sources):
         prior, prior_step, prior_ref = pose, step, ref
     joined = []
     if aligned:
-        for action, call in zip(actions, calls):
+        for action, call in matched:
             root = roots.get(call["root_call_id"], {})
             start = _clock(by_ref.get(call.get("start_ref"), {}), call.get("start_ref"))
             end = _clock(by_ref.get(call.get("end_ref"), {}), call.get("end_ref"))
@@ -271,6 +423,9 @@ def _physical(trace, bridge, initial, initial_ref, sources):
             if (not start or not end or root_a is None or root_b is None or a is None or b is None
                     or not root_a <= start["ns"] < end["ns"] <= root_b or not a < b):
                 continue
+            macro = _macro_result(action, call, by_ref, instruction, profile) if call["name"] in RLDX else None
+            if call["name"] in RLDX and macro is None:
+                continue
             observed = observations.get(action["end_ref"], {})
             identity = {"root_call_id": call["root_call_id"], "name": call["name"]}
             host = {**identity, "call_id": call["call_id"], "start_ns": start["ns"], "end_ns": end["ns"],
@@ -278,6 +433,9 @@ def _physical(trace, bridge, initial, initial_ref, sources):
             physical = {**identity, "action_call_id": call["call_id"], "start_ns": a, "end_ns": b,
                         "clock": BRIDGE_CLOCK, "native_step": action.get("step"),
                         "raw_sources": sources.refs(action["begin_ref"], action["end_ref"], observed.get("before_ref"))}
+            if macro is not None:
+                physical["rldx_execution"] = macro
+                physical["raw_sources"] += sources.refs(*profile_refs)
             if observed.get("motion_observed") is not None:
                 physical.update(motion_observed=observed["motion_observed"], changed_state_fields=observed["changed_state_fields"])
             joined.append({"call": call, "bridge": action, "host": host, "physical": physical})
@@ -585,7 +743,8 @@ def collect_t1(run_root: Path) -> list[dict]:
     root = Path(run_root).resolve()
     evidence = Evidence()
     episode_path = root / "host" / "episode.json"
-    episode = evidence.load(episode_path).get("episode")
+    metadata = evidence.load(episode_path)
+    episode = metadata.get("episode")
     if not _id(episode):
         if evidence.errors:
             raise ValueError("Invalid T1 episode evidence")
@@ -611,7 +770,20 @@ def collect_t1(run_root: Path) -> list[dict]:
     if initial_doc.get("episode") != episode:
         initial = {}
     initial_ref = str(initial_path) + "#/initial" if initial else None
-    roots, nested, verdicts, feedback, joined, by_ref = _physical(trace, bridge, initial, initial_ref, sources)
+    profile, profile_refs = None, ()
+    if metadata.get("no_vla") is False:
+        candidate = metadata.get("rldx_profile")
+        boot = _one([(v, r) for v, r in bridge if v.get("event") == "boot_begin"])
+        environment = {"RLDX_MAX_CHUNKS": "40", "RLDX_ACTION_STEPS_PER_CHUNK": "8", "RLDX_SETTLE_PATIENCE": "999"}
+        if (isinstance(candidate, dict) and initial_doc.get("no_vla") is False
+                and initial_doc.get("primitives") == "full" and initial_doc.get("vla_enabled") is True
+                and initial_doc.get("rldx_profile") == candidate and boot
+                and boot[0].get("no_vla") is False and boot[0].get("rldx_profile") == candidate
+                and boot[0].get("rldx_environment") == environment):
+            profile = candidate
+            profile_refs = (str(episode_path) + "#", str(initial_path) + "#", boot[1])
+    roots, nested, verdicts, feedback, joined, by_ref = _physical(
+        trace, bridge, initial, initial_ref, sources, profile, profile_refs)
     monitors = _monitor_joins(pairs, contexts, roots, nested, verdicts, joined, by_ref)
     events = _prewrites(plugins, episode, sources) + _decisions(pairs, monitors, episode, sources)
     events += _admissions(plugins, pairs, roots, nested, feedback, joined, by_ref, episode, sources)
