@@ -1,0 +1,60 @@
+{
+  "schema": "pyrua-demo-evidence-index-v1",
+  "run_id": "demo-dw2puu70",
+  "status": "blocked_before_task_qualification",
+  "paired_task_success": false,
+  "completed_videos": 0,
+  "location": {
+    "local": "/var/tmp/pyrua-harness2-demos",
+    "node": "dag-gpu-9026",
+    "node_directory": "/var/tmp/pyrua-harness2-demos",
+    "manifest": "manifest.json",
+    "manifest_sha256": "599b4304db2dd31c29ea4a33b18bf4139d9e91155bb7a8e9b8b37a2e7796cd07",
+    "verified_files": 30
+  },
+  "task": "StackBowlsCabinet",
+  "scene_only_pairs": [
+    {
+      "seed": 5,
+      "initial_scene_sha256": "90f7741ecc0f7601a15cab69b31df18ccf402863dc0b731179a05dc567e8c923",
+      "matching_views": [
+        "agentview",
+        "navview",
+        "wrist"
+      ]
+    },
+    {
+      "seed": 4,
+      "initial_scene_sha256": "85527fa364640cf20869b3164258195fae4cc073051fae823a21e3cc595600cc",
+      "matching_views": [
+        "agentview",
+        "navview",
+        "wrist"
+      ]
+    }
+  ],
+  "qualification": {
+    "baseline_revision": "20dbb21e823030077ff4ddd4463cb91e36277515",
+    "harness_revision": "64ebcaf3d6f9e33045169623835ff08aa102771d",
+    "main_model": "openai-codex/gpt-6-astra",
+    "effort": "low",
+    "no_vla": true,
+    "baseline_episode": "demo-dw2puu70-qualify-original-s5",
+    "baseline_policy_status": "planner_error",
+    "model_requests_in_episode": 1,
+    "tool_turns": 0,
+    "physical_steps": 0,
+    "first_upstream_http_statuses": [
+      429,
+      429,
+      429
+    ],
+    "probe_or_task_request_ids": [
+      "f62a1e21-7df2-4c53-80c2-7084e53fe129",
+      "93064143-3b61-46ad-8d97-fb0e0d4a70f9",
+      "6169bc69-e9bf-4059-b225-94af274d7f7d"
+    ],
+    "source_sha256": "439390d2f7c4976b16e206a6ec2e3c7c9ee43573c42b6905e677509011bd9d6b"
+  },
+  "scope": "Checkpoint only. No disturbance, admission or reuse take was recorded. No comparison or speedup result is asserted."
+}
