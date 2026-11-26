@@ -72,6 +72,7 @@ export function buildSystem1Prompt(input: System1EvaluateInput): string {
     terminal: input.step.observation?.terminal,
     program: input.step.observation?.program,
     sequence: input.step.observation?.sequence,
+    ...(input.executorProgram ? { executorProgram: input.executorProgram } : {}),
   }
   // Current evidence remains complete; only legacy prior-step summaries are abbreviated.
   const images = input.step.observation?.images ?? []

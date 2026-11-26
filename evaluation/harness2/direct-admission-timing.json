@@ -1,0 +1,912 @@
+{
+  "schema": "pyrualean-direct-system1-calibration-v1",
+  "implementation_commit": "811ee5af9629c2588e82e842e0d23d5fd87b2d82",
+  "source_sha256": "05750084d98fdd1bc2d2da42823374089a08805905afed10984bbaa05a6758bd",
+  "release_manifest_sha256": "47f7842b1766dc23b19c2bf52202ec1eea7381f2a07ee9d258addec40741da0c",
+  "transport_bundle_sha256": "1aa2f5976695bee6d02b886584e9fa513ce7deee619c85b5e3d06ad3114867d9",
+  "planned_seeds": [
+    6,
+    7,
+    8
+  ],
+  "maximum_candidate_wait_ms": 6000,
+  "old_candidate_wait_ms": 2000,
+  "node_alias": "dag-gpu-9026",
+  "target_root": "/var/tmp/pyrua-harness2-timing.ahAXvmFS",
+  "preregistration": {
+    "path": "direct-dag-pfqc2duh/admission-timing-9f6zmuub/registered-timing-study.json",
+    "sha256": "08fd403ccbba0766e7747eb58834f5dfe31f49b19671c7ee8cbfc816c4ce7869"
+  },
+  "source_check": {
+    "path": "direct-dag-pfqc2duh/admission-timing-9f6zmuub/corrected-frozen-source.json",
+    "sha256": "8ce5e860d42443c69017ab3c27893773ae71261bebccf55743ed9eefa53a64af"
+  },
+  "phase_a": {
+    "path": "direct-dag-pfqc2duh/admission-timing-9f6zmuub/verified-release/phase-a.json",
+    "sha256": "5cc19c309febd725bc0ddacb2141399c04187edc14c8ab0bad61c08719f428e0"
+  },
+  "regression_suites": {
+    "dsh-pyrualean": [
+      "# tests 125",
+      "# pass 125",
+      "# fail 0"
+    ],
+    "dsh-ptc-system1": [
+      "# tests 99",
+      "# pass 99",
+      "# fail 0"
+    ],
+    "dsh-code-evolution": [
+      "# tests 180",
+      "# pass 180",
+      "# fail 0"
+    ],
+    "gateway": [
+      "31 pass",
+      "0 fail"
+    ],
+    "observers": [
+      "# tests 5",
+      "# pass 5",
+      "# fail 0"
+    ],
+    "python": [
+      "802 passed, 2 skipped, 27 subtests passed in 73.70s (0:01:13)"
+    ]
+  },
+  "suppressions": false,
+  "stage_c_authorized": false,
+  "previous_timing_baseline": {
+    "path": "direct-dag-pfqc2duh/admission-timing-9f6zmuub/timing-baseline.json",
+    "sha256": "b50c1ba40ce18ab01ba9151d214be6c23b49afbf8bb7d2c44891acffa13ff325"
+  },
+  "archive_on_target": {
+    "verified": true,
+    "raw_bytes": 873144320,
+    "raw_sha256": "6f73d74fb9f9df12fe32e915c8779f365dbade5867c62b16cb2981ea8a419cd1",
+    "archive_bytes": 338898937,
+    "archive_sha256": "1aa2f5976695bee6d02b886584e9fa513ce7deee619c85b5e3d06ad3114867d9",
+    "elapsed_s": 70.44
+  },
+  "model_gateway": {
+    "model": "openai-codex/gpt-6-astra",
+    "decisions_model": "openai/gpt-6-luna-decisions",
+    "decisions_auth_provider": "openai-sg",
+    "startup_probe": {
+      "status": "passed",
+      "http_status": 200,
+      "elapsed_ms": 828
+    },
+    "transport": {
+      "schema": "pyrualean-chat-transport-v1",
+      "protocol": "sse",
+      "max_dispatches": 1,
+      "retry_policy": "block_before_dispatch"
+    },
+    "session_id": "8095c316-183a-4c1c-91cd-ba2cb8f9e66b"
+  },
+  "device_request": {
+    "index": 4,
+    "model": "NVIDIA B20Z",
+    "uuid": "GPU-84b175e6-ee98-ab41-83f4-9ca2609891c0",
+    "free_mib": 23626,
+    "util_percent": 0
+  },
+  "attempts": [
+    {
+      "episode": "timed-admit-s6-7145ef18-01-admission-reg-ts-s6",
+      "variant": "reg-ts",
+      "eligible_prewrite_starts": 3,
+      "host_timeouts": 1,
+      "actual_verdicts": 1,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 3,
+      "conditions": {
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "pass",
+        "role_usage_cost_accounting": "fail"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": true,
+      "actual_model_answers": [
+        {
+          "run_id": "s1-prefetch-7996de45-7810-4126-9ede-796fbfc4233f",
+          "request_id": "s1-inference-bbfd8f1b-bb2b-4c2d-ab51-41e850fba8ba",
+          "probability": 0.13,
+          "choice": "admit_safe",
+          "ledger_status": "completed"
+        }
+      ],
+      "prewrite_requests": [
+        {
+          "id": "01d7f408-0e36-41e7-b1c8-77b819f48d31",
+          "images": 5,
+          "status": "completed",
+          "elapsed_ms": 11256
+        },
+        {
+          "id": "7ceeaef4-2506-4902-9ebe-751eff70c092",
+          "images": 9,
+          "status": "completed",
+          "elapsed_ms": 11499
+        },
+        {
+          "id": "3522b0a0-1af7-4909-8f94-2f7ee7c8a339",
+          "images": 11,
+          "status": "completed",
+          "elapsed_ms": 6093
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "pass",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "fail",
+        "role_usage_cost_accounting": "fail",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-7996de45-7810-4126-9ede-796fbfc4233f",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 5977.521808000001,
+          "visibleChars": 1651,
+          "extended": false,
+          "outcome": "candidate",
+          "time_ms": 1795667671651
+        },
+        {
+          "run_id": "s1-prefetch-eb83ad4b-e743-4050-ae72-cb8441e1b3b3",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 6000.293961000003,
+          "visibleChars": 1538,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795667694983
+        },
+        {
+          "run_id": "s1-prefetch-0883ceb7-de86-4af8-ae68-0a81475a72f4",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 0.317616000000271,
+          "visibleChars": 575,
+          "extended": false,
+          "outcome": "no-candidate",
+          "time_ms": 1795667709266
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 3,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "pass",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    },
+    {
+      "episode": "timed-admit-s6-7145ef18-02-admission-reg-py-json-s6",
+      "variant": "reg-py-json",
+      "eligible_prewrite_starts": 3,
+      "host_timeouts": 2,
+      "actual_verdicts": 0,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 3,
+      "conditions": {
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "pass",
+        "role_usage_cost_accounting": "unobserved"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": true,
+      "actual_model_answers": [],
+      "prewrite_requests": [
+        {
+          "id": "a5e04767-29b5-468a-b53b-fbf6f83db664",
+          "images": 5,
+          "status": "aborted",
+          "elapsed_ms": 12414
+        },
+        {
+          "id": "74e9d1f6-3f8d-4e16-8b1b-3ac5345dc869",
+          "images": 7,
+          "status": "aborted",
+          "elapsed_ms": 11681
+        },
+        {
+          "id": "0c031270-e892-4706-afac-71180405fb1d",
+          "images": 9,
+          "status": "completed",
+          "elapsed_ms": 7010
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "fail",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "unobserved",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "unobserved",
+        "role_usage_cost_accounting": "unobserved",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-f624c624-fbac-4535-ac5b-37a4683dc421",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 6000.688830000003,
+          "visibleChars": 1517,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795667772532
+        },
+        {
+          "run_id": "s1-prefetch-bbbfc5f0-6da3-491e-8357-0d4856143e82",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 5999.921095999998,
+          "visibleChars": 1297,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795667791714
+        },
+        {
+          "run_id": "s1-prefetch-4a1833e2-c3ee-4830-8fe3-e4f9f1f014de",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 926.1541820000057,
+          "visibleChars": 679,
+          "extended": false,
+          "outcome": "no-candidate",
+          "time_ms": 1795667806944
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "timeout": 2,
+        "no-candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 3,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "pass",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    },
+    {
+      "episode": "timed-admit-s7-622dd314-01-admission-reg-ts-s7",
+      "variant": "reg-ts",
+      "eligible_prewrite_starts": 3,
+      "host_timeouts": 1,
+      "actual_verdicts": 1,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 3,
+      "conditions": {
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "pass",
+        "role_usage_cost_accounting": "fail"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": true,
+      "actual_model_answers": [
+        {
+          "run_id": "s1-prefetch-e912f1d9-b5dd-40aa-a4c9-3cca0f54456b",
+          "request_id": "s1-inference-df1ed4ed-17a8-4814-bbbd-d79ad8dc05a8",
+          "probability": 0.37,
+          "choice": "admit_safe",
+          "ledger_status": "completed"
+        }
+      ],
+      "prewrite_requests": [
+        {
+          "id": "a961f781-080c-447b-8a7c-8b930bddd532",
+          "images": 5,
+          "status": "completed",
+          "elapsed_ms": 10589
+        },
+        {
+          "id": "09641c19-286c-4da2-8375-e52f7ef65679",
+          "images": 9,
+          "status": "aborted",
+          "elapsed_ms": 11820
+        },
+        {
+          "id": "8525dc10-1aa0-40b0-a6a7-5f7d53aafaf6",
+          "images": 11,
+          "status": "completed",
+          "elapsed_ms": 5639
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "pass",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "fail",
+        "role_usage_cost_accounting": "fail",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-e912f1d9-b5dd-40aa-a4c9-3cca0f54456b",
+          "maximumMs": 6000,
+          "initialMs": 5812.598563,
+          "waitedMs": 5845.092177000002,
+          "visibleChars": 1540,
+          "extended": true,
+          "outcome": "candidate",
+          "time_ms": 1795667866550
+        },
+        {
+          "run_id": "s1-prefetch-03d659e9-5df8-488b-906c-d5220887906c",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 6000.233329000002,
+          "visibleChars": 1477,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795667886958
+        },
+        {
+          "run_id": "s1-prefetch-34ac3ccf-4d51-4d98-8521-d7b260e9414b",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 426.30666600000404,
+          "visibleChars": 550,
+          "extended": false,
+          "outcome": "no-candidate",
+          "time_ms": 1795667900561
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 3,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "pass",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    },
+    {
+      "episode": "timed-admit-s7-622dd314-02-admission-reg-py-json-s7",
+      "variant": "reg-py-json",
+      "eligible_prewrite_starts": 3,
+      "host_timeouts": 2,
+      "actual_verdicts": 0,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 3,
+      "conditions": {
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "pass",
+        "role_usage_cost_accounting": "unobserved"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": true,
+      "actual_model_answers": [],
+      "prewrite_requests": [
+        {
+          "id": "500465f5-032f-4370-aa91-462f2f1f896d",
+          "images": 5,
+          "status": "aborted",
+          "elapsed_ms": 11190
+        },
+        {
+          "id": "aa0a833b-05f4-4a26-bf0c-27e6f42c412a",
+          "images": 7,
+          "status": "aborted",
+          "elapsed_ms": 10718
+        },
+        {
+          "id": "0434f63d-c7b7-45f5-ba17-e81179098bb7",
+          "images": 9,
+          "status": "completed",
+          "elapsed_ms": 5261
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "fail",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "unobserved",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "unobserved",
+        "role_usage_cost_accounting": "unobserved",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-af9d0b42-08eb-4e68-91a6-622471200d2d",
+          "maximumMs": 6000,
+          "initialMs": 5950.1436109999995,
+          "waitedMs": 6001.008926000002,
+          "visibleChars": 1514,
+          "extended": true,
+          "outcome": "timeout",
+          "time_ms": 1795667952655
+        },
+        {
+          "run_id": "s1-prefetch-125e7eaa-701e-498a-b3e9-c51fef76695e",
+          "maximumMs": 6000,
+          "initialMs": 5615.354090000001,
+          "waitedMs": 5999.723987999998,
+          "visibleChars": 1282,
+          "extended": true,
+          "outcome": "timeout",
+          "time_ms": 1795667970679
+        },
+        {
+          "run_id": "s1-prefetch-f28b6389-dd09-4d2f-80a6-a6b72d85e735",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 0.29137400000035996,
+          "visibleChars": 529,
+          "extended": false,
+          "outcome": "no-candidate",
+          "time_ms": 1795667983933
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "timeout": 2,
+        "no-candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 3,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "pass",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    },
+    {
+      "episode": "timed-admit-s8-da48c7da-01-admission-reg-ts-s8",
+      "variant": "reg-ts",
+      "eligible_prewrite_starts": 2,
+      "host_timeouts": 1,
+      "actual_verdicts": 1,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 2,
+      "conditions": {
+        "controlled_action_order": "fail",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "unobserved",
+        "role_usage_cost_accounting": "fail"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": false,
+      "actual_model_answers": [
+        {
+          "run_id": "s1-prefetch-00e7963b-d0df-4b02-90c7-da22cfea5b05",
+          "request_id": "s1-inference-a855ffe5-b6ca-491d-b524-4e84ba5dfd6b",
+          "probability": 0.29,
+          "choice": "admit_safe",
+          "ledger_status": "completed"
+        }
+      ],
+      "prewrite_requests": [
+        {
+          "id": "1515ca6f-6afc-478d-9287-dd1ad12bd305",
+          "images": 5,
+          "status": "aborted",
+          "elapsed_ms": 11925
+        },
+        {
+          "id": "247b4d40-468b-484a-b88d-012dbad47045",
+          "images": 7,
+          "status": "completed",
+          "elapsed_ms": 9507
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "fail",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "unobserved",
+        "live_model_admission": "pass",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "fail",
+        "role_usage_cost_accounting": "fail",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-9a384277-61fc-4b78-8611-69f1e1593ff5",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 6000.764164,
+          "visibleChars": 1618,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795668043290
+        },
+        {
+          "run_id": "s1-prefetch-00e7963b-d0df-4b02-90c7-da22cfea5b05",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 2990.504501000003,
+          "visibleChars": 1507,
+          "extended": false,
+          "outcome": "candidate",
+          "time_ms": 1795668060732
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "timeout": 1,
+        "candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 2,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "fail",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    },
+    {
+      "episode": "timed-admit-s8-da48c7da-02-admission-reg-py-json-s8",
+      "variant": "reg-py-json",
+      "eligible_prewrite_starts": 3,
+      "host_timeouts": 1,
+      "actual_verdicts": 1,
+      "model_admits": 0,
+      "dispatch_starts": 0,
+      "completed_independent_dispatches": 0,
+      "actual_overlap_completions": 0,
+      "independent_actions": 3,
+      "conditions": {
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "serial_host": "pass",
+        "physical_case_observed": "pass",
+        "role_usage_cost_accounting": "fail"
+      },
+      "dispatch_receipts": [],
+      "no_context_noise": "pass",
+      "positive_execution_proof": false,
+      "ordered_safe_case": true,
+      "actual_model_answers": [
+        {
+          "run_id": "s1-prefetch-85d3a6f1-d441-4c5e-b570-8edadbd84d14",
+          "request_id": "s1-inference-60f8914d-442d-4317-bafe-cdd31ce369bd",
+          "probability": 0.05,
+          "choice": "admit_safe",
+          "ledger_status": "completed"
+        }
+      ],
+      "prewrite_requests": [
+        {
+          "id": "ddb4e1ad-df62-4c71-893d-f562f45ed6d4",
+          "images": 5,
+          "status": "completed",
+          "elapsed_ms": 12276
+        },
+        {
+          "id": "0fe9cdd8-935f-47b4-b4aa-7bac30fe1cbd",
+          "images": 9,
+          "status": "aborted",
+          "elapsed_ms": 12141
+        },
+        {
+          "id": "64cbfa17-ee6f-449c-b901-c1e2e275f4d9",
+          "images": 11,
+          "status": "completed",
+          "elapsed_ms": 7218
+        }
+      ],
+      "all_per_attempt_gates": {
+        "episode_completed": "pass",
+        "no_vla": "pass",
+        "controlled_action_order": "pass",
+        "stationary_safe_gripper": "pass",
+        "independent_action_join": "pass",
+        "physical_case_observed": "pass",
+        "live_model_admission": "pass",
+        "live_candidate_execution": "fail",
+        "physical_prewrite_overlap": "unobserved",
+        "no_observation_prewrite": "pass",
+        "no_host_skip_inbox_noise": "pass",
+        "no_host_fallback_stops": "pass",
+        "monitor_diagnostics_clean": "pass",
+        "complete_context_inheritance": "pass",
+        "system1-monitor_vision_latency": "fail",
+        "system1-admission_vision_latency": "fail",
+        "role_usage_cost_accounting": "fail",
+        "serial_host": "pass"
+      },
+      "waits": [
+        {
+          "run_id": "s1-prefetch-85d3a6f1-d441-4c5e-b570-8edadbd84d14",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 5857.0772149999975,
+          "visibleChars": 1691,
+          "extended": false,
+          "outcome": "candidate",
+          "time_ms": 1795668129312
+        },
+        {
+          "run_id": "s1-prefetch-baef9367-6a23-451d-844c-4b04ada25ea0",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 6000.712191999999,
+          "visibleChars": 206,
+          "extended": false,
+          "outcome": "timeout",
+          "time_ms": 1795668150552
+        },
+        {
+          "run_id": "s1-prefetch-e6f6cc60-6573-415a-9c29-938446d5ec2f",
+          "maximumMs": 6000,
+          "initialMs": 6000,
+          "waitedMs": 1297.5942039999936,
+          "visibleChars": 625,
+          "extended": false,
+          "outcome": "no-candidate",
+          "time_ms": 1795668167649
+        }
+      ],
+      "recorded_max_wait_ms": 6000,
+      "plan_max_wait_ms": 6000,
+      "timing_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "matched_wait_by_dispatch": [],
+      "observed_wait_events": 3,
+      "prewrite_overlap_gate": "unobserved",
+      "action_order_gate": "pass",
+      "estimated_candidate_only_join_cap_preserved": true,
+      "positive_run_ids": [],
+      "qualified_dispatches": [],
+      "meets_t1_execution_contract": false
+    }
+  ],
+  "wait_outcomes": {
+    "candidate": 4,
+    "timeout": 8,
+    "no-candidate": 5
+  },
+  "actual_judgments": 4,
+  "actual_grants": 0,
+  "clean_joined_candidates": 0,
+  "qualified_cases": [],
+  "ledger_sha256": "cae60d3b98dd537e6c93d2eee99118383d93478b6842199e81df4f1f1c2531e3",
+  "unused_absolute_author_budget": [
+    {
+      "run_id": "s1-prefetch-eb83ad4b-e743-4050-ae72-cb8441e1b3b3",
+      "visible_chars": 1538,
+      "measured_post_wait_ms": 6000.293961000003,
+      "author_elapsed_ms": 12889.555012999997,
+      "unused_author_budget_ms": 2110.4449870000026
+    },
+    {
+      "run_id": "s1-prefetch-f624c624-fbac-4535-ac5b-37a4683dc421",
+      "visible_chars": 1517,
+      "measured_post_wait_ms": 6000.688830000003,
+      "author_elapsed_ms": 13299.134445,
+      "unused_author_budget_ms": 1700.8655550000003
+    },
+    {
+      "run_id": "s1-prefetch-bbbfc5f0-6da3-491e-8357-0d4856143e82",
+      "visible_chars": 1297,
+      "measured_post_wait_ms": 5999.921095999998,
+      "author_elapsed_ms": 12585.359568,
+      "unused_author_budget_ms": 2414.640432
+    },
+    {
+      "run_id": "s1-prefetch-03d659e9-5df8-488b-906c-d5220887906c",
+      "visible_chars": 1477,
+      "measured_post_wait_ms": 6000.233329000002,
+      "author_elapsed_ms": 12900.991780999997,
+      "unused_author_budget_ms": 2099.008219000003
+    },
+    {
+      "run_id": "s1-prefetch-af9d0b42-08eb-4e68-91a6-622471200d2d",
+      "visible_chars": 1514,
+      "measured_post_wait_ms": 6001.008926000002,
+      "author_elapsed_ms": 11953.716569999999,
+      "unused_author_budget_ms": 3046.2834300000013
+    },
+    {
+      "run_id": "s1-prefetch-125e7eaa-701e-498a-b3e9-c51fef76695e",
+      "visible_chars": 1282,
+      "measured_post_wait_ms": 5999.723987999998,
+      "author_elapsed_ms": 11616.320106,
+      "unused_author_budget_ms": 3383.679894000001
+    },
+    {
+      "run_id": "s1-prefetch-9a384277-61fc-4b78-8611-69f1e1593ff5",
+      "visible_chars": 1618,
+      "measured_post_wait_ms": 6000.764164,
+      "author_elapsed_ms": 12818.887294999999,
+      "unused_author_budget_ms": 2181.1127050000014
+    },
+    {
+      "run_id": "s1-prefetch-baef9367-6a23-451d-844c-4b04ada25ea0",
+      "visible_chars": 206,
+      "measured_post_wait_ms": 6000.712191999999,
+      "author_elapsed_ms": 13622.792039,
+      "unused_author_budget_ms": 1377.207961
+    }
+  ],
+  "all_attempts_terminal": true,
+  "missing_admitted_monitor_context": {
+    "schema": "pyrualean-admitted-monitor-context-defect-v1",
+    "reference": {
+      "path": "continuity-6db480a9/admission-s3-joined.json",
+      "sha256": "bf0f33e1e605392e67f51e334e74782d607d5fd3ca78a3f1f83680dcbf3c21a6"
+    },
+    "native_trace": {
+      "path": "continuity-6db480a9/episodes/admission-s3/01-admission-reg-ts/episode/trace.jsonl",
+      "sha256": "0d9f003730973faec7f98437a683e46ce93368c3555ee60b1a096b834b540ce3"
+    },
+    "native_context_observer": {
+      "path": "continuity-6db480a9/episodes/admission-s3/01-admission-reg-ts/episode/context-proof.jsonl",
+      "sha256": "7412b88b842903411b06ca2c0ef87c7dcedd4e29f2ebdec79d21aac9acb8fc49"
+    },
+    "episode": "admission-s3-c4313bbc-01-admission-reg-ts-s3",
+    "inference_id": "s1-inference-d4871e0f-8742-4fc9-9a4d-5c996ccff4f9",
+    "candidate_call_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+    "candidate_sha256": "1e7ac37fc364b275934019b6f4ef7969c458b7df8a1562b818c09e1f10b60323",
+    "predecessor_call_id": "call_5892bad0fc8b4f6ba2901513837c0199|fc_019d928e165b2f5c016b079d501b9887d081496802d4b941c2",
+    "verified_executor_arguments_sha256": "f0655de98e8b6ede67b5f694670915357831d877d81b346208ed083ed284870c",
+    "model_actual_admit": true,
+    "fresh_post_state": true,
+    "independent_actions": 1,
+    "complete_candidate": false,
+    "original_prefix_items": 8,
+    "original_pending_count": 0,
+    "expected_and_observed_input_sha256": "b01c472ba4d04757e1e48d44d6c52db647d2db6b53d030d8f989bc69d3a21077",
+    "diagnostic": [
+      "current committed pending call absent"
+    ],
+    "causal_limit": "Missing executor source is observed; the hypothetical verdict with that source is unknown."
+  },
+  "remote_evidence_sha256": {
+    "ops/adjudicated/terminal.json": "f6399c244b0b3baf5d635b5712ee0673d9b39a108e4cd68a845f407e7770dd15",
+    "payload/study/target-stage.json": "0f20ed86d669282c12e2bd9ccd6de048058efe0bc2179400d224fbce569d2e39",
+    "payload/study/stage-b.json": "ac0346644d9afc432af7514b2e970e50c6c0046b924110be0ae99b9fead6486c",
+    "ops/adjudicated/admission-s6/result.json": "0365fcca075e1fa99f767c8b2eee2d2fe5d82dfe080231eb4d3ed1cdc3d2b51d",
+    "ops/adjudicated/admission-s6/gates.json": "40f4f6d8b292ae2115167c96ed3cab157d5d4a9d5bb52efc324412061533a994",
+    "ops/adjudicated/admission-s6/bridge.jsonl": "317eeaefcd6d6fe34d58ccd09e17093567500b9c79c3db202d7592a0f1d94821",
+    "ops/adjudicated/admission-s6/model.jsonl": "ab16cc2839b2b84102ec67754325c664b60ebac169c22a9a1d940bdfd21db8c5",
+    "ops/adjudicated/admission-s7/result.json": "fd6fcecd3944d02d0b5577aa78727d4ed8d3768b15740876cb2c593cb734a73f",
+    "ops/adjudicated/admission-s7/gates.json": "d4cb284965e98360f21fa24131377ce49f169e6051572ed7c72f7572b9793ab2",
+    "ops/adjudicated/admission-s7/bridge.jsonl": "c817cc88844ae1395521f1b2d69c2df1f5be8ba513003e6384f849fc1c2abec5",
+    "ops/adjudicated/admission-s7/model.jsonl": "0089eb38756633c34ca7fb435820b49cf267bb79454e3232ec8efe0a3d5b940d",
+    "ops/adjudicated/admission-s8/result.json": "3b03b1c29a547cb2209d3c9f1e72bfeeb0a59cb0bffcc5c69c98ea346e173ed5",
+    "ops/adjudicated/admission-s8/gates.json": "54e4de32581ce826e160e6b20876e3f714a598c3d5d86831fcf82979b3d17ff3",
+    "ops/adjudicated/admission-s8/bridge.jsonl": "360202bd4d5507c477cb8b107fdd32aac9e6c1605441f3867a2626094012041a",
+    "ops/adjudicated/admission-s8/model.jsonl": "7033432a258d3a6aa2136f5202adf737bb37da759dc7be2e5968343a39fd4484"
+  }
+}

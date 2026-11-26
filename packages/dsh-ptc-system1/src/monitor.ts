@@ -2,13 +2,15 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDispatchExecution, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { MAX_REASON_CHARS } from './types.js'
 import { withAbort } from './inference.js'
+import { admittedExecutorPrograms, executionOwner } from './executor-program.js'
 import type {
   MonitoredActionSpec,
   PtcSystem1Service,
   System1ActionStep,
+  System1EvaluateInput,
   System1Observation,
   System1RunSummary,
   System1Verdict,
@@ -52,6 +54,7 @@ export class RunMonitorScope {
   private readonly recordedCalls = new Set<symbol>()
   private readonly evalAbort = new AbortController()
   private settled = false
+  private readonly session: Agent['session']
   stopLatched = false
   stopReason: string | null = null
   stopActualJudgment = false
@@ -61,8 +64,15 @@ export class RunMonitorScope {
     private readonly service: PtcSystem1Service,
     private readonly agent: Agent,
     private readonly parentSignal: AbortSignal,
+    private readonly executorProgram?: () => System1EvaluateInput['executorProgram'],
   ) {
     this.runId = `s1-${randomUUID()}`
+    this.session = agent.session
+  }
+
+  owns(agent: Agent): boolean {
+    return executionOwner(agent) === executionOwner(this.agent)
+      && executionOwner(agent.session) === executionOwner(this.session)
   }
 
   get signal(): AbortSignal {
@@ -149,6 +159,7 @@ export class RunMonitorScope {
     const task = (async () => {
       try {
         evalSignal.throwIfAborted()
+        const executorProgram = this.executorProgram?.()
         const raw = await withAbort(evaluator.evaluate({
           runId: this.runId,
           step: stepWithObs,
@@ -158,6 +169,7 @@ export class RunMonitorScope {
           signal: evalSignal,
           policy: this.service.config.policy,
           recentJudgments: this.service.recentJudgments?.(this.agent.id) ?? [],
+          ...(executorProgram ? { executorProgram } : {}),
         }), evalSignal)
         if (this.stopLatched || this.parentSignal.aborted || this.evalAbort.signal.aborted) return
         const verdict: System1Verdict = { ...raw, stepIndex, toolName: exec.name, evaluator: evaluator.name }
@@ -227,18 +239,27 @@ export class RunMonitorScope {
  * Adds zero model-visible tools so strict tool-surface assertions remain intact.
  */
 export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, owner: Pick<Context, 'attachments'>): () => void {
-  const activeRuns = new Map<string, RunMonitorScope>()
+  const activeRuns = new Set<RunMonitorScope>()
   const runsByToken = new WeakMap<symbol, RunMonitorScope>()
   const rootTool = service.config.rootToolName
+  const parentRun = (exec: ToolDispatchExecution): RunMonitorScope | undefined => {
+    const run = exec.parent === undefined ? undefined : runsByToken.get(exec.parent)
+    return run && activeRuns.has(run) && exec.agent && run.owns(exec.agent) ? run : undefined
+  }
 
   const offExecute = scope.on('tools/execute', async (exec, next) => {
-    if (exec.name !== rootTool || exec.parent !== undefined || !exec.agent) {
+    if (exec.parent !== undefined) {
+      const run = parentRun(exec)
+      if (run) runsByToken.set(exec.token, run)
+      return next()
+    }
+    if (exec.name !== rootTool || !exec.agent) {
       return next()
     }
     const agentId = exec.agent.id
     const originalSignal = exec.signal
-    const run = new RunMonitorScope(service, exec.agent, originalSignal)
-    activeRuns.set(agentId, run)
+    const run = new RunMonitorScope(service, exec.agent, originalSignal, admittedExecutorPrograms(service).capture(exec))
+    activeRuns.add(run)
     runsByToken.set(exec.token, run)
     const mutableExec = exec as { signal: AbortSignal }
     mutableExec.signal = AbortSignal.any([originalSignal, run.signal])
@@ -250,14 +271,14 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
         const summary = await run.settle()
         service.recordRunSummary(agentId, summary)
       } finally {
-        if (activeRuns.get(agentId) === run) activeRuns.delete(agentId)
+        activeRuns.delete(run)
       }
     }
   })
 
   const offPreExecute = scope.on('tools/pre-execute', async (exec, next) => {
     if (exec.parent !== undefined && exec.agent) {
-      const run = activeRuns.get(exec.agent.id)
+      const run = parentRun(exec)
       if (run?.stopLatched) {
         return {
           kind: 'deny',
@@ -271,7 +292,7 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
   const offPostExecute = scope.on('tools/post-execute', async (exec, result, next) => {
     if (exec.parent !== undefined && exec.agent) {
       const decision = await next()
-      const run = activeRuns.get(exec.agent.id)
+      const run = parentRun(exec)
       if (decision.kind === 'accept' && run && !run.stopLatched) {
         const args = (exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
           ? exec.arguments

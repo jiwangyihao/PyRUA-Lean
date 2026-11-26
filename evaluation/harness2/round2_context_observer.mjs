@@ -135,7 +135,7 @@ export function historyRecord(entry) {
       n + Buffer.byteLength(image.data) + Buffer.byteLength(image.name ?? '') + image.mimeType.length + 64, 0) }
 }
 
-function currentEvidence(input, purpose) {
+function currentEvidence(input, purpose, executorProgram) {
   if (purpose === 'system1-admission') {
     const observation = input.actualPostState
     const views = observation.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
@@ -159,7 +159,7 @@ function currentEvidence(input, purpose) {
   const current = { step: step.stepIndex, tool: step.toolName, kind: step.actionKind, owner: step.owner,
     args: step.args, isError: step.isError, result: step.resultText, observationState: observation?.state,
     observationNote: observation?.note, captureError: observation?.captureError, terminal: observation?.terminal,
-    program: observation?.program, sequence: observation?.sequence }
+    program: observation?.program, sequence: observation?.sequence, executorProgram }
   const prior = input.previousSteps.map(s => ({ step: s.stepIndex, tool: s.toolName, kind: s.actionKind,
     isError: s.isError, result: s.resultText.slice(0, 800) }))
   return { images, program: observation?.program, sequence: observation?.sequence, step: observation?.state?.step,
@@ -188,6 +188,26 @@ export function boundedHistory(entries, config) {
   return selected
 }
 
+// Admission records attest ownership, but only an in-flight tools/execute scope can
+// supply program bytes. Retained admission metadata contains fingerprints only.
+function argumentIdentity(value) {
+  const argumentsJson = typeof value === 'string' ? value : JSON.stringify(value)
+  const parsed = JSON.parse(argumentsJson)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('InvalidExecutorArguments')
+  return { arguments: argumentsJson, arguments_sha256: sha256(argumentsJson), arguments_json_sha256: digest(parsed),
+    ...(typeof parsed.code === 'string' ? { code_sha256: sha256(parsed.code) } : {}) }
+}
+
+function admittedRoot(root, grant) {
+  const dispatch = grant?.dispatch
+  return !!dispatch && !grant.ended && grant.author_count === 1 && grant.admission_count === 1
+    && grant.dispatch_count === 1 && grant.admitted === true && !!grant.candidate_sha256
+    && dispatch.call_id === root.call_id && dispatch.name === root.name
+    && dispatch.arguments_sha256 === root.arguments_sha256 && dispatch.arguments_json_sha256 === root.arguments_json_sha256
+    && dispatch.code_sha256 === root.code_sha256 && grant.candidate_sha256 === root.code_sha256
+    && grant.candidate_arguments_json_sha256 === root.arguments_json_sha256
+}
+
 export function apply(ctx) {
   const trace = process.env.PYRUALEAN_BENCH_TRACE
   if (!trace) throw new Error('Context audit requires the owned trace directory')
@@ -202,7 +222,7 @@ export function apply(ctx) {
       appendFileSync(path, line + '\n', { mode: 0o600 })
     } catch { /* Never turn an observer write failure into a model verdict. */ }
   }
-  const mainRequests = new Map(), executions = new Map(), history = new Map()
+  const mainRequests = new Map(), executions = new Map(), executionFingerprints = new Map(), history = new Map(), admissions = new Map()
   ctx.on('llm/stream', (request, next) => {
     if (request.sessionId && !request.purpose?.startsWith('system1-')) {
       // Snapshot only public projected content; never retain the request/replay object.
@@ -213,17 +233,62 @@ export function apply(ctx) {
     }
     return next()
   })
+  ctx.on('session/event', (session, event) => {
+    const kind = event.type?.replace(/^plugin:dsh-ptc-system1\//, '')
+    if (!event.type?.startsWith('plugin:dsh-ptc-system1/')
+      || !['prewrite-end', 'admission', 'execution-start', 'execution-end'].includes(kind)) return
+    const data = event.data
+    if (typeof data?.runId !== 'string' || !data.runId) return
+    let grants = admissions.get(session.id)
+    if (!grants) admissions.set(session.id, grants = new Map())
+    let grant = grants.get(data.runId)
+    if (!grant) grants.set(data.runId, grant = { run_id: data.runId, author_count: 0, admission_count: 0, dispatch_count: 0 })
+    if (grants.size > MAX_HISTORY) grants.delete(grants.keys().next().value)
+    try {
+      if (kind === 'prewrite-end') {
+        grant.author_count++
+        grant.candidate_sha256 = typeof data.candidate?.candidateCode === 'string' ? sha256(data.candidate.candidateCode) : undefined
+        grant.candidate_arguments_json_sha256 = grant.candidate_sha256
+          ? digest({ code: data.candidate.candidateCode, description: data.candidate.description }) : undefined
+      } else if (kind === 'admission') {
+        grant.admission_count++
+        grant.admitted = grant.author_count === 1 && data.verdict?.actualJudgment === true && data.verdict?.admit === true
+      } else if (kind === 'execution-start') {
+        grant.dispatch_count++
+        const { arguments: _arguments, ...identity } = argumentIdentity(data.arguments)
+        grant.dispatch = grant.admitted ? { call_id: data.callId, name: data.name, ...identity } : undefined
+      } else grant.ended = true
+    } catch { grant.dispatch = undefined }
+  })
   ctx.on('tools/execute', async (exec, next) => {
+    let root, calls
     try {
       if (exec.parent === undefined && exec.agent) {
-        const args = typeof exec.arguments === 'string' ? JSON.parse(exec.arguments) : exec.arguments
-        let calls = executions.get(exec.agent.id)
-        if (!calls) executions.set(exec.agent.id, calls = new Map())
-        calls.set(exec.callId, { name: exec.name, arguments_json_sha256: digest(args) })
-        if (calls.size > MAX_HISTORY) calls.delete(calls.keys().next().value)
+        calls = executions.get(exec.agent.id)
+        if (!calls) executions.set(exec.agent.id, calls = new Set())
+        root = { call_id: exec.callId, name: exec.name, session_id: exec.agent.session.id,
+          started_at_ms: Date.now(), started_monotonic_ns: process.hrtime.bigint().toString() }
+        calls.add(root)
+        Object.assign(root, argumentIdentity(exec.arguments))
+        // Completed fingerprints may still corroborate the preceding call in an
+        // ordinary admission prefix. They never certify a monitor's current root.
+        let fingerprints = executionFingerprints.get(exec.agent.id)
+        if (!fingerprints) executionFingerprints.set(exec.agent.id, fingerprints = new Map())
+        fingerprints.set(root.call_id, { call_id: root.call_id, name: root.name, session_id: root.session_id,
+          arguments_json_sha256: root.arguments_json_sha256, ambiguous: fingerprints.has(root.call_id) })
+        if (fingerprints.size > MAX_HISTORY) fingerprints.delete(fingerprints.keys().next().value)
+        const grant = [...(admissions.get(root.session_id)?.values() ?? [])].filter(item => admittedRoot(root, item))
+        if (grant.length === 1 && !grant[0].claimed) {
+          root.admission = grant[0]
+          grant[0].claimed = true
+        }
       }
     } catch { record({ event: 'execution-source-error', call_id: exec.callId }) }
-    return next()
+    try { return await next() }
+    finally {
+      if (root) calls.delete(root)
+      if (calls?.size === 0 && executions.get(exec.agent.id) === calls) executions.delete(exec.agent.id)
+    }
   })
   ctx.on('system1/judgment', ({ agentId, entry }) => {
     if (!entry.verdict.actualJudgment) return
@@ -242,16 +307,30 @@ export function apply(ctx) {
       const baselineWork = mainRequests.get(agent.session.id)
       const source = await sourceWire(agent.session.deriveMessages(), ctx.attachments, signal)
       const main = await baselineWork
-      const committed = executions.get(agent.id)
-      const pending = source.pending.map(call => ({ ...call,
-        execution_match: committed?.has(call.call_id) ? committed.get(call.call_id).name === call.name
-          && committed.get(call.call_id).arguments_json_sha256 === call.arguments_json_sha256 : null }))
+      const committed = [...(executions.get(agent.id) ?? [])]
+      const pendingExecutions = purpose === 'system1-admission'
+        ? [...(executionFingerprints.get(agent.id)?.values() ?? [])] : committed
+      const pending = source.pending.map(call => {
+        const matches = pendingExecutions.filter(root => root.call_id === call.call_id && root.session_id === agent.session.id)
+        return { ...call, execution_match: matches.length ? matches.length === 1 && !matches[0].ambiguous
+          && matches[0].name === call.name && matches[0].arguments_json_sha256 === call.arguments_json_sha256 : null }
+      })
+      const root = committed.length === 1 ? committed[0] : undefined
+      const matchingGrants = root ? [...(admissions.get(root.session_id)?.values() ?? [])].filter(item => admittedRoot(root, item)) : []
+      const admitted = purpose === 'system1-monitor' && root?.session_id === agent.session.id
+        && root.name === (config.rootToolName ?? 'run_code') && matchingGrants.length === 1 && matchingGrants[0] === root.admission
+      const executorProgram = admitted ? { origin: 'system1-admission', callId: root.call_id, name: root.name, arguments: root.arguments } : undefined
+      const executorProof = admitted ? { origin: 'system1-admission', source: 'active tools/execute + session/event',
+        run_id: root.admission.run_id, call_id: root.call_id, name: root.name, active_root_count: committed.length,
+        arguments_sha256: root.arguments_sha256, arguments_json_sha256: root.arguments_json_sha256, code_sha256: root.code_sha256,
+        started_at_ms: root.started_at_ms, started_monotonic_ns: root.started_monotonic_ns } : undefined
       const retained = boundedHistory(priorHistory, config)
       const provided = suppliedHistory.map(historyRecord)
       const expectedHistory = retained.map(item => item.entry_sha256)
       const supplied = provided.map(item => item.entry_sha256)
       const historyVerified = supplied.length && !expectedHistory.length ? null : canonical(supplied) === canonical(expectedHistory)
-      const current = currentEvidence(input, purpose)
+      // Never accept input.executorProgram as its own independent proof.
+      const current = currentEvidence(input, purpose, executorProgram)
       const currentImages = rawImages(current.images)
       const currentWire = { role: 'user', content: [{ type: 'input_text', text: current.text }, ...currentImages.identities] }
       const currentItem = fingerprint([currentWire]).items[0]
@@ -269,6 +348,7 @@ export function apply(ctx) {
         source: 'independent SDK deriveMessages + observed main llm/stream + accepted judgment events',
         baseline_present: !!main?.proof, baseline_match: main?.proof ? canonical(main.proof.items) === canonical(source.proof.items.slice(0, main.proof.items.length)) : null,
         baseline_input_sha256: main?.proof?.input_sha256, prefix: source.proof, pending_calls: pending,
+        ...(executorProof ? { executor_program: executorProof } : {}),
         history_verified: historyVerified, history_window: config.recentJudgmentsWindow ?? 3,
         expected_history: retained.map(({ run_id, step_index, entry_sha256, item }) => ({ run_id, step_index, entry_sha256, item })),
         current: { program: current.program, sequence: current.sequence, step: current.step, item: currentItem },
@@ -280,6 +360,8 @@ export function apply(ctx) {
   ctx.on('agent/disposed', ({ agent }) => {
     mainRequests.delete(agent.session.id)
     executions.delete(agent.id)
+    executionFingerprints.delete(agent.id)
+    admissions.delete(agent.session.id)
     history.delete(agent.id)
   })
 }

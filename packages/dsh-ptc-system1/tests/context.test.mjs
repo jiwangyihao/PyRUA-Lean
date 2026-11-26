@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
 import { buildSystem1Context, decisionsInput, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
+import { buildSystem1Prompt } from '../lib/evaluator.js'
 import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
 for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'monitor'} shares exact public main prefix, history and current images`, async () => {
@@ -44,6 +45,33 @@ for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'm
   assert.equal(end.context.historyImages, 3)
   assert.equal(end.context.currentImages, admission ? 1 : 2)
   assert.match(end.context.prefixSha256, /^[0-9a-f]{64}$/)
+})
+
+test('chat appends quoted executor program only to current evidence, preserving the prefix and all existing prompt text', async () => {
+  const f = contextFixture(), requests = []
+  f.ctx.llm = { async prepareCall(config) { return { config, async *stream(request) {
+    requests.push(request)
+    yield { type: 'text-delta', index: 0, text: '{"stop":false,"reason":"Action completed normally."}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } } } }
+  const executorProgram = { origin: 'system1-admission', callId: 'host-admitted-root', name: 'run_code',
+    arguments: '{ "code": "// PRIVATE_CANDIDATE_CODE\\nawait tools.place({target: \\"pad\\"});", "description": "place" }' }
+  const plain = monitorInput(f.agent)
+  const input = { ...plain, executorProgram }
+  const before = JSON.stringify(f.session.deriveMessages())
+  const prompt = buildSystem1Prompt(input)
+  assert.equal(prompt.replace(`,"executorProgram":${JSON.stringify(executorProgram)}`, ''), buildSystem1Prompt(plain))
+  await new SubagentForkSystem1Evaluator(f.ctx).evaluate(input)
+  const request = requests[0], prefix = mainVisibleMessages(f.agent)
+  assert.equal(JSON.stringify(request.messages.slice(0, prefix.length)), JSON.stringify(prefix))
+  const evidence = JSON.parse(request.messages.at(-1).content[0].text.split('CURRENT STEP EVIDENCE:\n')[1].split('\n')[0])
+  assert.deepEqual(evidence.executorProgram, executorProgram)
+  assert.equal(Object.keys(evidence).at(-1), 'executorProgram')
+  assert.deepEqual(Object.keys(evidence.executorProgram), ['origin', 'callId', 'name', 'arguments'])
+  assert.equal(JSON.stringify(f.session.deriveMessages()), before)
+  assert.equal(request.messages.filter(message => message.role === 'tool').length, 1)
+  const audit = JSON.stringify(f.session.snapshotEvents().filter(event => event.type.startsWith('plugin:dsh-ptc-system1/')))
+  assert.doesNotMatch(audit, /PRIVATE_|executorProgram|host-admitted-root|data:image|base64/)
 })
 
 test('prewriter freezes the complete public prefix before async metadata lookup, without future observations', async () => {

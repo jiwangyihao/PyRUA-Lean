@@ -6,6 +6,8 @@ import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBatchInput, ToolBatchResult, ToolExecutor } from '@deepseek-ai/dsh-tools'
 import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import { recordSystem1 } from './audit.js'
+import { admittedExecutorPrograms } from './executor-program.js'
+import type { AdmittedExecutorDispatch } from './executor-program.js'
 import { withAbort } from './inference.js'
 import { deadlineScope, ReadOnlySystem1Prewriter, validateCandidate } from './prewriter.js'
 import { MAX_REASON_CHARS } from './types.js'
@@ -91,6 +93,11 @@ export class System1AdmissionCoordinator {
   setPrewriter(prewriter: System1Prewriter): void { this.prewriter = prewriter }
 
   cancel(agentId: string, reason: string): void {
+    admittedExecutorPrograms(this.service).cancel(agentId)
+    this.cancelPending(agentId, reason)
+  }
+
+  private cancelPending(agentId: string, reason: string): void {
     const pending = this.pending.get(agentId)
     if (!pending) return
     pending.reason ??= reason
@@ -99,6 +106,7 @@ export class System1AdmissionCoordinator {
 
   dispose(): void {
     this.disposed = true
+    admittedExecutorPrograms(this.service).dispose()
     for (const id of this.pending.keys()) this.cancel(id, 'System 1 admission disposed')
     this.pending.clear()
   }
@@ -113,7 +121,7 @@ export class System1AdmissionCoordinator {
 
   private start(input: ToolBatchInput, code: string, host: System1AdmissionHost): PendingAdmission {
     const agent = input.agent!
-    this.cancel(agent.id, 'Superseded by a newer root execution')
+    this.cancelPending(agent.id, 'Superseded by a newer root execution')
     const controller = new AbortController()
     const signal = AbortSignal.any([input.signal, controller.signal])
     const runId = `s1-prefetch-${randomUUID()}`
@@ -303,6 +311,7 @@ export class System1AdmissionCoordinator {
     let original: ToolBatchResult | undefined
     let concluded = false
     let pending: PendingAdmission | undefined
+    let admittedDispatch: AdmittedExecutorDispatch | undefined
     try {
       for (let count = 0; ; count++) {
         const priorSummary = this.service.lastRunSummary(input.agent.id)
@@ -310,7 +319,16 @@ export class System1AdmissionCoordinator {
           && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host) : undefined
         let result: ToolBatchResult
         const predecessorStarted = performance.now()
-        try { result = await executor.execute(currentInput) }
+        try {
+          const executed = admittedDispatch ? await admittedDispatch.execute() : await executor.execute(currentInput)
+          if (!executed) {
+            const callId = admittedDispatch!.callId
+            recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/execution-end', { runId: callId, callId,
+              concluded: false, results: [], error: 'Speculative dispatch revoked or changed before submission' })
+            break
+          }
+          result = executed
+        }
         catch (error) {
           if (!original) throw error
           const partial = error instanceof ToolBatchExecutionError ? error.partial : undefined
@@ -369,6 +387,9 @@ export class System1AdmissionCoordinator {
         } catch { /* Host refresh errors fail closed and remain audit-only. */ }
         finally { dispatch.dispose() }
         if (!allowed) { auditSkip('Host denied speculative dispatch after refreshing execution gates', pending.runId); break }
+        // A synchronous session observer may cancel during execution-start.
+        // Register the grant first so that cancellation cannot be lost.
+        admittedDispatch = admittedExecutorPrograms(this.service).prepare(executor, candidateInput)
         recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/execution-start', { runId: pending.runId, precedingCallId: currentInput.calls[0]!.id,
           callId, name: this.service.config.rootToolName, arguments: argumentsJson,
         })
@@ -380,6 +401,7 @@ export class System1AdmissionCoordinator {
       }
       return { ...original!, concluded, additionalContexts: [...original!.additionalContexts, ...contexts] }
     } finally {
+      admittedDispatch?.dispose()
       if (pending) {
         pending.controller.abort(new Error('Admission scope settled'))
         if (this.pending.get(input.agent.id) === pending) this.pending.delete(input.agent.id)

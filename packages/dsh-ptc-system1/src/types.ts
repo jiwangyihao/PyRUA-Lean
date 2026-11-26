@@ -92,6 +92,13 @@ export interface System1EvaluateInput {
   readonly signal: AbortSignal
   readonly policy: string
   readonly recentJudgments?: readonly System1JudgeHistoryEntry[]
+  /** Quoted canonical root program, only while a real host-admitted dispatch is active. */
+  readonly executorProgram?: {
+    readonly origin: 'system1-admission'
+    readonly callId: string
+    readonly name: string
+    readonly arguments: string
+  }
 }
 
 /** Pluggable System 1 backend: JEV, another fast VLM/LLM via fork, or custom evaluator. */

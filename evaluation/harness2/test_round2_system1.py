@@ -1,6 +1,7 @@
 """Offline evidence-contract tests; no simulator, model, gateway, or credentials."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -460,6 +461,160 @@ def test_duplicate_context_counterparts_never_pass(duplicate_kind):
     assert any("duplicate" in problem for problem in proof["inferences"][0]["failures"])
 
 
+def executor_program_fixture(arguments_form="dict"):
+    source, wire, plugin = context_proof_fixture()
+    source.update(agent_id="agent", at=50, monotonic_ns="50000000", pending_calls=[])
+    args = {"code": "EXACT_CODE_NOT_PERSISTED", "description": "EXACT_DESCRIPTION_NOT_PERSISTED"}
+    arguments = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    if arguments_form == "string":
+        arguments = json.dumps(args, ensure_ascii=False, indent=2)
+    call_id, run_id = "admitted-without-id-prefix", "author-run"
+    program = {"origin": "system1-admission", "source": "active tools/execute + session/event", "run_id": run_id,
+               "call_id": call_id, "name": "run_code", "active_root_count": 1, "started_at_ms": 40,
+               "started_monotonic_ns": "40000001", "arguments_sha256": hashlib.sha256(arguments.encode()).hexdigest(),
+               "arguments_json_sha256": hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+               "code_sha256": hashlib.sha256(args["code"].encode()).hexdigest()}
+    source["executor_program"] = program
+    plugin.update({
+        "prewrite-end": [{"runId": run_id, "candidate": {"candidateCode": args["code"], "description": args["description"]}, "time_ms": 10, "ref": "author"}],
+        "admission": [{"runId": run_id, "verdict": {"actualJudgment": True, "admit": True}, "time_ms": 20, "ref": "admit"}],
+        "execution-start": [{"runId": run_id, "callId": call_id, "precedingCallId": "prior", "name": "run_code", "arguments": arguments, "time_ms": 30, "ref": "dispatch"}],
+    })
+    native = rows({"event": "tools/execute-start", "callId": call_id, "agentId": "agent", "sessionId": "main",
+                   "nested": False, "name": "run_code", "arguments": args if arguments_form == "dict" else arguments,
+                   "at": 40, "monotonicNs": "40000000"},
+                  {"event": "tools/execute-end", "callId": call_id, "agentId": "agent", "sessionId": "main",
+                   "nested": False, "name": "run_code", "at": 60, "monotonicNs": "60000000"})
+    return source, wire, plugin, native
+
+
+@pytest.mark.parametrize("arguments_form", ["dict", "string"])
+def test_executor_program_requires_exact_active_native_candidate_without_assistant_turn(arguments_form):
+    source, wire, plugin, native = executor_program_fixture(arguments_form)
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] == "pass"
+    inference = proof["inferences"][0]
+    assert inference["pending_calls"] == []
+    assert inference["pending_evidence"] == "executor_program"
+    assert inference["executor_program"]["execution_join_verified"] is True
+    assert inference["executor_program"]["refs"] == ["fixture:1", "author", "admit", "dispatch", "fixture:2"]
+    assert inference["executor_program"]["code_sha256"] == source["executor_program"]["code_sha256"]
+    assert "NOT_PERSISTED" not in json.dumps(proof)
+    assert "arguments" not in inference["executor_program"]
+    assert "candidate" not in inference["executor_program"]
+
+
+@pytest.mark.parametrize("relation", ["native", "prewrite-end", "admission", "execution-start"])
+@pytest.mark.parametrize("count", [0, 2])
+def test_executor_program_never_guesses_missing_or_ambiguous_ancestry(relation, count):
+    source, wire, plugin, native = executor_program_fixture()
+    if relation == "native":
+        native = native[:1] * count + native[1:]
+    else:
+        plugin[relation] *= count
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] != "pass"
+    assert "current committed pending call absent" in proof["inferences"][0]["failures"]
+
+
+@pytest.mark.parametrize("target,key,value", [
+    ("native", "callId", "wrong-root"), ("native", "name", "not_run_code"),
+    ("native", "agentId", "wrong-agent"), ("native", "sessionId", "wrong-session"),
+    ("native", "nested", True), ("native", "arguments", {}),
+    ("native", "arguments", {"code": "CHANGED_CODE_NOT_PERSISTED", "description": "EXACT_DESCRIPTION_NOT_PERSISTED"}),
+    ("native", "arguments", {"code": "EXACT_CODE_NOT_PERSISTED", "description": "CHANGED_DESCRIPTION_NOT_PERSISTED"}),
+    ("native", "monotonicNs", None), ("native", "monotonicNs", "55000000"),
+    ("native_end", "monotonicNs", "49000000"), ("native_end", "monotonicNs", "50000000"),
+    ("native_end", "monotonicNs", None),
+    ("program", "origin", "main"), ("program", "source", "product snapshot"),
+    ("program", "call_id", "wrong-root"), ("program", "run_id", "wrong-author"),
+    ("program", "name", "wrong-tool"), ("program", "active_root_count", 2),
+    ("program", "arguments_sha256", "0" * 64), ("program", "arguments_json_sha256", "0" * 64),
+    ("program", "code_sha256", "0" * 64), ("program", "code_sha256", None),
+    ("program", "started_monotonic_ns", "51000000"), ("program", "started_at_ms", 51),
+    ("program", "started_monotonic_ns", None), ("source", "monotonic_ns", None),
+    ("source", "agent_id", None), ("source", "at", None),
+    ("dispatch", "name", "wrong-tool"), ("dispatch", "callId", "wrong-root"),
+    ("dispatch", "runId", "wrong-author"), ("dispatch", "arguments", "{}"),
+    ("dispatch", "time_ms", 41), ("admission", "time_ms", 31),
+    ("admission", "verdict", {"actualJudgment": False, "admit": True}),
+    ("admission", "verdict", {"actualJudgment": True, "admit": False}),
+    ("author", "time_ms", 21), ("author", "candidate", None),
+    ("candidate", "candidateCode", "CHANGED_CODE_NOT_PERSISTED"),
+    ("candidate", "description", "CHANGED_DESCRIPTION_NOT_PERSISTED"),
+])
+def test_executor_program_refuses_wrong_stale_or_unattested_root(target, key, value):
+    source, wire, plugin, native = executor_program_fixture()
+    targets = {"source": source, "program": source["executor_program"], "native": native[0][0], "native_end": native[1][0],
+               "dispatch": plugin["execution-start"][0], "admission": plugin["admission"][0],
+               "author": plugin["prewrite-end"][0], "candidate": plugin["prewrite-end"][0]["candidate"]}
+    targets[target][key] = value
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] != "pass"
+    assert "NOT_PERSISTED" not in json.dumps(proof)
+
+
+def test_executor_program_refuses_second_active_root_and_duplicate_end():
+    source, wire, plugin, native = executor_program_fixture()
+    second = {**native[0][0], "callId": "another-root", "monotonicNs": "45000000"}
+    for additions in [rows(second), [native[1]]]:
+        proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native + additions)
+        assert proof["status"] != "pass"
+
+
+def test_executor_program_cannot_be_proved_by_an_unclosed_native_root():
+    source, wire, plugin, native = executor_program_fixture()
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native[:1])
+    inference = proof["inferences"][0]
+    assert proof["status"] != "pass"
+    assert inference["executor_program"]["execution_join_verified"] is False
+    assert "executor program native lifetime end absent" in inference["unobserved"]
+
+
+def test_executor_program_exact_string_bytes_cannot_be_replaced_by_json_equality():
+    source, wire, plugin, native = executor_program_fixture("string")
+    plugin["execution-start"][0]["arguments"] = json.dumps(json.loads(native[0][0]["arguments"]), separators=(",", ":"))
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] == "fail"
+    assert "executor program exact native/dispatch arguments or code differ" in proof["inferences"][0]["failures"]
+
+
+@pytest.mark.parametrize("change", ["prefix", "history", "current", "image", "wire", "missing-wire", "baseline", "pending"])
+def test_executor_program_cannot_excuse_changed_wire_or_normal_pending_gate(change):
+    source, wire, plugin, native = executor_program_fixture()
+    if change == "prefix":
+        wire["wire_context"]["items"][0]["sha256"] = "0" * 64
+    elif change == "history":
+        wire["wire_context"]["items"][3:5] = reversed(wire["wire_context"]["items"][3:5])
+    elif change == "current":
+        wire["wire_context"]["items"][-1]["sha256"] = "0" * 64
+    elif change == "image":
+        wire["wire_context"]["items"][-1]["images"] = []
+    elif change == "wire":
+        wire["wire_context"]["input_sha256"] = "0" * 64
+    elif change == "missing-wire":
+        del wire["wire_context"]["input_sha256"]
+    elif change == "baseline":
+        source["baseline_match"] = False
+    else:
+        source["pending_calls"] = [{"call_id": "normal-pending", "name": "run_code", "arguments_sha256": "e" * 64,
+                                    "arguments_json_sha256": "f" * 64, "execution_match": False}]
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] != "pass"
+
+
+def test_executor_program_absence_does_not_retroactively_credit_old_missing_pending_traces():
+    source, wire, plugin, native = executor_program_fixture()
+    # Even complete admission/native ancestry cannot invent evidence absent on the old wire.
+    del source["executor_program"]
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] == "fail"
+    assert proof["inferences"][0]["failures"] == ["current committed pending call absent"]
+    source, wire, plugin, _ = executor_program_fixture()
+    # An old audit caller without native trace data must not trust observer metadata alone.
+    assert DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"})["status"] != "pass"
+
+
 @pytest.mark.parametrize("value,expected", [
     (0, 0), (12.5, 12.5), ("1970-01-01T00:00:00Z", 0),
     ("1970-01-01T01:00:01.250+01:00", 1250),
@@ -586,3 +741,18 @@ def test_prewrite_end_requires_one_exact_nonempty_run_id(
         assert prewrite["reason"] is None
         assert prewrite["latency_ms"] is None
         assert prewrite["refs"][1] is None
+
+
+@pytest.mark.parametrize("key,value", [("agentId", "other"), ("sessionId", "other"), ("name", "other")])
+def test_executor_program_native_end_identity_cannot_be_ignored(key, value):
+    source, wire, plugin, native = executor_program_fixture()
+    native[1][0][key] = value
+    proof = DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)
+    assert proof["status"] == "fail"
+    assert "executor program native lifetime identity differs" in proof["inferences"][0]["failures"]
+
+
+def test_executor_program_requires_integer_active_scope_count():
+    source, wire, plugin, native = executor_program_fixture()
+    source["executor_program"]["active_root_count"] = True
+    assert DRIVER.audit_context(rows(source), plugin, rows(wire), "episode", {"system1-monitor"}, native)["status"] == "fail"

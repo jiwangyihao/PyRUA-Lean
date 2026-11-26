@@ -342,8 +342,130 @@ def usage_by_role(rows, main_sessions=frozenset()):
     return result
 
 
-def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles):
-    """Join independent SDK-source hashes to the actual validated outbound wire."""
+def executor_argument_identity(value):
+    """Hash native executor arguments without retaining program text in the report."""
+    arguments = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    parsed = json.loads(arguments)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str):
+        raise ValueError("Canonical program arguments absent")
+    return parsed, {"arguments_sha256": hashlib.sha256(arguments.encode()).hexdigest(),
+                    "arguments_json_sha256": hashlib.sha256(canonical(parsed).encode()).hexdigest(),
+                    "code_sha256": hashlib.sha256(parsed["code"].encode()).hexdigest()}
+
+
+def audit_executor_program(source, plugin, native_rows, result):
+    """Require independent active execution and unique admission ancestry, never an ID convention."""
+    program = source.get("executor_program")
+    if not isinstance(program, dict):
+        result["failures"].append("executor program proof malformed")
+        return False
+    before = (len(result["failures"]), len(result["unobserved"]))
+    safe = {key: program.get(key) for key in ("origin", "source", "run_id", "call_id", "name", "arguments_sha256",
+            "arguments_json_sha256", "code_sha256", "active_root_count", "started_at_ms", "started_monotonic_ns")}
+    result["executor_program"] = safe
+    safe["refs"] = []
+    safe["execution_join_verified"] = False
+    if (program.get("origin") != "system1-admission" or program.get("source") != "active tools/execute + session/event"
+            or type(program.get("active_root_count")) is not int or program["active_root_count"] != 1
+            or source.get("purpose") != "system1-monitor"):
+        result["failures"].append("executor program is not independently observed admitted root evidence")
+    identities = [source.get("agent_id"), source.get("session_id"), program.get("call_id"), program.get("run_id"), program.get("name")]
+    if not all(isinstance(value, str) and value for value in identities):
+        result["unobserved"].append("executor program identity absent")
+        return False
+    agent_id, session_id, call_id, run_id, name = identities
+    hashes = ("arguments_sha256", "arguments_json_sha256", "code_sha256")
+    if any(not isinstance(program.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", program[key]) for key in hashes):
+        result["unobserved"].append("executor program digest absent or malformed")
+
+    def unique(values, label):
+        if len(values) != 1:
+            result["failures" if values else "unobserved"].append(f"executor program {label} join is {'ambiguous' if values else 'absent'}")
+            return None
+        return values[0]
+
+    roots = [(value, ref) for value, ref in native_rows if value.get("event") == "tools/execute-start" and value.get("nested") is False]
+    native = unique([(value, ref) for value, ref in roots if value.get("callId") == call_id], "native root")
+    dispatch = unique([value for value in plugin.get("execution-start", []) if value.get("callId") == call_id or value.get("runId") == run_id], "production dispatch")
+    author = unique([value for value in plugin.get("prewrite-end", []) if value.get("runId") == run_id], "prewriter")
+    admission = unique([value for value in plugin.get("admission", []) if value.get("runId") == run_id], "model admission")
+    if any(value is None for value in (native, dispatch, author, admission)):
+        return False
+    native, native_ref = native
+    safe["refs"] = [native_ref, author.get("ref"), admission.get("ref"), dispatch.get("ref")]
+    if (native.get("agentId") != agent_id or native.get("sessionId") != session_id or native.get("name") != name
+            or dispatch.get("callId") != call_id or dispatch.get("runId") != run_id or dispatch.get("name") != name):
+        result["failures"].append("executor program native/dispatch identity differs")
+    verdict = admission.get("verdict") if isinstance(admission.get("verdict"), dict) else {}
+    if verdict.get("actualJudgment") is not True or verdict.get("admit") is not True:
+        result["failures"].append("executor program lacks an actual successful model admission")
+    candidate = author.get("candidate") if isinstance(author.get("candidate"), dict) else {}
+    code = candidate.get("candidateCode")
+    if not isinstance(code, str) or not code:
+        result["unobserved"].append("executor program authored candidate absent")
+    try:
+        native_args, native_hashes = executor_argument_identity(native.get("arguments"))
+        dispatch_args, dispatch_hashes = executor_argument_identity(dispatch.get("arguments"))
+        if native_args != dispatch_args or native_hashes != dispatch_hashes or any(program.get(key) != native_hashes[key] for key in hashes):
+            result["failures"].append("executor program exact native/dispatch arguments or code differ")
+        candidate_args = {"code": code, **({"description": candidate["description"]} if "description" in candidate else {})}
+        if native_args != candidate_args:
+            result["failures"].append("executor program differs from the uniquely authored candidate")
+    except (TypeError, ValueError, UnicodeError):
+        result["unobserved"].append("executor program native/dispatch argument data unavailable")
+
+    def monotonic(value):
+        return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) else None
+
+    observed = monotonic(source.get("monotonic_ns"))
+    entered = monotonic(program.get("started_monotonic_ns"))
+    if observed is None or entered is None:
+        result["unobserved"].append("executor program active-scope monotonic timestamps absent")
+    else:
+        if entered > observed:
+            result["failures"].append("executor program active scope starts after observation")
+        active = []
+        for root, ref in roots:
+            if root.get("sessionId") != session_id or root.get("agentId") != agent_id:
+                continue
+            began = monotonic(root.get("monotonicNs"))
+            ends = [(value, end_ref) for value, end_ref in native_rows if value.get("event") == "tools/execute-end"
+                    and value.get("nested") is False and value.get("callId") == root.get("callId")]
+            if any(value.get("agentId") != agent_id or value.get("sessionId") != session_id
+                   or value.get("name") != root.get("name") for value, _ in ends):
+                result["failures"].append("executor program native lifetime identity differs")
+            if began is None or any(monotonic(value.get("monotonicNs")) is None for value, _ in ends):
+                result["unobserved"].append("executor program native lifetime timestamp absent")
+                continue
+            if len(ends) > 1:
+                result["failures"].append("executor program native lifetime is ambiguous")
+                continue
+            if not ends:
+                if began <= observed:
+                    result["unobserved"].append("executor program native lifetime end absent")
+                    return False
+                continue
+            ended = monotonic(ends[0][0]["monotonicNs"])
+            if ended < began:
+                result["failures"].append("executor program native lifetime is reversed")
+                continue
+            if began <= observed < ended:
+                active.append(root.get("callId"))
+                if root.get("callId") == call_id:
+                    safe["refs"].extend(ref for _, ref in ends)
+        if active != [call_id]:
+            result["failures"].append("executor program is not the unique currently executing native root")
+    times = [author.get("time_ms"), admission.get("time_ms"), dispatch.get("time_ms"), native.get("at"), source.get("at")]
+    if not all(number(value) for value in times) or not number(program.get("started_at_ms")):
+        result["unobserved"].append("executor program admission/execution clock join absent")
+    elif times != sorted(times) or not times[2] <= program["started_at_ms"] <= times[-1]:
+        result["failures"].append("executor program admission/execution chronology differs")
+    safe["execution_join_verified"] = before == (len(result["failures"]), len(result["unobserved"]))
+    return safe["execution_join_verified"]
+
+
+def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles, native_rows=()):
+    """Join independent SDK-source hashes and active admitted roots to the actual outbound wire."""
     identities = defaultdict(lambda: {"starts": [], "ends": [], "sources": [], "requests": []})
     judge_roles = {"system1-monitor", "system1-admission"}
 
@@ -435,8 +557,10 @@ def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles):
                 result["failures"].append("exact pending call arguments differ from canonical executor")
             elif call.get("execution_match") is not True:
                 result["unobserved"].append("pending call executor identity unavailable")
-        if start.get("purpose") == "system1-monitor" and not pending:
+        executor_verified = audit_executor_program(source, plugin, native_rows, result) if "executor_program" in source else False
+        if start.get("purpose") == "system1-monitor" and not pending and not executor_verified:
             result["failures"].append("current committed pending call absent")
+        result["pending_evidence"] = "main-prefix" if pending else "executor_program" if executor_verified else None
         prefix_count = len(prefix)
         stats = end.get("context", {})
         if stats.get("prefixWireItems") is None:
@@ -471,7 +595,7 @@ def audit_context(proof_rows, plugin, gateway_rows, episode, required_roles):
     observed_roles = {result["purpose"] for result in checked}
     overall = all_gate([gate(result["status"], "Exact source-to-wire comparison") for result in checked]
                        + [gate("unobserved", "Required role not observed") for role in required_roles - observed_roles],
-                       "Independent native SDK/main-request prefix, exact pending call, chronological bounded judgment history and current images must match actual outbound Decisions items.")
+                       "Independent native SDK/main-request prefix, exact pending call or independently attested active admitted executor program, chronological bounded judgment history and current images must match actual outbound Decisions items.")
     return {**overall, "inferences": checked}
 
 
@@ -609,7 +733,7 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
         gate_map["no_host_skip_inbox_noise"] = gate("fail" if noise else "pass" if session_complete and host_decisions else "unobserved", "Routine skips/timeouts are audit-only; only genuine useful rejection or executed-candidate notices are allowed.", host_decisions=len(host_decisions), unexpected_notices=noise, notice_count=len(notices))
     gate_map["no_host_fallback_stops"] = gate("fail" if fallbacks or any(f["stopped_early"] and not f["actual_judgment"] for f in feedback) else "pass" if feedback else "unobserved", "Guard-triggered interruptions remain separate from actual model judgments.", count=len(fallbacks))
     gate_map["monitor_diagnostics_clean"] = gate("fail" if any(f["diagnostics"] for f in feedback) else "pass" if feedback else "unobserved", "Snapshot failures and monitor diagnostics are not suppressed.")
-    context_audit = audit_context(context_proofs, plugin, gateway_rows, spec["episode"], {"system1-monitor", "system1-admission"} if spec["case"] == "admission" else {"system1-monitor"})
+    context_audit = audit_context(context_proofs, plugin, gateway_rows, spec["episode"], {"system1-monitor", "system1-admission"} if spec["case"] == "admission" else {"system1-monitor"}, trace)
     gate_map["complete_context_inheritance"] = {key: value for key, value in context_audit.items() if key != "inferences"}
     models = usage_by_role(gateway_rows, {r["session_id"] for r in roots.values() if r["session_id"]})
     roles = ("system1-monitor", "system1-admission") if spec["case"] == "admission" else ("system1-monitor",)

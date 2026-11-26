@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createPtcSystem1Service, OpenAIDecisionsSystem1Evaluator, RunMonitorScope } from '../lib/index.js'
 import { ADMISSION_QUESTIONS, MONITOR_QUESTIONS, validateDecisionsEndpoint, validateDecisionsResponse } from '../lib/decisions.js'
+import { decisionsInput, mainVisibleMessages } from '../lib/context.js'
 import { admissionInput, contextFixture, currentArguments, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
 const savedEnvironments = new WeakMap()
@@ -89,6 +90,26 @@ for (const admission of [false, true]) test(`Decisions ${admission ? 'admission'
   const audit = JSON.stringify(events)
   assert.doesNotMatch(audit, /PRIVATE_|LOCAL_TEST_BEARER|127\.0\.0\.1|data:image|base64|candidateCode|authorization/)
   assert.ok(!audit.includes(png))
+})
+
+test('Decisions receives exact admitted executor arguments as evidence without a new function call or prefix mutation', async t => {
+  const f = evaluatorFixture(t)
+  const executorProgram = { origin: 'system1-admission', callId: 'admitted-current-root', name: 'run_code',
+    arguments: JSON.stringify({ code: '// PRIVATE_EXECUTOR_SOURCE\nawait tools.place({ target: "pad" });', description: 'Place the cup' }) }
+  const before = JSON.stringify(f.session.deriveMessages())
+  const prefix = await decisionsInput(f.ctx, mainVisibleMessages(f.agent), signal())
+  await f.evaluator.evaluate(monitorInput(f.agent, { executorProgram }))
+  const { body } = f.calls[0]
+  assert.equal(JSON.stringify(body.input.slice(0, prefix.length)), JSON.stringify(prefix))
+  const evidence = JSON.parse(body.input.at(-1).content[0].text.split('CURRENT STEP EVIDENCE:\n')[1].split('\n')[0])
+  assert.deepEqual(evidence.executorProgram, executorProgram)
+  assert.equal(Object.keys(evidence).at(-1), 'executorProgram')
+  assert.deepEqual(Object.keys(evidence.executorProgram), ['origin', 'callId', 'name', 'arguments'])
+  assert.ok(!body.input.some(item => item.call_id === executorProgram.callId))
+  assert.equal(body.input.filter(item => item.type === 'function_call_output').length, 1)
+  assert.equal(JSON.stringify(f.session.deriveMessages()), before)
+  const audit = JSON.stringify(f.session.snapshotEvents().filter(event => event.type.startsWith('plugin:dsh-ptc-system1/')))
+  assert.doesNotMatch(audit, /PRIVATE_|executorProgram|admitted-current-root|data:image|base64/)
 })
 
 test('Decisions maps calibrated positive evidence, not incomplete progress or disabled VLA, to stop', async t => {

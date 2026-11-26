@@ -182,3 +182,58 @@ test('built-in evaluator uses configured raw route with no tools or child Agents
   assert.throws(() => createPtcSystem1Service(ctx, { agentPreset: 'unsafe-composition' }), /provider\/model/)
   await fiber.dispose()
 })
+
+test('ordinary overlapping roots retain token ownership through nested async callbacks and reject stale owners', async () => {
+  const scope = makePipelineScope()
+  const service = createPtcSystem1Service(scope)
+  const inputs = []
+  service.registerMonitoredAction({ owner: 'fixture', toolName: 'act' })
+  service.setEvaluator({ name: 'fixture', async evaluate(input) {
+    inputs.push(input)
+    return { stop: false, replan: false, reason: 'ok', actualJudgment: true }
+  } })
+  const detach = service.attachScope(scope)
+  const agent = { id: 'shared-agent', session: { id: 'original-session' } }
+  const result = { content: [{ type: 'text', text: 'done' }], isError: false }
+  const root = callId => ({ name: 'run_code', callId, token: Symbol(callId), agent, signal: new AbortController().signal, arguments: {} })
+  const first = root('ordinary-first'), second = root('ordinary-second')
+  const inner = { name: 'composite', parent: first.token, token: Symbol('composite'), agent, signal: first.signal, arguments: {} }
+  const action = (parent, id, owner = agent) => ({ name: 'act', parent, token: Symbol('act'), agent: owner, signal: new AbortController().signal, arguments: { id } })
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
+  const released = [Promise.withResolvers(), Promise.withResolvers()]
+  let firstWork, secondWork
+  try {
+    firstWork = scope.runExecute(first, () => scope.runExecute(inner, async () => {
+      started[0].resolve()
+      await released[0].promise
+      await scope.runPost(action(inner.token, 1), result)
+      await scope.runPost(action(first.token, 2), result)
+      return result
+    }))
+    await started[0].promise
+    secondWork = scope.runExecute(second, async () => {
+      started[1].resolve()
+      await released[1].promise
+      await scope.runPost(action(second.token, 3), result)
+      return result
+    })
+    await started[1].promise
+    released[0].resolve()
+    await firstWork
+    await scope.runPost(action(inner.token, 90), result)
+    await scope.runPost(action(first.token, 91), result)
+    await scope.runPost(action(second.token, 92, { ...agent }), result)
+    await scope.runPost(action(second.token, 93, { ...agent, session: { id: agent.session.id } }), result)
+    assert.deepEqual(inputs.map(input => [input.step.args.id, input.step.stepIndex]), [[1, 1], [2, 2]])
+    released[1].resolve()
+    await secondWork
+    assert.deepEqual(inputs.map(input => [input.step.args.id, input.step.stepIndex]), [[1, 1], [2, 2], [3, 1]])
+    assert.equal(inputs[0].runId, inputs[1].runId)
+    assert.notEqual(inputs[0].runId, inputs[2].runId)
+    assert.ok(inputs.every(input => !Object.hasOwn(input, 'executorProgram')))
+  } finally {
+    for (const release of released) release.resolve()
+    await Promise.all([firstWork, secondWork])
+    detach()
+  }
+})

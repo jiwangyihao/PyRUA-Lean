@@ -75,7 +75,6 @@ test('observer hooks produce digest-only proof and never replace the main reques
       ] }] } }
     const sentinel = Symbol('unchanged')
     assert.equal(handlers.get('llm/stream')({ sessionId: 's', messages: publicPrefix }, () => sentinel), sentinel)
-    assert.equal(await handlers.get('tools/execute')({ agent, callId: 'call', name: 'run_code', arguments: args }, () => sentinel), sentinel)
     const png = Buffer.alloc(24)
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png)
     png.writeUInt32BE(2, 16)
@@ -85,8 +84,11 @@ test('observer hooks produce digest-only proof and never replace the main reques
         args: { gripper: -1, steps: 80 }, resultText: 'PUBLIC_RESULT_NOT_PERSISTED', isError: false,
         observation: { state: { step: 1 }, program: 1, sequence: 1,
           images: [{ name: 'wrist', mimeType: 'image/png', data: png.toString('base64') }] } } }
-    await handlers.get('system1/context-source')({ inferenceId: 'i', runId: 'r', purpose: 'system1-monitor',
-      agent, input, history: [], config: {}, signal: new AbortController().signal })
+    assert.equal(await handlers.get('tools/execute')({ agent, callId: 'call', name: 'run_code', arguments: args }, async () => {
+      await handlers.get('system1/context-source')({ inferenceId: 'i', runId: 'r', purpose: 'system1-monitor',
+        agent, input, history: [], config: {}, signal: new AbortController().signal })
+      return sentinel
+    }), sentinel)
     const text = readFileSync(join(directory, 'context-proof.jsonl'), 'utf8')
     const source = JSON.parse(text.trim())
     assert.equal(source.event, 'source')
@@ -98,6 +100,19 @@ test('observer hooks produce digest-only proof and never replace the main reques
     assert.equal(text.includes('NOT_PERSISTED'), false)
     assert.equal(text.includes('PRIVATE_'), false)
     assert.equal(text.includes(png.toString('base64')), false)
+    // The finished predecessor still corroborates an ordinary admission prefix,
+    // but may not later certify a monitor's currently executing root.
+    await handlers.get('system1/context-source')({ inferenceId: 'admission', runId: 'author', purpose: 'system1-admission',
+      agent, input: { policy: '', candidateCode: args.code, assumedContextSummary: '', previousRunSummary: { steps: [] },
+        actualPostState: input.step.observation }, history: [], config: {}, signal: new AbortController().signal })
+    const admission = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim().split('\n').at(-1))
+    assert.equal(admission.pending_calls[0].execution_match, true)
+    assert.equal(admission.executor_program, undefined)
+    await handlers.get('system1/context-source')({ inferenceId: 'stale', runId: 'r', purpose: 'system1-monitor',
+      agent, input, history: [], config: {}, signal: new AbortController().signal })
+    const stale = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim().split('\n').at(-1))
+    assert.equal(stale.pending_calls[0].execution_match, null)
+    assert.equal(stale.executor_program, undefined)
   } finally {
     if (oldTrace === undefined) delete process.env.PYRUALEAN_BENCH_TRACE
     else process.env.PYRUALEAN_BENCH_TRACE = oldTrace
@@ -105,4 +120,202 @@ test('observer hooks produce digest-only proof and never replace the main reques
     else process.env.PYRUALEAN_MODEL_EPISODE = oldEpisode
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+async function withAdmittedObserver(run, argumentsJson) {
+  const directory = mkdtempSync(join(tmpdir(), 'round2-executor-context-'))
+  const oldTrace = process.env.PYRUALEAN_BENCH_TRACE
+  const oldEpisode = process.env.PYRUALEAN_MODEL_EPISODE
+  process.env.PYRUALEAN_BENCH_TRACE = join(directory, 'trace.jsonl')
+  process.env.PYRUALEAN_MODEL_EPISODE = 'executor-context'
+  try {
+    const handlers = new Map()
+    apply({ attachments, on: (name, handler) => handlers.set(name, handler) })
+    const prefix = [
+      { role: 'system', content: [{ type: 'text', text: 'PUBLIC_SYSTEM_NOT_PERSISTED' }] },
+      { role: 'user', content: [{ type: 'text', text: 'PUBLIC_TASK_NOT_PERSISTED' }] },
+    ]
+    const agent = { id: 'active-agent', session: { id: 'active-session', deriveMessages: () => prefix } }
+    const args = { code: 'EXACT_CODE_NOT_PERSISTED', description: 'EXACT_DESCRIPTION_NOT_PERSISTED' }
+    const argumentsString = argumentsJson ?? JSON.stringify(args)
+    const exec = { agent, callId: 'admitted-without-special-id-prefix', name: 'run_code', arguments: JSON.parse(argumentsString) }
+    const program = { origin: 'system1-admission', callId: exec.callId, name: exec.name, arguments: argumentsString }
+    const png = Buffer.alloc(24)
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png)
+    png.writeUInt32BE(2, 16)
+    png.writeUInt32BE(2, 20)
+    const input = { policy: '', previousSteps: [], monitoredSpec: { description: '' }, executorProgram: program,
+      step: { stepIndex: 1, toolName: 'set_gripper', actionKind: 'robot_action', owner: 'robot',
+        args: { gripper: -1, steps: 80 }, resultText: 'RESULT_NOT_PERSISTED', isError: false,
+        observation: { state: { step: 1 }, program: 4, sequence: 7,
+          images: [{ name: 'wrist', mimeType: 'image/png', data: png.toString('base64') }] } } }
+    const event = (kind, data) => handlers.get('session/event')(agent.session, { type: `plugin:dsh-ptc-system1/${kind}`, data })
+    const author = { runId: 'author-run', candidate: { candidateCode: args.code, description: args.description } }
+    const decision = { runId: 'author-run', verdict: { admit: true, actualJudgment: true } }
+    const dispatch = { runId: 'author-run', precedingCallId: 'previous', callId: exec.callId, name: exec.name, arguments: argumentsString }
+    const grant = () => {
+      event('prewrite-end', author)
+      event('admission', decision)
+      event('execution-start', dispatch)
+    }
+    const observe = async () => {
+      await handlers.get('system1/context-source')({ inferenceId: 'monitor', runId: 'monitor-run', purpose: 'system1-monitor',
+        agent, input, history: [], config: {}, signal: new AbortController().signal })
+      const text = readFileSync(join(directory, 'context-proof.jsonl'), 'utf8')
+      assert.equal(text.includes('NOT_PERSISTED'), false)
+      assert.equal(text.includes('PRIVATE_'), false)
+      assert.equal(text.includes(png.toString('base64')), false)
+      return JSON.parse(text.trim().split('\n').at(-1))
+    }
+    const execute = (next, value = exec) => handlers.get('tools/execute')(value, next)
+    handlers.get('llm/stream')({ sessionId: agent.session.id, messages: prefix }, () => {})
+    await run({ handlers, prefix, agent, args, exec, program, png, input, event, author, decision, dispatch, grant, observe, execute })
+  } finally {
+    if (oldTrace === undefined) delete process.env.PYRUALEAN_BENCH_TRACE
+    else process.env.PYRUALEAN_BENCH_TRACE = oldTrace
+    if (oldEpisode === undefined) delete process.env.PYRUALEAN_MODEL_EPISODE
+    else process.env.PYRUALEAN_MODEL_EPISODE = oldEpisode
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+function expectedCurrentWire(fixture, executorProgram) {
+  const step = fixture.input.step
+  const text = [
+    'You are the asynchronous System 1 execution monitor.',
+    'Inspect step #1 (set_gripper) executed inside a running PTC program.',
+    'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
+    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+    'PREVIOUS MONITORED STEPS:\n[]',
+    'CURRENT STEP EVIDENCE:\n' + JSON.stringify({ step: 1, tool: 'set_gripper', kind: 'robot_action', owner: 'robot',
+      args: step.args, isError: false, result: step.resultText, observationState: step.observation.state,
+      program: 4, sequence: 7, executorProgram }),
+    'Attached camera views (in order): wrist',
+  ].join('\n\n')
+  return { role: 'user', content: [{ type: 'input_text', text },
+    { type: 'input_image', mimeType: 'image/png', sha256: sha256(fixture.png) }] }
+}
+
+for (const form of ['dict', 'verbatim-string']) test(`active admitted ${form} arguments independently reproduce the exact current wire`, async () => {
+  await withAdmittedObserver(async fixture => {
+    if (form === 'verbatim-string') fixture.exec.arguments = fixture.program.arguments
+    fixture.grant()
+    await fixture.execute(async () => {
+      const source = await fixture.observe()
+      const { proof, wire } = await sourceWire(fixture.prefix, attachments)
+      const expected = expectedCurrentWire(fixture, fixture.program)
+      assert.deepEqual(source.prefix, proof)
+      assert.equal(source.baseline_match, true)
+      assert.deepEqual(source.pending_calls, [])
+      assert.deepEqual(source.current.item, fingerprint([expected]).items[0])
+      assert.equal(source.expected_input_sha256, fingerprint([...wire, expected]).input_sha256)
+      assert.equal(source.executor_program.call_id, fixture.exec.callId)
+      assert.equal(source.executor_program.run_id, fixture.dispatch.runId)
+      assert.equal(source.executor_program.arguments_sha256, sha256(fixture.program.arguments))
+      assert.equal(source.executor_program.arguments_json_sha256, sha256(canonical(fixture.args)))
+      assert.equal(source.executor_program.code_sha256, sha256(fixture.args.code))
+      assert.equal(source.executor_program.active_root_count, 1)
+      // Product-provided snapshots, including absence, cannot certify or change expected bytes.
+      for (const supplied of [undefined, { ...fixture.program, callId: 'wrong', arguments: '{"code":"PRIVATE_SNAPSHOT"}' }]) {
+        fixture.input.executorProgram = supplied
+        const independent = await fixture.observe()
+        assert.deepEqual(independent.executor_program, source.executor_program)
+        assert.equal(independent.expected_input_sha256, source.expected_input_sha256)
+        const alteredWire = fingerprint([...wire, expectedCurrentWire(fixture, supplied)])
+        assert.notEqual(alteredWire.input_sha256, independent.expected_input_sha256)
+      }
+    })
+    const stale = await fixture.observe()
+    assert.equal(stale.executor_program, undefined)
+    assert.deepEqual(stale.current.item, fingerprint([expectedCurrentWire(fixture, undefined)]).items[0])
+  }, form === 'verbatim-string' ? '{ "code": "EXACT_CODE_NOT_PERSISTED", "description": "EXACT_DESCRIPTION_NOT_PERSISTED" }' : undefined)
+})
+
+for (const change of ['unattested', 'wrong-id', 'wrong-name', 'changed-args', 'changed-candidate', 'changed-description', 'missing-candidate',
+  'fallback', 'rejected', 'duplicate-author', 'duplicate-admission', 'duplicate-dispatch', 'ended', 'nested', 'ambiguous-root', 'duplicate-root', 'late-grant', 'ambiguous-grant']) {
+  test(`observer refuses executor program proof for ${change}`, async () => {
+    await withAdmittedObserver(async fixture => {
+      if (change === 'changed-candidate') fixture.author.candidate.candidateCode = 'DIFFERENT_CODE_NOT_PERSISTED'
+      if (change === 'changed-description') fixture.author.candidate.description = 'DIFFERENT_DESCRIPTION_NOT_PERSISTED'
+      if (change === 'missing-candidate') delete fixture.author.candidate
+      if (change === 'fallback') fixture.decision.verdict.actualJudgment = false
+      if (change === 'rejected') fixture.decision.verdict.admit = false
+      if (!['unattested', 'late-grant'].includes(change)) fixture.grant()
+      if (change === 'duplicate-author') fixture.event('prewrite-end', fixture.author)
+      if (change === 'duplicate-admission') fixture.event('admission', fixture.decision)
+      if (change === 'duplicate-dispatch') fixture.event('execution-start', fixture.dispatch)
+      if (change === 'ended') fixture.event('execution-end', { runId: fixture.dispatch.runId })
+      if (change === 'wrong-id') fixture.exec.callId = 'not-the-admitted-call'
+      if (change === 'wrong-name') fixture.exec.name = 'not_run_code'
+      if (change === 'changed-args') fixture.exec.arguments.description = 'CHANGED_NOT_PERSISTED'
+      if (change === 'nested') fixture.exec.parent = {}
+      const inspect = async () => {
+        const source = await fixture.observe()
+        assert.equal(source.executor_program, undefined)
+        assert.deepEqual(source.current.item, fingerprint([expectedCurrentWire(fixture, undefined)]).items[0])
+      }
+      await fixture.execute(async () => {
+        if (change === 'late-grant') fixture.grant()
+        if (change === 'ambiguous-grant') {
+          fixture.event('prewrite-end', { ...fixture.author, runId: 'another-author' })
+          fixture.event('admission', { ...fixture.decision, runId: 'another-author' })
+          fixture.event('execution-start', { ...fixture.dispatch, runId: 'another-author' })
+        }
+        if (['ambiguous-root', 'duplicate-root'].includes(change)) {
+          await fixture.execute(inspect, { ...fixture.exec, callId: change === 'duplicate-root' ? fixture.exec.callId : 'second-active-root' })
+        } else await inspect()
+      })
+    })
+  })
+}
+
+test('observer clears raw executor scope on failure and agent disposal', async () => {
+  await withAdmittedObserver(async fixture => {
+    fixture.grant()
+    await assert.rejects(fixture.execute(async () => { throw new Error('ExecutorFailure') }), /ExecutorFailure/)
+    assert.equal((await fixture.observe()).executor_program, undefined)
+    await fixture.execute(async () => {
+      fixture.handlers.get('agent/disposed')({ agent: fixture.agent })
+      assert.equal((await fixture.observe()).executor_program, undefined)
+    })
+  })
+})
+
+test('one observed dispatch cannot attest a second executor lifetime', async () => {
+  await withAdmittedObserver(async fixture => {
+    fixture.grant()
+    await fixture.execute(async () => assert.ok((await fixture.observe()).executor_program))
+    await fixture.execute(async () => assert.equal((await fixture.observe()).executor_program, undefined))
+  })
+})
+
+test('an active malformed root still makes current execution ambiguous', async () => {
+  await withAdmittedObserver(async fixture => {
+    fixture.grant()
+    await fixture.execute(async () => {
+      await fixture.execute(async () => {
+        assert.equal((await fixture.observe()).executor_program, undefined)
+      }, { ...fixture.exec, callId: 'malformed-concurrent-root', arguments: 'not json' })
+      assert.ok((await fixture.observe()).executor_program)
+    })
+  })
+})
+
+test('an admitted-looking id and product snapshot do not establish dispatch authority', async () => {
+  await withAdmittedObserver(async fixture => {
+    fixture.exec.callId = 's1-admission-claimed-without-attestation'
+    fixture.input.executorProgram = { ...fixture.program, callId: fixture.exec.callId }
+    await fixture.execute(async () => assert.equal((await fixture.observe()).executor_program, undefined))
+  })
+})
+
+test('disposal removes a live attested executor program', async () => {
+  await withAdmittedObserver(async fixture => {
+    fixture.grant()
+    await fixture.execute(async () => {
+      assert.ok((await fixture.observe()).executor_program)
+      fixture.handlers.get('agent/disposed')({ agent: fixture.agent })
+      assert.equal((await fixture.observe()).executor_program, undefined)
+    })
+  })
 })

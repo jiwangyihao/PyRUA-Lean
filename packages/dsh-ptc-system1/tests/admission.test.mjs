@@ -5,12 +5,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolBatchExecutionError, ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { createPtcSystem1Service, inferSystem1Json, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
+import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
 import { deadlineScope } from '../lib/prewriter.js'
 
 const candidate = { candidateCode: 'await tools.act({ id: 3 })', assumedContextSummary: 'Actions one and two completed successfully.', description: 'Perform the next action' }
@@ -25,6 +25,10 @@ const attachment = { attachmentId: 'a'.repeat(64), mediaType: 'image/png', bytes
 async function fixture(options = {}) {
   const ctx = new Context()
   const calls = [], roots = [], phases = [], requests = []
+  const rootExecutions = [], sources = []
+  ctx.on('system1/context-source', source => {
+    sources.push({ ...source, prefix: mainVisibleMessages(source.agent) })
+  })
   let liveActions = 0, maxActions = 0, program = 0, runningPrograms = 0, sequence = 0, open = true
   const stamp = label => { const item = { label, time: performance.now() }; phases.push(item); return item }
   ctx.provide('systemPrompt', { tools() {}, getSectionOrder() { return 0 } })
@@ -99,6 +103,8 @@ async function fixture(options = {}) {
   }))
   ctx.on('tools/execute', async (exec, next) => {
     if (exec.name !== 'run_code' || exec.parent !== undefined) return next()
+    rootExecutions.push({ callId: exec.callId, name: exec.name,
+      arguments: typeof exec.arguments === 'string' ? exec.arguments : JSON.stringify(exec.arguments) })
     const cell = ++program; runningPrograms++; roots.push(exec.arguments.code); stamp(`program${cell}:start`)
     try {
       if (options.beforeProgram) await options.beforeProgram(cell, exec)
@@ -117,14 +123,15 @@ async function fixture(options = {}) {
     return options.observation ? options.observation({ program, sequence }) : { state: { sequence }, program, sequence, images: [image] }
   })
   const canonical = new PtcExecutor(ctx, { maxParallelSubCalls: 1 }, () => 1)
-  const executor = service.wrapExecutor(canonical, { canExecute: () => open, prewriteContext: options.hostContext ?? 'TypeScript function body; tools.act({id:number}) is the only action.',
+  const delegate = options.dispatch ? { describe: tools => canonical.describe(tools), execute: input => options.dispatch(input, canonical) } : canonical
+  const executor = service.wrapExecutor(delegate, { canExecute: () => open, prewriteContext: options.hostContext ?? 'TypeScript function body; tools.act({id:number}) is the only action.',
     shouldPrewrite: options.shouldPrewrite, beforeSpeculativeExecute: options.beforeSpeculativeExecute, remainingTimeMs: options.remainingTimeMs })
   const events = type => session.snapshotEvents().filter(event => event.type === type)
-  return { ctx, service, session, agent, calls, roots, phases, requests, events, stamp,
+  return { ctx, service, session, agent, calls, roots, phases, requests, events, stamp, rootExecutions, sources, canonical, executor,
     get maxActions() { return maxActions },
     closeHost() { open = false; service.cancelAdmission(agent.id, 'Host closed') },
-    execute(code = primaryCode, signal = new AbortController().signal) {
-      return executor.execute({ agent, signal, log: { turn: 1, step: 1 }, calls: [{ type: 'tool-call', id: ToolCallId(`root-${Math.random()}`), name: 'run_code', arguments: JSON.stringify({ code, description: 'Run the current program' }) }] })
+    execute(code = primaryCode, signal = new AbortController().signal, callId = ToolCallId(`root-${Math.random()}`)) {
+      return executor.execute({ agent, signal, log: { turn: 1, step: 1 }, calls: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: JSON.stringify({ code, description: 'Run the current program' }) }] })
     },
     async dispose() { service.disposeAdmissions(); detach(); await toolsFiber.dispose() },
   }
@@ -255,6 +262,159 @@ test('prewrite overlaps actual PTC actions; admit executes once through the cano
     assert.ok(judgment.messages.some(message => message.content.some(block => block.type === 'image')))
     assert.match(judgment.messages.flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n'), /main-view/)
   } finally { releaseAction.resolve(); await f.dispose() }
+})
+
+function currentEvidence(request) {
+  const text = request.messages.at(-1).content.find(block => block.type === 'text').text
+  return JSON.parse(text.split('CURRENT STEP EVIDENCE:\n')[1].split('\n')[0])
+}
+
+test('a canonically admitted root supplies its exact executing program without changing the committed main prefix', async () => {
+  const proposed = { ...candidate, candidateCode: '// Exact candidate: "cup" \\ path Ω\nawait tools.act({ id: 3 });', description: 'Admitted "third" action' }
+  const f = await fixture()
+  f.service.setPrewriter({ async prewrite() { return proposed } })
+  const callId = ToolCallId('s1-prefetch-main-owned-not-a-grant')
+  f.session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createAssistantMessage({
+    source: { provider: 'main-route', model: 'main-model' }, content: [
+      { type: 'reasoning', text: 'PRIVATE_PARENT_REASONING' },
+      { type: 'tool-call', id: callId, name: 'run_code', arguments: JSON.stringify({ code: primaryCode, description: 'Run the current program' }) },
+    ],
+  }) }, { surfaceOp: 'append' })
+  try {
+    const result = await f.execute(primaryCode, new AbortController().signal, callId)
+    assert.equal(result.results[0].result.isError, false)
+    assert.deepEqual(f.calls, [1, 2, 3])
+    const requests = f.requests.filter(request => request.purpose === 'system1-monitor')
+    const sources = f.sources.filter(source => source.purpose === 'system1-monitor')
+    assert.equal(requests.length, 3)
+    assert.equal(sources.length, 3)
+    for (const index of [0, 1]) {
+      assert.equal(Object.hasOwn(sources[index].input, 'executorProgram'), false)
+      assert.equal(Object.hasOwn(currentEvidence(requests[index]), 'executorProgram'), false)
+    }
+    const expected = { origin: 'system1-admission', ...f.rootExecutions[1] }
+    assert.deepEqual(sources[2].input.executorProgram, expected)
+    const evidence = currentEvidence(requests[2])
+    assert.deepEqual(evidence.executorProgram, expected)
+    assert.equal(Object.keys(evidence).at(-1), 'executorProgram')
+    assert.deepEqual(Object.keys(evidence.executorProgram), ['origin', 'callId', 'name', 'arguments'])
+    assert.equal(JSON.parse(evidence.executorProgram.arguments).code, proposed.candidateCode)
+    const started = f.events('plugin:dsh-ptc-system1/execution-start')[0].data
+    assert.equal(expected.callId, started.callId)
+    assert.equal(expected.arguments, started.arguments)
+    assert.ok(f.events('plugin:dsh-ptc-system1/admission').some(event => event.data.runId === started.runId
+      && event.data.verdict.admit && event.data.verdict.actualJudgment))
+    for (let index = 0; index < requests.length; index++) {
+      assert.equal(JSON.stringify(requests[index].messages.slice(0, sources[index].prefix.length)), JSON.stringify(sources[index].prefix))
+    }
+    assert.equal(f.events('assistant/message').length, 1, 'only the genuine main turn exists')
+    assert.equal(f.events('tool/call').length, 1)
+    assert.equal(f.events('tool/result').length, 1)
+    assert.equal(JSON.stringify(sources[2].prefix).includes('executorProgram'), false)
+    const audit = JSON.stringify(f.events('plugin:dsh-ptc-system1/inference-end'))
+    assert.doesNotMatch(audit, /executorProgram|PRIVATE_PARENT_REASONING|Exact candidate|data:image|base64/)
+    assert.ok(!audit.includes(png))
+    // Even an exact replay of a genuinely admitted ID has no authority outside its executor lifetime.
+    await f.canonical.execute({ agent: f.agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: expected.callId, name: expected.name, arguments: expected.arguments }] })
+    const replay = f.sources.filter(source => source.purpose === 'system1-monitor').at(-1)
+    assert.equal(Object.hasOwn(replay.input, 'executorProgram'), false)
+  } finally { await f.dispose() }
+})
+
+test('each chained admission receives only its own canonical program', async () => {
+  const f = await fixture({ admission: { maxChainedPrograms: 2 } })
+  let next = 3
+  f.service.setPrewriter({ async prewrite() { return { ...candidate, candidateCode: `await tools.act({ id: ${next++} })` } } })
+  try {
+    await f.execute()
+    assert.deepEqual(f.calls, [1, 2, 3, 4])
+    const inputs = f.sources.filter(source => source.purpose === 'system1-monitor').map(source => source.input)
+    assert.deepEqual(inputs.slice(2).map(input => input.executorProgram), f.rootExecutions.slice(1).map(root => ({ origin: 'system1-admission', ...root })))
+    assert.notEqual(inputs[2].executorProgram.callId, inputs[3].executorProgram.callId)
+    assert.equal(inputs.every(input => input.step.stepIndex === (input.step.args.id === 2 ? 2 : 1)), true)
+  } finally { await f.dispose() }
+})
+
+for (const mismatch of ['call-id', 'arguments', 'agent', 'session']) test(`admitted execution identity mismatch fails closed: ${mismatch}`, async () => {
+  const f = await fixture({ async dispatch(input, canonical) {
+    if (input.log) return canonical.execute(input)
+    let changed = input
+    if (mismatch === 'call-id') changed = { ...input, calls: [{ ...input.calls[0], id: ToolCallId('different-root') }] }
+    if (mismatch === 'arguments') changed = { ...input, calls: [{ ...input.calls[0], arguments: JSON.stringify({ code: 'await tools.act({ id: 4 })', description: candidate.description }) }] }
+    if (mismatch === 'agent') changed = { ...input, agent: { ...input.agent } }
+    const originalSession = input.agent.session
+    if (mismatch === 'session') input.agent.session = Session.create(originalSession.id)
+    try { return await canonical.execute(changed) }
+    finally { input.agent.session = originalSession }
+  } })
+  try {
+    await f.execute()
+    assert.equal(f.rootExecutions.length, 2)
+    const inputs = f.sources.filter(source => source.purpose === 'system1-monitor').map(source => source.input)
+    assert.equal(inputs.length, 3)
+    assert.ok(inputs.every(input => !Object.hasOwn(input, 'executorProgram')))
+  } finally { await f.dispose() }
+})
+
+for (const mode of ['cancel', 'dispose', 'caller-abort', 'throw', 'late-callback']) test(`admitted program authority is revoked on ${mode}`, async () => {
+  const replayReady = Promise.withResolvers(), replayRelease = Promise.withResolvers()
+  const caller = new AbortController()
+  const dispatchFailure = new Error('Executor rejected the dispatch')
+  let replay, captured
+  const f = await fixture({ async dispatch(input, canonical) {
+    if (input.log) return canonical.execute(input)
+    captured = input
+    if (mode === 'cancel') f.service.cancelAdmission(input.agent.id, 'Canceled admitted scope')
+    if (mode === 'dispose') f.service.disposeAdmissions()
+    if (mode === 'caller-abort') caller.abort(new Error('Caller canceled the admitted dispatch'))
+    if (mode === 'throw') throw dispatchFailure
+    if (mode === 'late-callback') {
+      replay = (async () => { replayReady.resolve(); await replayRelease.promise; return canonical.execute(input) })()
+    }
+    return canonical.execute(input)
+  } })
+  try {
+    if (mode === 'throw') await assert.rejects(f.execute(primaryCode, caller.signal), error =>
+      error instanceof ToolBatchExecutionError && error.cause === dispatchFailure && error.partial.results.length > 0)
+    else await f.execute(primaryCode, caller.signal)
+    assert.ok(captured)
+    if (mode === 'late-callback') {
+      await replayReady.promise
+      replayRelease.resolve()
+      await replay
+    } else await f.canonical.execute({ ...captured, signal: new AbortController().signal })
+    const inputs = f.sources.filter(source => source.purpose === 'system1-monitor').map(source => source.input)
+    assert.equal(inputs.at(-1).executorProgram, undefined)
+    if (mode !== 'late-callback') assert.ok(inputs.every(input => !Object.hasOwn(input, 'executorProgram')))
+    else assert.deepEqual(inputs[2].executorProgram, { origin: 'system1-admission', ...f.rootExecutions[1] })
+  } finally { replayRelease.resolve(); await replay; await f.dispose() }
+})
+
+test('a newer ordinary root cannot borrow a superseded candidate context or its pending action', async () => {
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
+  const released = [Promise.withResolvers(), Promise.withResolvers()]
+  const f = await fixture({ shouldPrewrite: (_input, code) => code === primaryCode,
+    async action(id) {
+      if (id < 3) return
+      started[id - 3].resolve()
+      await released[id - 3].promise
+    },
+  })
+  try {
+    const older = f.execute()
+    await awaitProgress(started[0].promise, older)
+    const newer = f.execute('await tools.act({ id: 4 })')
+    await awaitProgress(started[1].promise, newer)
+    released[0].resolve()
+    await older
+    released[1].resolve()
+    await newer
+    const inputs = f.sources.filter(source => source.purpose === 'system1-monitor').map(source => source.input)
+    assert.deepEqual(inputs.map(input => [input.step.args.id, input.step.stepIndex]), [[1, 1], [2, 2], [3, 1], [4, 1]])
+    assert.ok(inputs.every(input => !Object.hasOwn(input, 'executorProgram')))
+    assert.notEqual(inputs[2].runId, inputs[3].runId)
+  } finally { for (const release of released) release.resolve(); await f.dispose() }
 })
 
 test('denied admission returns final observations and reason without dispatch or fabricated tool messages', async () => {
@@ -554,6 +714,7 @@ test('post-judgment host rejection never publishes an approval or executes a can
       assert.equal(events[0].data.verdict.admit, true)
       assert.equal(events.at(-1).data.verdict.actualJudgment, false)
       assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+      assert.ok(f.sources.filter(source => source.purpose === 'system1-monitor').every(source => !Object.hasOwn(source.input, 'executorProgram')))
     } finally { await f.dispose() }
   }
 })
@@ -872,4 +1033,114 @@ test('a candidate validated within its author lifetime remains ready after a lon
     assert.equal(record.extended, false)
     assert.deepEqual(f.calls, [1, 2, 3])
   } finally { await f.dispose() }
+})
+
+test('canonical admitted execution delivers the same exact root context through the Decisions monitor', async t => {
+  const saved = { PYRUALEAN_MODEL_API_KEY: process.env.PYRUALEAN_MODEL_API_KEY, PYRUALEAN_DECISIONS_URL: process.env.PYRUALEAN_DECISIONS_URL }
+  process.env.PYRUALEAN_MODEL_API_KEY = 'LOCAL_DECISIONS_FIXTURE_BEARER'
+  process.env.PYRUALEAN_DECISIONS_URL = 'http://127.0.0.1:19321/v1/decisions'
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  const f = await fixture({ observation: ({ program, sequence }) => ({ state: { sequence }, program, sequence }) })
+  const requests = []
+  f.service.setEvaluator(new OpenAIDecisionsSystem1Evaluator(f.ctx, {}, id => f.service.recentJudgments(id), async (_url, init) => {
+    const body = JSON.parse(init.body)
+    requests.push({ body, purpose: init.headers['x-pyrua-role'] })
+    return Response.json({ model: 'gpt-6-luna', answers: body.questions.map(question => question.type === 'predicate'
+      ? { type: 'predicate', name: question.name, probability: question.name === 'admit_candidate' ? 0.95 : 0.01 }
+      : { type: 'choice', name: question.name, choice: question.choices[0].value, confidence: 0.9,
+          probabilities: question.choices.map((choice, index) => ({ value: choice.value, probability: index === 0 ? 0.9 : 0.1 / (question.choices.length - 1) })) }),
+      usage: { input_tokens: 1000, output_tokens: 0, input_tokens_details: { cached_tokens: 200 }, total_tokens: 1000 },
+      cost: null, billing_mode: 'openai-platform-decisions' })
+  }))
+  try {
+    await f.execute()
+    assert.deepEqual(f.calls, [1, 2, 3])
+    const monitors = requests.filter(request => request.purpose === 'system1-monitor')
+    const sources = f.sources.filter(source => source.purpose === 'system1-monitor')
+    assert.equal(monitors.length, 3)
+    for (let index = 0; index < monitors.length; index++) {
+      const wire = monitors[index].body.input
+      const prefix = await decisionsInput(f.ctx, sources[index].prefix, new AbortController().signal)
+      assert.equal(JSON.stringify(wire.slice(0, prefix.length)), JSON.stringify(prefix))
+      const evidence = JSON.parse(wire.at(-1).content[0].text.split('CURRENT STEP EVIDENCE:\n')[1].split('\n')[0])
+      if (index < 2) assert.equal(Object.hasOwn(evidence, 'executorProgram'), false)
+      else {
+        const expected = { origin: 'system1-admission', ...f.rootExecutions[1] }
+        assert.deepEqual(evidence.executorProgram, expected)
+        assert.deepEqual(sources[index].input.executorProgram, expected)
+        assert.equal(Object.keys(evidence).at(-1), 'executorProgram')
+        assert.ok(!wire.some(item => item.call_id === expected.callId))
+      }
+    }
+    assert.equal(f.events('assistant/message').length, 0)
+    assert.equal(f.events('tool/call').length, 1)
+    assert.equal(f.events('tool/result').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    const ends = f.events('plugin:dsh-ptc-system1/inference-end')
+    assert.doesNotMatch(JSON.stringify(ends), /executorProgram|LOCAL_DECISIONS_FIXTURE_BEARER|data:image|base64/)
+    const judgments = JSON.stringify(ends.filter(event => event.data.purpose !== 'system1-prewrite'))
+    assert.doesNotMatch(judgments, /candidateCode/)
+    assert.ok(!judgments.includes(candidate.candidateCode))
+  } finally { await f.dispose() }
+})
+
+test('a changed post-grant batch cannot execute different code', async () => {
+  const f = await fixture({ admission: { maxChainedPrograms: 2 }, shouldPrewrite(input) {
+    if (input.log) return true
+    input.calls[0].arguments = JSON.stringify({ code: 'await tools.act({ id: 4 })', description: candidate.description })
+    return false
+  } })
+  try {
+    await f.execute()
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    const sources = f.sources.filter(source => source.purpose === 'system1-monitor')
+    assert.equal(sources.length, 2)
+    assert.ok(sources.every(source => !Object.hasOwn(source.input, 'executorProgram')))
+  } finally { await f.dispose() }
+})
+
+for (const mode of ['cancel', 'dispose']) test(`a ${mode} between the grant and native dispatch cannot reactivate its context`, async () => {
+  const f = await fixture({ admission: { maxChainedPrograms: 2 }, shouldPrewrite(input) {
+    if (input.log) return true
+    if (mode === 'cancel') f.service.cancelAdmission(input.agent.id, 'Canceled before native dispatch')
+    else f.service.disposeAdmissions()
+    return false
+  } })
+  try {
+    await f.execute()
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    assert.deepEqual(f.calls, [1, 2])
+    const sources = f.sources.filter(source => source.purpose === 'system1-monitor')
+    assert.equal(sources.length, 2)
+    assert.ok(sources.every(source => !Object.hasOwn(source.input, 'executorProgram')))
+  } finally { await f.dispose() }
+})
+
+test('inline execution-start cancellation cannot submit or reauthorize the candidate', async () => {
+  const f = await fixture()
+  const store = new SessionStore(f.ctx)
+  const leave = store.enter(f.session)
+  store.announce(f.session)
+  let cancellations = 0
+  const off = f.ctx.on('session/event', (session, event) => {
+    if (session.id === f.agent.id && event.type === 'plugin:dsh-ptc-system1/execution-start') {
+      cancellations++
+      f.service.cancelAdmission(f.agent.id, 'Host canceled before native execution')
+    }
+  })
+  try {
+    const result = await f.execute()
+    assert.equal(cancellations, 1)
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.rootExecutions.length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-end')[0].data.results.length, 0)
+    assert.ok(f.sources.every(source => !Object.hasOwn(source.input, 'executorProgram')))
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { off(); leave(); await f.dispose() }
 })
