@@ -21,5 +21,6 @@
           format: !!js process.env.DSH_PTC_SYSTEM1_FORMAT || 'image/png'
         admission:
           enabled: !!js process.env.DSH_PTC_SYSTEM1_ADMISSION === '1' 
-          candidateWaitMs: 2000
+          # Official admission episodes explicitly set 0..15000 ms; other profiles retain 2000 ms.
+          candidateWaitMs: !!js Number(process.env.DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS ?? 2000)
           evaluateTimeoutMs: 5000

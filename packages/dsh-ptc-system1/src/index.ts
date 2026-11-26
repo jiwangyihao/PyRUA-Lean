@@ -76,7 +76,7 @@ export const Config: z<System1Config> = z.object({
 
 export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config = {}): PtcSystem1Service {
   if (rawConfig.agentPreset) throw new Error('Read-only System 1 inference cannot mount agentPreset; configure provider/model instead')
-  for (const [key, value, maximum] of [
+  for (const [key, value, maximum, minimum = 1] of [
     ['maxInFlight', rawConfig.maxInFlight, 1024], ['evaluateTimeoutMs', rawConfig.evaluateTimeoutMs, 2_147_483_647],
     ['recentJudgmentsWindow', rawConfig.recentJudgmentsWindow, 32],
     ['historyMaxBytes', rawConfig.historyMaxBytes, 24 * 1024 * 1024],
@@ -85,7 +85,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     ['contextMaxImages', rawConfig.contextMaxImages, 128],
     ['contextMaxPixels', rawConfig.contextMaxPixels, 256 * 1024 * 1024],
     ['admission.prewriteTimeoutMs', rawConfig.admission?.prewriteTimeoutMs, 2_147_483_647],
-    ['admission.candidateWaitMs', rawConfig.admission?.candidateWaitMs, 60_000],
+    ['admission.candidateWaitMs', rawConfig.admission?.candidateWaitMs, 60_000, 0],
     ['admission.evaluateTimeoutMs', rawConfig.admission?.evaluateTimeoutMs, 2_147_483_647],
     ['admission.maxCandidateChars', rawConfig.admission?.maxCandidateChars, 1_048_576],
     ['admission.maxContextChars', rawConfig.admission?.maxContextChars, 1_048_576],
@@ -95,7 +95,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     ['observation.maxImages', rawConfig.observation?.maxImages, 3],
     ['observation.maxImageBytes', rawConfig.observation?.maxImageBytes, 2 * 1024 * 1024],
   ] as const) {
-    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > maximum)) throw new Error(`Invalid System 1 ${key}`)
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum || value > maximum)) throw new Error(`Invalid System 1 ${key}`)
   }
   for (const threshold of [rawConfig.stopThreshold, rawConfig.admitThreshold]) {
     if (threshold !== undefined && (!Number.isFinite(threshold) || threshold <= 0.5 || threshold > 1)) throw new Error('Invalid System 1 probability threshold')

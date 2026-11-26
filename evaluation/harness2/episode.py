@@ -5,6 +5,10 @@ remain in local process environments; control files and raw traces are private.
 An optional study-root runtime-selection.json pins queued evolution arms by
 variant. Its selection is captured once before simulator startup; live episodes
 never switch artifacts.
+
+Admission-only --candidate-wait-ms is an integer in 0..15000 ms (default 2000),
+bounded by the configured prewriter lifetime. The host explicitly publishes
+DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS only for admission; ambient values are ignored.
 """
 from __future__ import annotations
 
@@ -25,6 +29,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
+
+
+CANDIDATE_WAIT_DEFAULT_MS = 2000
+CANDIDATE_WAIT_MAX_MS = 15000
+
+
+def candidate_wait_ms(value):
+    message = f"candidate wait must be an integer in 0..{CANDIDATE_WAIT_MAX_MS} ms"
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise argparse.ArgumentTypeError(message)
+    try:
+        result = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not 0 <= result <= CANDIDATE_WAIT_MAX_MS:
+        raise argparse.ArgumentTypeError(message)
+    return result
 
 
 class RemoteBackend:
@@ -156,6 +177,12 @@ def save(path, value):
 
 
 def run(args):
+    candidate_wait = getattr(args, "candidate_wait_ms", None)
+    if candidate_wait is not None and args.monitor != "admission":
+        raise ValueError("--candidate-wait-ms requires --monitor admission")
+    if args.monitor == "admission":
+        candidate_wait = candidate_wait_ms(CANDIDATE_WAIT_DEFAULT_MS if candidate_wait is None else candidate_wait)
+
     from pyrualean.robocasa import RobocasaRobot
     from pyrualean.prompt import TaskCard
     from pyrualean.sdk_ptc_surface import SdkPtcSurface, HostControlServer
@@ -178,6 +205,8 @@ def run(args):
                   suite="target", no_vla=True, status="starting", success=None,
                   success_source="simulator_predicate", errors=[], boot_s=None)
     record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
+    if candidate_wait is not None:
+        record["candidate_wait_ms"] = candidate_wait
     surface = mcp = host_control = clock = None
     process = None
     try:
@@ -306,6 +335,8 @@ def run(args):
                    DSH_CODE_EVOLUTION_SUBAGENT_MODEL="openai-codex/gpt-6-astra",
                    DSH_CODE_EVOLUTION_STREAMING="0" if args.evolution == "full" else "1",
                    DSH_CODE_EVOLUTION_LEGACY_BARRIERS="1" if args.evolution == "full" else "0")
+        if candidate_wait is not None:
+            env["DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS"] = str(candidate_wait)
         record.update(monitor=args.monitor, evolution=args.evolution,
                       code_repository=env["DSH_CODE_EVOLUTION_REPO_DIR"])
         repository = Path(env["DSH_CODE_EVOLUTION_REPO_DIR"])
@@ -322,7 +353,8 @@ def run(args):
         for patch in [Path(__file__).with_name("trace.patch.yml"), *args.patch]:
             command.extend(["--patch", str(patch.resolve())])
         save(out / "command.json", {"argv": command, "cwd": str(workspace),
-                                    "environment_keys": sorted(env), "model": "openai-codex/gpt-6-astra"})
+                                    "environment_keys": sorted(env), "model": "openai-codex/gpt-6-astra",
+                                    **({"candidate_wait_ms": candidate_wait} if candidate_wait is not None else {})})
         policy_start = time.monotonic()
         with (out / "host.stdout.log").open("wb") as stdout, (out / "host.stderr.log").open("wb") as stderr:
             process = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
@@ -390,7 +422,7 @@ def run(args):
     return 0 if record["status"] in {"completed", "call_budget", "timeout"} else 1
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator-url", required=True)
     parser.add_argument("--bridge-token-file", type=Path, required=True)
@@ -404,6 +436,8 @@ def main():
     parser.add_argument("--variant", choices=("reg-ts", "reg-py-json"), required=True)
     parser.add_argument("--monitor", choices=("none", "text", "vision", "admission"), default="none")
     parser.add_argument('--system1-backend', choices=('chat', 'openai-decisions'), default='openai-decisions')
+    parser.add_argument("--candidate-wait-ms", type=candidate_wait_ms,
+                        help="Admission only: maximum post-program candidate wait, 0..15000 ms (default 2000)")
     parser.add_argument("--evolution", choices=("none", "full", "streaming"), default="none")
     parser.add_argument("--code-repo", type=Path)
     parser.add_argument("--task", default="PrepareCoffee")
@@ -411,7 +445,9 @@ def main():
     parser.add_argument("--budget-s", type=float, default=600)
     parser.add_argument("--max-env-steps", type=int, default=1200)
     parser.add_argument("--extra-prompt", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.candidate_wait_ms is not None and args.monitor != "admission":
+        parser.error("--candidate-wait-ms requires --monitor admission")
     raise SystemExit(run(args))
 
 

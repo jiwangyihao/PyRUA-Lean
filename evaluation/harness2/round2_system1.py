@@ -8,7 +8,11 @@ Launch only after Main releases Stage A and stages the bound artifacts::
 
 Add --admission-only to preregister one independent TS/Python admission pair with
 the same prompts, budgets, authorization and gates, without repeating the other
-cases. Always use a new output root; prior cohorts remain unchanged.
+cases. Only this pair accepts --candidate-wait-ms (integer 0..15000 ms inclusive,
+default 2000); the upper bound is the configured prewriter lifetime. The bound
+is registered before either attempt and explicitly forwarded to episode.py,
+never to a prompt or tool schema. Always use a new output root; prior cohorts
+remain unchanged. Other profiles retain their defaults.
 
 After collecting the owned bridge ledger locally, without contacting a simulator::
 
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -37,6 +42,8 @@ import re
 import subprocess
 import sys
 import time
+
+from episode import CANDIDATE_WAIT_DEFAULT_MS, candidate_wait_ms
 
 
 SCHEMA = "pyrualean-round2-system1-v1"
@@ -284,13 +291,28 @@ def load_events(root, evidence):
     return native, rows, False
 
 
+def event_time_ms(value):
+    """Parse native numeric/ISO timestamps without guessing a missing timezone."""
+    if number(value):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                result = parsed.timestamp() * 1000
+                return result if number(result) else None
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
 def plugin_events(events):
     result = defaultdict(list)
     for value, ref in events:
         kind = value.get("type", "")
         if kind.startswith(PREFIX):
             data = value.get("data") or {}
-            result[kind[len(PREFIX):]].append({**data, "time_ms": value.get("time"), "ref": ref})
+            result[kind[len(PREFIX):]].append({**data, "time_ms": event_time_ms(value.get("time")), "ref": ref})
     return result
 
 
@@ -504,9 +526,22 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
                            "post_program": post.get("program"), "post_sequence": post.get("sequence"),
                            "post_step": post_step, "error": end.get("error"),
                            "refs": [item.get("ref") for item in (author, decision, start, end) if item]})
+    candidate_waits = []
+    for item in plugin["candidate-wait"]:
+        counters = {key: item.get(key) if number(item.get(key)) and item[key] >= 0 else None
+                    for key in ("maximumMs", "initialMs", "waitedMs", "visibleChars")}
+        candidate_waits.append({"run_id": item.get("runId") if isinstance(item.get("runId"), str) else None,
+                                **counters, "extended": item.get("extended") if isinstance(item.get("extended"), bool) else None,
+                                "outcome": item.get("outcome") if item.get("outcome") in (
+                                    "candidate", "no-candidate", "timeout", "aborted", "error") else None,
+                                "time_ms": item.get("time_ms"), "ref": item["ref"]})
     prewrites = []
     for start in plugin["prewrite-start"]:
-        end = next((item for item in plugin["prewrite-end"] if item.get("runId") == start.get("runId")), {})
+        run_id = start.get("runId")
+        identified = isinstance(run_id, str) and bool(run_id)
+        ends = [item for item in plugin["prewrite-end"] if identified and item.get("runId") == run_id]
+        end = ends[0] if len(ends) == 1 else {}
+        waits = [item for item in candidate_waits if identified and item["run_id"] == run_id]
         spans = []
         for action in physical_calls:
             if action["root_call_id"] != start.get("precedingCallId"):
@@ -517,6 +552,8 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
         prewrites.append({"run_id": start.get("runId"), "preceding_call_id": start.get("precedingCallId"),
                           "overlap_ms": sum(spans) if spans else None, "clock_domain": "DSH host Date.now milliseconds",
                           "reason": end.get("reason"), "latency_ms": end.get("latencyMs"),
+                          "start_ms": start.get("time_ms"), "end_ms": end.get("time_ms"),
+                          "candidate_wait": waits[0] if len(waits) == 1 else None,
                           "refs": [start["ref"], end.get("ref")]})
     for dispatch in dispatches:
         matched = [prewrite for prewrite in prewrites if prewrite["run_id"] == dispatch["run_id"]
@@ -595,7 +632,10 @@ def audit_attempt(spec, root, evidence, bridge_rows, gateway_rows):
     return {"episode": spec["episode"], "case": spec["case"], "variant": spec["variant"],
             "pair_hash": record.get("pair_hash"), "gates": gate_map,
             "monitor": {"actual_verdicts": actual, "guard_verdicts": fallbacks, "feedback": feedback},
-            "admission": {"decisions": [{"run_id": d.get("runId"), "verdict": d.get("verdict"), "ref": d["ref"]} for d in plugin["admission"]], "dispatches": dispatches, "prewrites": prewrites},
+            "admission": {"decisions": [{"run_id": d.get("runId"), "verdict": d.get("verdict"), "ref": d["ref"]} for d in plugin["admission"]],
+                          "dispatches": dispatches, "prewrites": prewrites, "candidate_waits": candidate_waits or None,
+                          "candidate_wait_ms": record.get("candidate_wait_ms"),
+                          "preregistered_candidate_wait_ms": spec.get("candidate_wait_ms")},
             "inference_starts": inference_starts, "inferences": inference, "context_audit": context_audit, "independent_actions": independent,
             "executor_clock": {"domain": "local DSH host", "actions": [{k: a.get(k) for k in ("call_id", "root_call_id", "name", "start_ms", "end_ms", "start_monotonic_ns", "end_monotonic_ns", "start_ref", "end_ref", "is_error")} for a in physical_calls]},
             "simulator_clock": "bridge monotonic_ns; never subtracted from the host monotonic clock",
@@ -637,6 +677,11 @@ def summarize(root, bridge_paths, gateway_paths):
 def run(args):
     from round2_gate import require_stage_b
 
+    candidate_wait = getattr(args, "candidate_wait_ms", None)
+    if candidate_wait is not None and not getattr(args, "admission_only", False):
+        raise ValueError("--candidate-wait-ms requires --admission-only")
+    candidate_wait = candidate_wait_ms(CANDIDATE_WAIT_DEFAULT_MS if candidate_wait is None else candidate_wait)
+
     out = args.out.resolve()
     authorization = require_stage_b(args.authorization, packages=args.packages, gateway_ready=args.gateway_ready, out=out,
                                     node=args.node, model_patch=args.model_patch)
@@ -656,7 +701,8 @@ def run(args):
             prompt = case_prompt(case)
             attempts.append({"episode": f"{label}-{directory}-s{args.seed}", "directory": directory,
                              "case": case, "variant": variant, "monitor": "admission" if case == "admission" else "vision",
-                             "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()})
+                             "prompt": prompt, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                             **({"candidate_wait_ms": candidate_wait} if case == "admission" else {})})
     write_json(out / "preregistered.json", {"schema": SCHEMA, "task": "PrepareCoffee", "seed": args.seed,
                "budget_s": args.budget_s, "max_env_steps": args.max_env_steps, "max_main_turns": 40, "max_executions": 40, "no_vla": True,
                "automatic_retries": 0, "cases": list(cases), "attempts": attempts, "authorization": authorization,
@@ -677,6 +723,8 @@ def run(args):
                        "--variant", spec["variant"], "--monitor", spec["monitor"], "--evolution", "none", "--task", "PrepareCoffee",
                        "--seed", str(args.seed), "--budget-s", str(args.budget_s), "--max-env-steps", str(args.max_env_steps),
                        "--extra-prompt", spec["prompt"]]
+            if spec["monitor"] == "admission":
+                command.extend(["--candidate-wait-ms", str(spec["candidate_wait_ms"])])
             write_json(attempt / "launch.json", {"argv": command, "episode": spec["episode"]})
             journal(out / "attempts.jsonl", {"event": "start", "episode": spec["episode"], "time_ns": time.time_ns(), "monotonic_ns": time.monotonic_ns()})
             exit_code = None
@@ -705,6 +753,8 @@ def main(argv=None):
     launch.add_argument("--simulator-url", required=True)
     launch.add_argument("--variant", choices=VARIANTS, action="append", help="Default: both languages, TS then Python")
     launch.add_argument("--admission-only", action="store_true", help="Preregister one independent admission pair in both languages; omit --variant")
+    launch.add_argument("--candidate-wait-ms", type=candidate_wait_ms,
+                        help="Requires --admission-only: maximum post-program wait, 0..15000 ms (default 2000)")
     launch.add_argument("--seed", type=int, default=1)
     launch.add_argument("--budget-s", type=float, default=180)
     launch.add_argument("--max-env-steps", type=int, default=1200)
@@ -719,6 +769,8 @@ def main(argv=None):
     if args.command == "run":
         if args.admission_only and args.variant:
             parser.error("An admission-only pair requires both default variants; omit --variant")
+        if args.candidate_wait_ms is not None and not args.admission_only:
+            parser.error("--candidate-wait-ms requires --admission-only")
         if not number(args.budget_s) or args.budget_s <= 0 or args.max_env_steps < ACTION_STEPS * 3:
             parser.error("Require a positive finite wall budget and >=240 environment steps")
         if args.variant and len(set(args.variant)) != len(args.variant):

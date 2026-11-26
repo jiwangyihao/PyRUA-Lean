@@ -122,8 +122,11 @@ def test_authorization_precedes_mkdir_and_dispatch(tmp_path, monkeypatch):
     assert not args.out.exists()
 
 
-@pytest.mark.parametrize("admission_only", [False, True])
-def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_path, monkeypatch, admission_only):
+@pytest.mark.parametrize("admission_only,candidate_wait", [
+    (False, None), (True, None), (True, 0), (True, 6000), (True, 15000),
+])
+def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(
+        tmp_path, monkeypatch, admission_only, candidate_wait):
     out = tmp_path / "independent"
     ready = tmp_path / "ready.json"
     ready.write_text(json.dumps({"ledger": str(tmp_path / "requests.jsonl")}), encoding="utf-8")
@@ -133,6 +136,8 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_pa
     launches = []
     cases = ("admission",) if admission_only else DRIVER.CASES
     expected = [(variant, case) for variant in DRIVER.VARIANTS for case in cases]
+    effective_wait = 2000 if candidate_wait is None else candidate_wait
+    monkeypatch.setenv("DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS", "14999")
 
     def authorize(path, **kwargs):
         assert not out.exists()
@@ -143,6 +148,11 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_pa
         assert len(authorized) == 1
         manifest = json.loads((out / "preregistered.json").read_text())
         assert [(item["variant"], item["case"]) for item in manifest["attempts"]] == expected
+        for item in manifest["attempts"]:
+            if item["case"] == "admission":
+                assert item["candidate_wait_ms"] == effective_wait
+            else:
+                assert "candidate_wait_ms" not in item
         assert manifest["cases"] == list(cases)
         assert manifest["automatic_retries"] == 0
         assert manifest["budget_s"] == 180
@@ -154,6 +164,11 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_pa
         assert spec["prompt"] == DRIVER.case_prompt(spec["case"])
         assert command[command.index("--extra-prompt") + 1] == spec["prompt"]
         assert command[command.index("--monitor") + 1] == spec["monitor"]
+        if spec["monitor"] == "admission":
+            assert command[command.index("--candidate-wait-ms") + 1] == str(effective_wait)
+        else:
+            assert "--candidate-wait-ms" not in command
+        assert json.loads((out / spec["directory"] / "launch.json").read_text())["argv"] == command
         assert command[command.index("--budget-s") + 1] == "180"
         assert command[command.index("--max-env-steps") + 1] == "1200"
         assert command[command.index("--evolution") + 1] == "none"
@@ -169,6 +184,8 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_pa
             "--model-patch", str(model_patch), "--out", str(out), "--simulator-url", "http://127.0.0.1:1"]
     if admission_only:
         argv.append("--admission-only")
+    if candidate_wait is not None:
+        argv.extend(["--candidate-wait-ms", str(candidate_wait)])
     assert DRIVER.main(argv) == 1
     assert len(launches) == len(expected)
     journal = [json.loads(line) for line in (out / "attempts.jsonl").read_text().splitlines()]
@@ -178,6 +195,11 @@ def test_selected_cohort_is_fully_preregistered_and_each_failure_retained(tmp_pa
     assert [(item["variant"], item["case"]) for item in summary["attempts"]] == expected
     assert summary["all_observed_gates_pass"] is False
     assert summary["stage_c_authorized"] is False
+    for attempt in summary["attempts"]:
+        assert attempt["admission"]["preregistered_candidate_wait_ms"] == (
+            effective_wait if attempt["case"] == "admission" else None)
+        assert attempt["admission"]["candidate_wait_ms"] is None
+        assert attempt["admission"]["candidate_waits"] is None
 
 
 def test_admission_only_cannot_select_one_language(tmp_path, monkeypatch):
@@ -188,6 +210,25 @@ def test_admission_only_cannot_select_one_language(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         DRIVER.main(argv)
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("options", [
+    ["--admission-only", "--candidate-wait-ms", value]
+    for value in ("-1", "15001", "2.5", "nan", "inf", "false", "")
+] + [
+    ["--candidate-wait-ms", "6000"],
+    ["--admission-only", "--variant", "reg-ts", "--candidate-wait-ms", "6000"],
+    ["--admission-only", "--variant", "reg-py-json", "--candidate-wait-ms", "0"],
+])
+def test_invalid_candidate_wait_configuration_never_dispatches(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(DRIVER, "run", lambda args: pytest.fail("Invalid timing condition reached authorization or launch"))
+    argv = ["run", "--simulator-url", "http://127.0.0.1:1", *options]
+    for name in ("authorization", "bridge-token-file", "gateway-ready", "packages", "node", "model-patch", "out"):
+        argv.extend(["--" + name, str(tmp_path / name)])
+    with pytest.raises(SystemExit) as error:
+        DRIVER.main(argv)
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
 
 
 def test_missing_physical_evidence_cannot_pass_monitor_accuracy(tmp_path):
@@ -239,6 +280,7 @@ def test_prompts_allow_only_bounded_gripper_actions_and_no_empty_justification()
 @pytest.mark.parametrize("predecessor,prewrite_start,prewrite_end,expected", [
     ("prior-b", 36, 45, "fail"),
     ("prior-b", 36, 58, "pass"),
+    ("prior-b", "1970-01-01T00:00:00.036Z", "1970-01-01T00:00:00.058Z", "pass"),
     ("prior-a", 9, 28, "unobserved"),
 ])
 def test_overlap_belongs_to_completed_candidate_and_predecessor(
@@ -416,3 +458,131 @@ def test_duplicate_context_counterparts_never_pass(duplicate_kind):
     proof = DRIVER.audit_context(rows(*sources), plugin, rows(*requests), "episode", {"system1-monitor"})
     assert proof["status"] == "fail"
     assert any("duplicate" in problem for problem in proof["inferences"][0]["failures"])
+
+
+@pytest.mark.parametrize("value,expected", [
+    (0, 0), (12.5, 12.5), ("1970-01-01T00:00:00Z", 0),
+    ("1970-01-01T01:00:01.250+01:00", 1250),
+    (None, None), (False, None), ("not a timestamp", None),
+    ("1970-01-01T00:00:00", None), (float("nan"), None), (float("inf"), None),
+])
+def test_native_event_time_requires_observed_numeric_or_zoned_timestamp(value, expected):
+    events = DRIVER.plugin_events(rows({"type": DRIVER.PREFIX + "candidate-wait", "time": value}))
+    assert events["candidate-wait"][0]["time_ms"] == expected
+
+
+@pytest.mark.parametrize("outcome", ["candidate", "no-candidate", "timeout", "aborted", "error"])
+def test_candidate_wait_zero_counters_and_public_outcome_are_exact_run_evidence(tmp_path, outcome):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    events = [
+        {"type": DRIVER.PREFIX + "prewrite-start", "time": "1970-01-01T00:00:00Z",
+         "data": {"runId": "author", "precedingCallId": "prior"}},
+        {"type": DRIVER.PREFIX + "prewrite-start", "time": "1970-01-01T00:00:01Z",
+         "data": {"runId": "author-prefix", "precedingCallId": "other-prior"}},
+        {"type": DRIVER.PREFIX + "candidate-wait", "time": "1970-01-01T00:00:00Z",
+         "data": {"runId": "author", "maximumMs": 0, "initialMs": 0, "waitedMs": 0,
+                  "visibleChars": 0, "extended": False, "outcome": outcome,
+                  "reasoning": "private sentinel must not be copied", "content": "not telemetry"}},
+        {"type": DRIVER.PREFIX + "prewrite-end", "time": "1970-01-01T00:00:00Z",
+         "data": {"runId": "author"}},
+    ]
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    DRIVER.write_json(root / "episode.json", {"candidate_wait_ms": 0})
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission",
+            "variant": "reg-ts", "candidate_wait_ms": 0}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])
+    admission = report["admission"]
+    assert admission["candidate_wait_ms"] == admission["preregistered_candidate_wait_ms"] == 0
+    wait = admission["candidate_waits"][0]
+    assert wait == {"run_id": "author", "maximumMs": 0, "initialMs": 0, "waitedMs": 0,
+                    "visibleChars": 0, "extended": False, "outcome": outcome, "time_ms": 0,
+                    "ref": f"{root / 'control' / 'host-result.json'}#/run_result/events/2"}
+    observed, missing = admission["prewrites"]
+    assert observed["candidate_wait"] == wait
+    assert observed["start_ms"] == observed["end_ms"] == 0
+    assert missing["candidate_wait"] is None
+    assert missing["start_ms"] == 1000
+    assert missing["end_ms"] is None
+    assert "private sentinel" not in json.dumps(report)
+    assert "not telemetry" not in json.dumps(report)
+    assert report["gates"]["live_candidate_execution"]["status"] != "pass"
+
+
+@pytest.mark.parametrize("wait_ids", [[], ["different-author"], ["author", "author"], [None], [""]])
+def test_candidate_wait_absent_or_ambiguous_join_stays_unknown(tmp_path, wait_ids):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    events = [{"type": DRIVER.PREFIX + "prewrite-start", "data": {"runId": "author"}}]
+    events.extend({"type": DRIVER.PREFIX + "candidate-wait", "time": 0,
+                   "data": {"runId": run_id, "maximumMs": 0, "initialMs": 0, "waitedMs": 0,
+                            "visibleChars": 0, "extended": False, "outcome": "no-candidate"}}
+                  for run_id in wait_ids)
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    admission = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])["admission"]
+    assert admission["candidate_wait_ms"] is None
+    assert admission["preregistered_candidate_wait_ms"] is None
+    assert admission["prewrites"][0]["candidate_wait"] is None
+    assert admission["prewrites"][0]["start_ms"] is None
+    assert admission["prewrites"][0]["end_ms"] is None
+    if not wait_ids:
+        assert admission["candidate_waits"] is None
+    else:
+        assert len(admission["candidate_waits"]) == len(wait_ids)
+
+
+@pytest.mark.parametrize("invalid", [None, False, -1, "0", {}, []])
+def test_candidate_wait_invalid_counters_are_unknown_not_coerced(tmp_path, invalid):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    event = {"type": DRIVER.PREFIX + "candidate-wait", "data": {
+        "runId": "author", **{key: invalid for key in ("maximumMs", "initialMs", "waitedMs", "visibleChars")},
+        "extended": "false", "outcome": "free text must not be copied"}}
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": [event]}})
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    wait = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])["admission"]["candidate_waits"][0]
+    assert all(wait[key] is None for key in ("maximumMs", "initialMs", "waitedMs", "visibleChars", "extended", "outcome", "time_ms"))
+
+
+@pytest.mark.parametrize("run_id,end_ids,expected_end,expected_overlap", [
+    ("author", ["author"], 30, 10),
+    ("author", [], None, None),
+    ("author", ["other-author"], None, None),
+    ("author", ["author", "author"], None, None),
+    (None, [None], None, None),
+    ("", [""], None, None),
+    (0, [0], None, None),
+])
+def test_prewrite_end_requires_one_exact_nonempty_run_id(
+        tmp_path, run_id, end_ids, expected_end, expected_overlap):
+    root = tmp_path / "admission" / "episode"
+    (root / "control").mkdir(parents=True)
+    identity = {} if run_id is None else {"runId": run_id}
+    events = [{"type": DRIVER.PREFIX + "prewrite-start", "time": 0,
+               "data": {**identity, "precedingCallId": "prior"}}]
+    events.extend({"type": DRIVER.PREFIX + "prewrite-end", "time": 30 + index,
+                   "data": {**({} if end_id is None else {"runId": end_id}),
+                            "reason": "author completed", "latencyMs": 30 + index}}
+                  for index, end_id in enumerate(end_ids))
+    DRIVER.write_json(root / "control" / "host-result.json", {"run_result": {"events": events}})
+    trace = [
+        {"event": "tools/execute-start", "callId": "prior", "name": "run_code", "nested": False,
+         "sessionId": "main", "arguments": {"code": "prior code"}, "at": 0},
+        {"event": "tools/execute-start", "callId": "motion", "name": "set_gripper", "nested": True,
+         "arguments": {"gripper": -1, "steps": 80}, "at": 10},
+        {"event": "tools/execute-end", "callId": "motion", "nested": True, "at": 20},
+        {"event": "tools/execute-end", "callId": "prior", "nested": False, "at": 40},
+    ]
+    (root / "trace.jsonl").write_text("".join(json.dumps(value) + "\n" for value in trace), encoding="utf-8")
+    spec = {"directory": "admission", "episode": "fresh-admission", "case": "admission", "variant": "reg-ts"}
+    report = DRIVER.audit_attempt(spec, tmp_path, DRIVER.Evidence(), [], [])
+    assert len(report["executor_clock"]["actions"]) == 1
+    prewrite = report["admission"]["prewrites"][0]
+    assert prewrite["start_ms"] == 0
+    assert prewrite["end_ms"] == expected_end
+    assert prewrite["overlap_ms"] == expected_overlap
+    if expected_end is None:
+        assert prewrite["reason"] is None
+        assert prewrite["latency_ms"] is None
+        assert prewrite["refs"][1] is None

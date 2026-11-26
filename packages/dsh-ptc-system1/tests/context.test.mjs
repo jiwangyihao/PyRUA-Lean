@@ -89,6 +89,34 @@ test('prewriter freezes the complete public prefix before async metadata lookup,
   assert.doesNotMatch(JSON.stringify(end), /PRIVATE_|data:image|base64|Put the cup/)
 })
 
+test('prewriter progress exposes only non-whitespace public text counts, never reasoning or transport frames', async () => {
+  const f = contextFixture(), progress = []
+  const text = JSON.stringify({ candidateCode: '', assumedContextSummary: 'No next program proposed.', description: 'Decline' })
+  const privateRead = () => assert.fail('private reasoning and replay payloads must not be inspected')
+  f.ctx.llm = {
+    async resolveModelInfo() { return {} },
+    async prepareCall(config) { return { config, async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'reasoning', get text() { return privateRead() } }
+      yield { type: 'reasoning-delta', index: 0, get text() { return privateRead() } }
+      yield { type: 'block-end', index: 0, block: { type: 'reasoning', get text() { return privateRead() }, get signature() { return privateRead() } } }
+      yield { type: 'usage', usage: { inputTokens: 12, outputTokens: 3 } }
+      yield { type: 'block-start', index: 1, blockType: 'text' }
+      yield { type: 'text-delta', index: 1, text: ' \t\r\n' }
+      yield { type: 'text-delta', index: 1, text }
+      yield { type: 'block-end', index: 1, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' }, get replayState() { return privateRead() } }
+    } } },
+  }
+  const author = new ReadOnlySystem1Prewriter(f.ctx)
+  assert.equal(await author.prewrite({ agent: f.agent, runId: 'numeric-progress', currentCode: 'return 1',
+    context: '', signal: signal(), onVisibleText: (...args) => progress.push(args) }), undefined)
+  assert.deepEqual(progress, [[text.replace(/\s/g, '').length]])
+  const end = f.session.snapshotEvents().find(event => event.type === 'plugin:dsh-ptc-system1/inference-end').data
+  assert.equal(end.status, 'completed')
+  assert.equal(end.response, text)
+  assert.deepEqual(end.usage, { inputTokens: 12, outputTokens: 3 })
+})
+
 test('prewriter refuses an oversized complete prefix instead of dropping instructions or images', async () => {
   for (const config of [{ contextMaxImages: 1 }, { contextMaxBytes: 100 }, { contextMaxPixels: 1 }]) {
     const f = contextFixture()

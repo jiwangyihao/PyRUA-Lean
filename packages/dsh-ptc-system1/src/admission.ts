@@ -21,11 +21,14 @@ declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:dsh-ptc-system1/prewrite-start': { runId: string; precedingCallId: string; currentCode: string }
     'plugin:dsh-ptc-system1/prewrite-end': { runId: string; candidate?: System1Candidate; reason?: string; latencyMs: number }
+    'plugin:dsh-ptc-system1/candidate-wait': { runId: string; maximumMs: number; initialMs: number; waitedMs: number; visibleChars: number; extended: boolean; outcome: CandidateWaitOutcome }
     'plugin:dsh-ptc-system1/admission': { runId: string; verdict: System1AdmissionVerdict; observation?: Omit<System1Observation, 'images'> }
     'plugin:dsh-ptc-system1/execution-start': { runId: string; precedingCallId: string; callId: string; name: string; arguments: string }
     'plugin:dsh-ptc-system1/execution-end': { runId: string; callId: string; concluded: boolean; results: readonly { callId: string; content: readonly ContentBlock[]; isError: boolean }[]; error?: string }
   }
 }
+
+type CandidateWaitOutcome = 'candidate' | 'no-candidate' | 'timeout' | 'aborted' | 'error'
 
 interface PendingAdmission {
   readonly runId: string
@@ -33,6 +36,12 @@ interface PendingAdmission {
   readonly controller: AbortController
   readonly signal: AbortSignal
   readonly candidate: Promise<System1Candidate | undefined>
+  readonly authorSignal: AbortSignal
+  readonly authorDeadlineAt: number
+  visibleChars: number
+  initialCutoffAt?: number
+  lastEligibleProgressAt?: number
+  outcome?: CandidateWaitOutcome
   reason?: string
 }
 
@@ -110,25 +119,40 @@ export class System1AdmissionCoordinator {
     const runId = `s1-prefetch-${randomUUID()}`
     const started = performance.now()
     recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-start', { runId, precedingCallId: input.calls[0]!.id, currentCode: code })
-    const author = deadlineScope(signal, remainingTimeout(host, this.service.config.admission?.prewriteTimeoutMs ?? 15_000))
+    const authorDeadlineAt = performance.now() + remainingTimeout(host, this.service.config.admission?.prewriteTimeoutMs ?? 15_000)
+    const author = deadlineScope(signal, Math.max(0, authorDeadlineAt - performance.now()))
     const authorSignal = author.signal
     // Store before invoking the author; cancellation hooks can fire synchronously during inference preparation.
     const deferred = Promise.withResolvers<System1Candidate | undefined>()
-    const pending: PendingAdmission = { runId, agent, controller, signal, candidate: deferred.promise }
+    const pending: PendingAdmission = { runId, agent, controller, signal, candidate: deferred.promise,
+      authorSignal, authorDeadlineAt, visibleChars: 0 }
     this.pending.set(agent.id, pending)
     const work = (async () => {
       try {
         authorSignal.throwIfAborted()
         const raw = await withAbort(this.prewriter.prewrite({ runId, currentCode: code,
           context: host.prewriteContext ?? '', agent, signal: authorSignal,
+          onVisibleText: characters => {
+            const at = performance.now()
+            if (authorSignal.aborted || pending.outcome || this.pending.get(agent.id) !== pending
+              || at >= authorDeadlineAt || !Number.isSafeInteger(characters) || characters <= 0) return
+            pending.visibleChars = Math.min(Number.MAX_SAFE_INTEGER, pending.visibleChars + characters)
+            if (pending.visibleChars >= 64 && (pending.initialCutoffAt === undefined || at < pending.initialCutoffAt)) {
+              pending.lastEligibleProgressAt = at
+            }
+          },
         }), authorSignal)
         authorSignal.throwIfAborted()
+        if (performance.now() >= authorDeadlineAt) throw new DOMException('Author deadline expired', 'TimeoutError')
         if (this.pending.get(agent.id) !== pending) throw new Error('Stale speculative result')
         const candidate = raw === undefined ? undefined : validateCandidate(raw, this.service.config.admission?.maxCandidateChars ?? 16_384)
+        pending.outcome = candidate ? 'candidate' : 'no-candidate'
         recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-end', { runId, ...(candidate ? { candidate } : { reason: 'Author declined to propose a next program' }), latencyMs: performance.now() - started })
         deferred.resolve(candidate)
       } catch (error) {
         pending.reason ??= reasonText(error)
+        pending.outcome = authorSignal.aborted ? (authorSignal.reason?.name === 'TimeoutError' ? 'timeout' : 'aborted')
+          : error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error'
         recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-end', { runId, reason: pending.reason, latencyMs: performance.now() - started })
         deferred.resolve(undefined)
       } finally {
@@ -162,7 +186,60 @@ export class System1AdmissionCoordinator {
     })
   }
 
-  private async decide(pending: PendingAdmission, host: System1AdmissionHost, summary: System1RunSummary): Promise<AdmissionDecision> {
+  private async waitForCandidate(pending: PendingAdmission, host: System1AdmissionHost, completedAt: number, overlapMs: number): Promise<System1Candidate | undefined> {
+    const configured = this.service.config.admission?.candidateWaitMs ?? 2000
+    const maximumMs = remainingTimeout(host, Math.max(0, Math.min(configured,
+      pending.outcome === 'candidate' || pending.outcome === 'no-candidate' ? configured : pending.authorDeadlineAt - completedAt)))
+    const deadline = completedAt + maximumMs
+    const initialMs = Math.min(maximumMs, configured <= 2000 ? configured : Math.max(2000, overlapMs))
+    const initialDeadline = completedAt + initialMs
+    // Timers may run late. Only a prefix already visible before this monotonic
+    // cutoff can earn the extension; continue counting later text for audit only.
+    pending.initialCutoffAt = initialDeadline
+    let extended = false
+    let outcome: CandidateWaitOutcome = 'error'
+    const waitUntil = async (until: number): Promise<System1Candidate | undefined> => {
+      const scope = deadlineScope(pending.signal, remainingTimeout(host, Math.max(0, until - performance.now())))
+      try {
+        const candidate = await withAbort(pending.candidate, scope.signal)
+        scope.signal.throwIfAborted()
+        if (performance.now() >= until || remainingTimeout(host, until - performance.now()) <= 0) {
+          throw new DOMException('Candidate wait deadline expired', 'TimeoutError')
+        }
+        return candidate
+      } finally { scope.dispose() }
+    }
+    try {
+      let candidate: System1Candidate | undefined
+      try { candidate = await waitUntil(initialDeadline) }
+      catch (error) {
+        const checkedAt = performance.now()
+        // A substantial public prefix and a delta within the last two seconds are
+        // evidence of productive authoring, not evidence that a candidate is safe.
+        if (!(error instanceof Error && error.name === 'TimeoutError') || configured <= 2000
+          || initialDeadline >= deadline || checkedAt >= deadline || !this.active(pending, host)
+          || pending.authorSignal.aborted || remainingTimeout(host, deadline - checkedAt) <= 0
+          || pending.lastEligibleProgressAt === undefined || pending.lastEligibleProgressAt >= initialDeadline
+          || checkedAt - pending.lastEligibleProgressAt > 2000) throw error
+        extended = true
+        candidate = await waitUntil(deadline)
+      }
+      outcome = pending.outcome ?? (candidate ? 'candidate' : 'no-candidate')
+      return candidate
+    } catch (error) {
+      outcome = pending.signal.aborted ? 'aborted' : error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error'
+      pending.reason ??= outcome === 'timeout' ? 'Candidate wait deadline expired' : reasonText(error)
+      pending.controller.abort(error)
+      throw error
+    } finally {
+      recordSystem1(pending.agent.session, 'plugin:dsh-ptc-system1/candidate-wait', {
+        runId: pending.runId, maximumMs, initialMs, waitedMs: Math.max(0, performance.now() - completedAt),
+        visibleChars: pending.visibleChars, extended, outcome,
+      })
+    }
+  }
+
+  private async decide(pending: PendingAdmission, host: System1AdmissionHost, summary: System1RunSummary, completedAt: number, overlapMs: number): Promise<AdmissionDecision> {
     const started = performance.now()
     let observation: System1Observation | undefined
     const reject = (reason: string): AdmissionDecision => ({
@@ -172,11 +249,10 @@ export class System1AdmissionCoordinator {
     try {
       if (!this.active(pending, host)) return reject(pending.reason ?? 'Host execution is no longer active')
       const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
-      const wait = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.candidateWaitMs ?? 2000))
       const [candidateResult, observationResult] = await Promise.allSettled([
-        withAbort(pending.candidate, wait.signal),
+        this.waitForCandidate(pending, host, completedAt, overlapMs),
         withAbort(Promise.resolve().then(() => this.service.capturePostObservation(capture.signal)), capture.signal),
-      ]).finally(() => { capture.dispose(); wait.dispose() })
+      ]).finally(() => { capture.dispose() })
       if (observationResult.status === 'fulfilled') observation = observationResult.value
       else throw observationResult.reason
       if (candidateResult.status === 'rejected') throw candidateResult.reason
@@ -233,6 +309,7 @@ export class System1AdmissionCoordinator {
         pending = count < (config.maxChainedPrograms ?? 1) && host.canExecute()
           && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host) : undefined
         let result: ToolBatchResult
+        const predecessorStarted = performance.now()
         try { result = await executor.execute(currentInput) }
         catch (error) {
           if (!original) throw error
@@ -245,6 +322,7 @@ export class System1AdmissionCoordinator {
           throw new ToolBatchExecutionError(error, { ...original, concluded,
             additionalContexts: [...original.additionalContexts, ...contexts, ...(partial?.additionalContexts ?? [])] })
         }
+        const predecessorCompleted = performance.now()
         if (!original) original = result
         else {
           recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/execution-end', { runId: currentInput.calls[0]!.id, callId: currentInput.calls[0]!.id,
@@ -266,7 +344,7 @@ export class System1AdmissionCoordinator {
           pending.reason ??= reason
           pending.controller.abort(new Error(reason))
           decision = { verdict: { admit: false, reason, actualJudgment: false, evaluator: 'host-admission', latencyMs: 0 } }
-        } else decision = await this.decide(pending, host, summary)
+        } else decision = await this.decide(pending, host, summary, predecessorCompleted, predecessorCompleted - predecessorStarted)
         const { observation, verdict, candidate } = decision
         const { images: _images, ...state } = observation ?? {}
         recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/admission', { runId: pending.runId, verdict, ...(observation ? { observation: state } : {}) })

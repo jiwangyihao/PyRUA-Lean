@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as settle, setTimeout as delay } from 'node:timers/promises'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -39,12 +39,16 @@ async function fixture(options = {}) {
       requests.push(request)
       assert.deepEqual(request.tools, [])
       stamp(`${request.purpose}:start`)
-      const value = options.infer ? await options.infer(request) : request.purpose === 'system1-prewrite' ? candidate
-        : request.purpose === 'system1-admission' ? { admit: true, reason: 'Final state matches the explicit assumptions.' }
-          : { stop: false, reason: 'Action completed normally.' }
-      if (value?.chunks) {
-        for (const chunk of value.chunks) yield chunk
-      } else yield { type: 'text-delta', index: 0, text: JSON.stringify(value) }
+      if (request.purpose === 'system1-prewrite' && options.prewriteStream) {
+        for await (const chunk of options.prewriteStream(request)) yield chunk
+      } else {
+        const value = options.infer ? await options.infer(request) : request.purpose === 'system1-prewrite' ? candidate
+          : request.purpose === 'system1-admission' ? { admit: true, reason: 'Final state matches the explicit assumptions.' }
+            : { stop: false, reason: 'Action completed normally.' }
+        if (value?.chunks) {
+          for (const chunk of value.chunks) yield chunk
+        } else yield { type: 'text-delta', index: 0, text: JSON.stringify(value) }
+      }
       yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 2 } }
       stamp(`${request.purpose}:end`)
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -132,6 +136,42 @@ function contextText(result) {
 
 async function awaitProgress(boundary, work) {
   return Promise.race([boundary, work.then(result => assert.fail(`Execution ended before the expected overlap boundary: ${JSON.stringify(result)}`))])
+}
+
+// Isolate only time and the author transport; retain the canonical PTC pipeline.
+async function timedFixture(t, options = {}) {
+  const started = Promise.withResolvers(), release = Promise.withResolvers()
+  let now = 0
+  const f = await fixture({ ...options,
+    admission: { candidateWaitMs: 6000, prewriteTimeoutMs: 30_000, ...options.admission },
+    async action(id) { if (id === 1) { started.resolve(); await release.promise } },
+    observation({ program, sequence }) { return { state: { sequence }, program, sequence } },
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(performance, 'now', () => now)
+  const advance = async ms => { now += ms; t.mock.timers.tick(ms); await settle() }
+  return { ...f, advance, now: () => now,
+    elapseWithoutTimerCallbacks(ms) { now += ms },
+    async finishPredecessor(overlapMs = 0) {
+      await started.promise
+      await advance(overlapMs)
+      release.resolve()
+      await settle()
+      assert.ok(f.phases.some(phase => phase.label === 'program1:end'))
+    },
+    async dispose() { release.resolve(); await f.dispose() },
+  }
+}
+
+function waitRecord(f) {
+  const events = f.events('plugin:dsh-ptc-system1/candidate-wait')
+  assert.equal(events.length, 1)
+  const record = events[0].data
+  assert.deepEqual(Object.keys(record).sort(), ['extended', 'initialMs', 'maximumMs', 'outcome', 'runId', 'visibleChars', 'waitedMs'])
+  for (const field of ['initialMs', 'maximumMs', 'visibleChars', 'waitedMs']) {
+    assert.ok(Number.isFinite(record[field]) && record[field] >= 0, `${field} is a bounded numeric metric`)
+  }
+  return record
 }
 
 test('prewriter retains the entire task and latest update rather than excerpting away middle constraints', async () => {
@@ -537,4 +577,299 @@ test('auxiliary deadline scopes release timers and abort listeners on success an
   assert.equal(expired.signal.aborted, true)
   assert.equal(expired.signal.reason.name, 'TimeoutError')
   expired.dispose()
+})
+
+test('productive native text handoff joins once, validates fully, then uses the real judge and serial executor', async t => {
+  const prefix = Promise.withResolvers(), finish = Promise.withResolvers()
+  const text = JSON.stringify(candidate)
+  const f = await timedFixture(t, { async *prewriteStream() {
+    yield { type: 'reasoning-delta', index: 0, get text() { assert.fail('private reasoning must not be read') } }
+    yield { type: 'text-delta', index: 1, text: ' \n\t' }
+    await prefix.promise
+    yield { type: 'text-delta', index: 1, text: text.slice(0, -1) }
+    await finish.promise
+    yield { type: 'text-delta', index: 1, text: text.slice(-1) }
+  } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(1000)
+    prefix.resolve()
+    await settle()
+    await f.advance(1000)
+    assert.deepEqual(f.calls, [1, 2], 'an incomplete candidate cannot execute')
+    assert.equal(f.events('plugin:dsh-ptc-system1/candidate-wait').length, 0)
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 0)
+    await f.advance(500)
+    finish.resolve()
+    const result = await work
+    const record = waitRecord(f)
+    assert.deepEqual({ ...record, runId: 'run' }, { runId: 'run', maximumMs: 6000, initialMs: 2000,
+      waitedMs: 2500, visibleChars: text.replace(/\s/g, '').length, extended: true, outcome: 'candidate' })
+    assert.deepEqual(f.calls, [1, 2, 3])
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-prewrite').length, 1)
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    assert.equal(f.events('tool/call').length, 1)
+    assert.equal(f.events('tool/result').length, 1)
+    assert.match(contextText(result), /Executed the following admitted program/)
+  } finally { prefix.resolve(); finish.resolve(); await f.dispose() }
+})
+
+for (const maximumMs of [0, 100, 2000]) test(`a ${maximumMs} ms maximum never extends even with productive text`, async t => {
+  const draft = Promise.withResolvers()
+  let author
+  const f = await timedFixture(t, { admission: { candidateWaitMs: maximumMs } })
+  f.service.setPrewriter({ prewrite(input) { author = input; input.onVisibleText(128); return draft.promise } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(maximumMs)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs, initialMs: maximumMs,
+      waitedMs: maximumMs, visibleChars: 128, extended: false, outcome: 'timeout' })
+    assert.equal(result.additionalContexts.length, 0)
+    assert.equal(author.signal.aborted, true)
+    draft.resolve(candidate)
+    await settle()
+    assert.deepEqual(f.calls, [1, 2])
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+for (const overlapMs of [3500, 8000]) test(`initial adaptive wait uses the ${overlapMs} ms monotonic predecessor overlap`, async t => {
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ prewrite: () => new Promise(() => {}) })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor(overlapMs)
+    await f.advance(2000)
+    assert.equal(f.events('plugin:dsh-ptc-system1/candidate-wait').length, 0)
+    await f.advance(Math.min(overlapMs, 6000) - 2000)
+    const result = await work
+    const record = waitRecord(f)
+    assert.equal(record.maximumMs, 6000)
+    assert.equal(record.initialMs, Math.min(overlapMs, 6000))
+    assert.equal(record.waitedMs, record.initialMs)
+    assert.equal(record.extended, false)
+    assert.equal(record.outcome, 'timeout')
+    assert.equal(result.additionalContexts.length, 0)
+    assert.deepEqual(f.calls, [1, 2])
+  } finally { await f.dispose() }
+})
+
+for (const mode of ['idle', 'insubstantial', 'stale']) test(`${mode} author cannot obtain an adaptive extension or resurrect late`, async t => {
+  const draft = Promise.withResolvers()
+  const visibleChars = mode === 'idle' ? 0 : mode === 'insubstantial' ? 63 : 128
+  let author
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ prewrite(input) { author = input; input.onVisibleText(visibleChars); return draft.promise } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor(mode === 'stale' ? 500 : 0)
+    await f.advance(2000)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 6000, initialMs: 2000,
+      waitedMs: 2000, visibleChars, extended: false, outcome: 'timeout' })
+    assert.equal(author.signal.aborted, true)
+    author.onVisibleText(1024)
+    draft.resolve(candidate)
+    await settle()
+    assert.equal(waitRecord(f).visibleChars, visibleChars, 'late progress is ignored')
+    assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-end').length, 1)
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 0)
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+for (const early of [false, true]) test(`a delayed timer admits only on already-earned progress: ${early}`, async t => {
+  const draft = Promise.withResolvers()
+  let author
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ prewrite(input) { author = input; return draft.promise } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(1000)
+    if (early) author.onVisibleText(64)
+    f.elapseWithoutTimerCallbacks(1100)
+    author.onVisibleText(64)
+    draft.resolve(candidate)
+    await work
+    const record = waitRecord(f)
+    assert.equal(record.extended, early)
+    assert.equal(record.outcome, early ? 'candidate' : 'timeout')
+    assert.equal(f.requests.filter(r => r.purpose === 'system1-admission').length, early ? 1 : 0)
+    assert.deepEqual(f.calls, early ? [1, 2, 3] : [1, 2])
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+
+test('progress never renews the original hard post-program maximum', async t => {
+  const draft = Promise.withResolvers()
+  let author
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ prewrite(input) { author = input; return draft.promise } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(1000)
+    author.onVisibleText(64)
+    await f.advance(1000)
+    await f.advance(2000)
+    author.onVisibleText(64)
+    await f.advance(1999)
+    author.onVisibleText(64)
+    assert.equal(f.events('plugin:dsh-ptc-system1/candidate-wait').length, 0)
+    await f.advance(1)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 6000, initialMs: 2000,
+      waitedMs: 6000, visibleChars: 192, extended: true, outcome: 'timeout' })
+    draft.resolve(candidate)
+    await settle()
+    assert.equal(result.additionalContexts.length, 0)
+    assert.deepEqual(f.calls, [1, 2])
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+for (const limit of ['author', 'episode']) test(`${limit} absolute expiry bounds even a productive extended wait`, async t => {
+  const draft = Promise.withResolvers()
+  let author, f
+  f = await timedFixture(t, limit === 'author' ? { admission: { prewriteTimeoutMs: 3500 } }
+    : { remainingTimeMs: () => Math.max(0, 3500 - f.now()) })
+  f.service.setPrewriter({ prewrite(input) { author = input; return draft.promise } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(1000)
+    author.onVisibleText(64)
+    await f.advance(1000)
+    assert.equal(author.signal.aborted, false)
+    await f.advance(1500)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 3500, initialMs: 2000,
+      waitedMs: 3500, visibleChars: 64, extended: true, outcome: 'timeout' })
+    assert.equal(author.signal.aborted, true)
+    draft.resolve(candidate)
+    await settle()
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+test('a refreshed shorter episode clock can only shorten the original wait', async t => {
+  let episodeDeadline = 30_000, author, f
+  f = await timedFixture(t, { remainingTimeMs: () => Math.max(0, episodeDeadline - f.now()) })
+  f.service.setPrewriter({ prewrite(input) { author = input; return new Promise(() => {}) } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    await f.advance(1000)
+    author.onVisibleText(64)
+    episodeDeadline = 2500
+    await f.advance(1000)
+    await f.advance(500)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 6000, initialMs: 2000,
+      waitedMs: 2500, visibleChars: 64, extended: true, outcome: 'timeout' })
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { await f.dispose() }
+})
+
+for (const mode of ['caller-abort', 'canceled-generation']) test(`${mode} interrupts a productive extension and ignores late progress`, async t => {
+  const caller = new AbortController(), draft = Promise.withResolvers()
+  let author
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ prewrite(input) { author = input; return draft.promise } })
+  try {
+    const work = f.execute(undefined, caller.signal)
+    await f.finishPredecessor()
+    await f.advance(1000)
+    author.onVisibleText(64)
+    await f.advance(1000)
+    await f.advance(250)
+    if (mode === 'caller-abort') caller.abort(new Error('caller ended'))
+    else f.service.cancelAdmission(f.agent.id, 'generation superseded')
+    const result = await work
+    author.onVisibleText(1024)
+    draft.resolve(candidate)
+    await settle()
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 6000, initialMs: 2000,
+      waitedMs: 2250, visibleChars: 64, extended: true, outcome: 'aborted' })
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+  } finally { draft.resolve(undefined); await f.dispose() }
+})
+
+for (const mode of ['no-candidate', 'error']) test(`${mode} author settles immediately without a second inference or inbox noise`, async t => {
+  const f = await timedFixture(t)
+  f.service.setPrewriter({ async prewrite() { return mode === 'no-candidate' ? undefined : { ...candidate, description: '' } } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    const result = await work
+    const record = waitRecord(f)
+    assert.equal(record.outcome, mode)
+    assert.equal(record.waitedMs, 0)
+    assert.equal(record.extended, false)
+    assert.equal(result.additionalContexts.length, 0)
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 0)
+  } finally { await f.dispose() }
+})
+
+test('pending identity exists before a synchronous author cancellation hook', async t => {
+  const f = await timedFixture(t)
+  let author
+  f.service.setPrewriter({ async prewrite(input) {
+    author = input
+    f.service.cancelAdmission(f.agent.id, 'synchronous author cancellation')
+    input.onVisibleText(128)
+    return candidate
+  } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor()
+    const result = await work
+    assert.equal(author.signal.aborted, true)
+    assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-end')[0].data.candidate, undefined)
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 0)
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { await f.dispose() }
+})
+
+for (const limit of ['author', 'episode']) test(`${limit} already expired at the join means exactly zero waiting`, async t => {
+  let remaining = 30_000, author
+  const f = await timedFixture(t, limit === 'author' ? { admission: { prewriteTimeoutMs: 1000 } }
+    : { remainingTimeMs: () => remaining })
+  f.service.setPrewriter({ prewrite(input) { author = input; input.onVisibleText(128); return new Promise(() => {}) } })
+  try {
+    const work = f.execute()
+    if (limit === 'episode') remaining = 0
+    await f.finishPredecessor(limit === 'author' ? 2000 : 0)
+    const result = await work
+    assert.deepEqual(waitRecord(f), { runId: author.runId, maximumMs: 0, initialMs: 0,
+      waitedMs: 0, visibleChars: 128, extended: false, outcome: 'timeout' })
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { await f.dispose() }
+})
+
+test('a candidate validated within its author lifetime remains ready after a long predecessor', async t => {
+  const f = await timedFixture(t, { admission: { prewriteTimeoutMs: 1000 } })
+  f.service.setPrewriter({ async prewrite() { return candidate } })
+  try {
+    const work = f.execute()
+    await f.finishPredecessor(3500)
+    await work
+    const record = waitRecord(f)
+    assert.equal(record.outcome, 'candidate')
+    assert.equal(record.initialMs, 3500)
+    assert.equal(record.waitedMs, 0)
+    assert.equal(record.extended, false)
+    assert.deepEqual(f.calls, [1, 2, 3])
+  } finally { await f.dispose() }
 })

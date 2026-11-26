@@ -145,6 +145,8 @@ export interface System1PrewriteInput {
   readonly context: string
   readonly agent: Agent
   readonly signal: AbortSignal
+  /** Internal progress only: non-whitespace public text character counts, never text or reasoning. */
+  readonly onVisibleText?: (characters: number) => void
 }
 
 /** Authoring has no executor capability. Only the host can dispatch admitted code. */
@@ -163,6 +165,7 @@ export interface System1TokenPricing {
 export interface System1AdmissionConfig {
   readonly enabled?: boolean
   readonly prewriteTimeoutMs?: number
+  /** Hard maximum post-program wait; defaults to 2000 ms, never renewed by progress. */
   readonly candidateWaitMs?: number
   readonly evaluateTimeoutMs?: number
   readonly maxCandidateChars?: number

@@ -12,6 +12,8 @@ import type { System1ContextStats } from './context.js'
 
 export type System1InferencePurpose = 'system1-monitor' | 'system1-admission' | 'system1-prewrite'
 
+const VISIBLE_CHARACTER = /\S/u
+
 export interface System1InferenceInput {
   readonly agent: Agent
   readonly runId: string
@@ -23,6 +25,8 @@ export interface System1InferenceInput {
   readonly options?: AgentOptions
   readonly pricing?: System1TokenPricing
   readonly maxOutputChars?: number
+  /** Internal numeric-only progress from public non-whitespace text deltas. */
+  readonly onVisibleText?: (characters: number) => void
   readonly context?: { readonly config: System1Config; readonly history: readonly System1JudgeHistoryEntry[];
     readonly prefix?: readonly RequestMessage[];
     readonly sourceInput?: System1EvaluateInput | System1AdmissionInput }
@@ -149,6 +153,7 @@ export async function inferSystem1Json(ctx: Context, input: System1InferenceInpu
     try {
       for (;;) {
         const item = await withAbort(stream.next(), signal)
+        signal.throwIfAborted()
         if (item.done) break
         const chunk = item.value
         if (chunk.type === 'reasoning-delta' || chunk.type === 'block-start' && chunk.blockType === 'reasoning'
@@ -160,6 +165,11 @@ export async function inferSystem1Json(ctx: Context, input: System1InferenceInpu
         if (chunk.type === 'text-delta') characters += chunk.text.length
         if (chunk.type === 'block-end') characters += JSON.stringify(chunk.block).length
         if (characters > maxOutputChars) throw new Error('System 1 inference exceeded its output bound')
+        if (chunk.type === 'text-delta' && input.onVisibleText) {
+          let visibleChars = 0
+          for (const character of chunk.text) if (VISIBLE_CHARACTER.test(character)) visibleChars++
+          if (visibleChars) input.onVisibleText(visibleChars)
+        }
         assembler.push(chunk.type === 'finish' ? { type: 'finish', reason: chunk.reason } : chunk)
         if (chunk.type === 'finish') { finished = true; break }
       }

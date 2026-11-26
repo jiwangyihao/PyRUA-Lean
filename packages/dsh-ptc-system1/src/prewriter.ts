@@ -78,6 +78,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
         options: { maxTokens: config.maxTokens ?? 4096, ...(effort ? { reasoningEffort: effort.id } : {}) }, pricing: config.pricing,
         context: { config: this.config, history: [], prefix },
         maxOutputChars: maxChars * 4 + 20_000,
+        onVisibleText: input.onVisibleText,
       })
       return validateCandidate(raw, maxChars)
     } finally { scope.dispose() }
