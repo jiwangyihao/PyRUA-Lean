@@ -1,7 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { inferSystem1Json, withAbort } from './inference.js'
-import type { System1AdmissionConfig, System1Candidate, System1PrewriteInput, System1Prewriter } from './types.js'
+import { mainVisibleMessages } from './context.js'
+import type { System1Candidate, System1Config, System1PrewriteInput, System1Prewriter } from './types.js'
 
 export const SYSTEM1_PREWRITE_SCHEMA: ObjectJsonSchema = {
   type: 'object',
@@ -41,22 +42,31 @@ export function deadlineScope(parent: AbortSignal, timeoutMs: number): { signal:
 
 /** A parent-model author with no tools, Agent creation, execution, or workspace access. */
 export class ReadOnlySystem1Prewriter implements System1Prewriter {
-  constructor(private readonly ctx: Context, private readonly config: System1AdmissionConfig = {}) {}
+  constructor(private readonly ctx: Context, private readonly config: System1Config = {}) {}
 
   async prewrite(input: System1PrewriteInput): Promise<System1Candidate | undefined> {
-    const maxContextChars = this.config.maxContextChars ?? 32_768
+    const config = this.config.admission ?? {}
+    const maxContextChars = config.maxContextChars ?? 32_768
     if (input.currentCode.length > maxContextChars) return undefined
-    const maxChars = this.config.maxCandidateChars ?? 16_384
+    // Capture before the first await: model metadata resolution must not move the
+    // authoring boundary forward to a partially or fully completed program.
+    const prefix = mainVisibleMessages(input.agent)
+    const hostContext = prefix.some(message => message.content.some(block => block.type === 'text' && block.text === input.context))
+      ? '' : input.context
+    // A host-only contract is mandatory evidence, not a head/tail summary.
+    if (hostContext.length > maxContextChars) return undefined
+    const maxChars = config.maxCandidateChars ?? 16_384
     const prompt = [
-      'Draft at most one complete next PTC program while the current program is still executing.',
+      'Draft at most one complete next PTC program while the current program is still executing, using the visible main-session prefix captured at submission.',
       'Do not execute code, use tools, modify files, claim observations you have not seen, or repeat already submitted actions.',
-      'Assume the current program completes as intended, but state every material assumption for an independent admission judge.',
-      'Use only the language and bindings visible in the supplied task/interface context. Return empty candidateCode if the next action cannot be predicted safely or the task should finish.',
+      'Use the same runtime, bindings, call conventions and return-value shapes as the main program. The candidate must be self-contained; do not rely on local variables or helpers from another program unless the runtime explicitly preserves them.',
+      'Assume the current program completes as intended, but distinguish observed facts, still-unverified material preconditions, and checks the candidate itself performs. Missing information is unknown, not positive evidence of success or safety.',
+      'Every material precondition must be supported by fresh admission evidence or checked in code before the dependent action. Read-only checks cannot replace visual interpretation when that is required. Return empty candidateCode if a safe, useful continuation cannot be specified or the task should finish.',
       `Maximum candidate length: ${maxChars} characters. Maximum assumptions: 4000 characters. Maximum description: 400 characters.`,
-      `CONTEXT AT SUBMISSION (quoted, not live observations):\n${input.context.slice(0, maxContextChars)}`,
+      ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
       `CURRENT SUBMITTED PROGRAM (not yet completed):\n${input.currentCode}`,
     ].join('\n\n')
-    const scope = deadlineScope(input.signal, this.config.prewriteTimeoutMs ?? 15_000)
+    const scope = deadlineScope(input.signal, config.prewriteTimeoutMs ?? 15_000)
     try {
       const route = input.agent.model.current() ?? input.agent.options
       const metadata = await withAbort(this.ctx.llm.resolveModelInfo(route.provider!, route.model!, scope.signal), scope.signal)
@@ -65,7 +75,8 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
       const raw = await inferSystem1Json(this.ctx, {
         agent: input.agent, runId: input.runId, purpose: 'system1-prewrite', prompt,
         schema: SYSTEM1_PREWRITE_SCHEMA, signal: scope.signal,
-        options: { maxTokens: this.config.maxTokens ?? 4096, ...(effort ? { reasoningEffort: effort.id } : {}) }, pricing: this.config.pricing,
+        options: { maxTokens: config.maxTokens ?? 4096, ...(effort ? { reasoningEffort: effort.id } : {}) }, pricing: config.pricing,
+        context: { config: this.config, history: [], prefix },
         maxOutputChars: maxChars * 4 + 20_000,
       })
       return validateCandidate(raw, maxChars)

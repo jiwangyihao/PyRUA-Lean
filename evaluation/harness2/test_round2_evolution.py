@@ -47,6 +47,21 @@ def test_fixed_pair_order_and_repository_isolation():
     assert plan["schema_smoke"]["execute_generated_code"] is False
 
 
+def test_independent_language_probe_cannot_omit_a_control_or_reuse_another_seed():
+    plan = make_plan("controlled", variant="reg-py-json", seed=2)
+    rows = plan["episodes"]
+    assert [(r["evolution"], r["phase"]) for r in rows] == [
+        ("full", "cold"), ("streaming", "cold"), ("full", "warm"), ("streaming", "warm")]
+    assert {(r["seed"], r["variant"]) for r in rows} == {(2, "reg-py-json")}
+    assert len({r["extra_prompt_sha256"] for r in rows}) == 1
+    assert rows[0]["repository"] == rows[2]["repository"] != rows[1]["repository"] == rows[3]["repository"]
+    assert set(plan["order"]).isdisjoint(make_plan("controlled")["order"])
+    with pytest.raises(ValueError, match="separate gate reports"):
+        evaluate_gates([rows[0], dict(rows[0], seed=1)], None)
+    with pytest.raises(ValueError, match="controlled pair"):
+        make_plan("natural", variant="reg-py-json")
+
+
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_invalid_budgets_are_not_preregistered(value):
     with pytest.raises(ValueError):
@@ -160,6 +175,11 @@ def test_closed_fork_intersections_not_summed_overlapping_waits():
     assert result["peak_closed_fork_concurrency"] == 2
     assert result["repair_categories"] == {"dependency_changed": 1}
     assert result["cancelled_forks_with_unknown_reason"] == 1
+    # The child overlapped the parent, but legacy events cannot prove its work was handed off.
+    assert result["materialization_handoffs"][0]["handoff"] is None
+    events[0]["data"].update(handoff=False, originalSha256="a" * 64)
+    assert fork_metrics(trace, events)["materialization_handoffs"] == [dict(
+        call_id="c", source_sha256="a" * 64, handoff=False, implementations=1, improvements=0)]
     incomplete = fork_metrics(trace[:-1], events)
     assert incomplete["child_wait_ms"] is None and incomplete["fork_work_ms"] is None
     assert interval_union([(0, 10), (5, 20), (20, 30)]) == 30

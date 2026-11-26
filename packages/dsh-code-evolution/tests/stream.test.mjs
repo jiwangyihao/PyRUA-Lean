@@ -88,6 +88,90 @@ test('late tool names, interleaved non-root calls, closed blocks and final commi
   await manager.drain()
 })
 
+test('normalized JSON whitespace preserves the committed Python flight without restarting work', async () => {
+  const source = '# @module skills/one\nasync def one(x):\n    """Accept a value."""\n    ...\n# === COMPOSITION ===\nresult = await one(1)\n'
+  const args = {
+    code: source,
+    description: 'Keep "two words" and a backslash \\ unchanged.',
+    sandbox_permissions: 'workspace-write',
+  }
+  const finalCall = call('stable-call', args)
+  // The native adapter removed this one external space in the recorded failure.
+  const raw = finalCall.arguments.replace(',"sandbox_permissions"', ' ,"sandbox_permissions"')
+  const { manager, flights } = harness()
+  const s = stream(manager)
+  for (const unit of raw) s.delta(unit, { id: finalCall.id })
+  assert.equal(flights.length, 1)
+  assert.equal(flights[0].declarations.length, 1)
+  assert.equal(flights[0].declarations[0].isAsync, true)
+  s.frame({ type: 'block-end', index: 4, block: finalCall })
+  assert.equal(flights[0].signal.aborted, false)
+  assert.equal(manager.take(s.agent, finalCall.id, args, new AbortController().signal), undefined)
+  s.commit([finalCall])
+  const lease = manager.take(s.agent, finalCall.id, args, new AbortController().signal)
+  assert.ok(lease)
+  assert.equal(lease.flight, flights[0])
+  assert.equal(flights.length, 1)
+  assert.equal(flights[0].declarations.length, 1, 'completion never replays declarations')
+  assert.deepEqual(flights[0].aborts, [])
+  assert.equal(manager.take(s.agent, finalCall.id, args, new AbortController().signal), undefined)
+  lease.release()
+  manager.dispose()
+  await manager.drain()
+})
+
+test('normalized completion cannot revive discarded work or bind ambiguous call identities', async () => {
+  const args = { code, description: 'Keep two words.', metadata: { count: 12 } }
+  const finalCall = call('stable-call', args)
+  const raw = finalCall.arguments.replace(',"description"', ' ,"description"')
+  for (const outcome of ['source-space', 'metadata-space', 'duplicate-key', 'invalid-token', 'duplicate-id']) {
+    const { manager, flights } = harness()
+    const s = stream(manager)
+    s.delta(raw, { id: finalCall.id })
+    assert.equal(flights.length, 1, outcome)
+    let argumentsText = finalCall.arguments
+    if (outcome === 'source-space') argumentsText = argumentsText.replace('Accept a value.', 'Accept  a value.')
+    if (outcome === 'metadata-space') argumentsText = argumentsText.replace('Keep two words.', 'Keep  two words.')
+    if (outcome === 'duplicate-key') argumentsText = `${argumentsText.slice(0, -1)},"description":"Keep two words."}`
+    if (outcome === 'invalid-token') argumentsText = argumentsText.replace('"count":12', '"count":1 2')
+    s.frame({ type: 'block-end', index: 4, block: { ...finalCall, arguments: argumentsText } })
+    // A later matching commit cannot resurrect a block discarded at closure.
+    s.commit(outcome === 'duplicate-id' ? [finalCall, finalCall] : [finalCall])
+    assert.equal(manager.take(s.agent, finalCall.id, args, new AbortController().signal), undefined, outcome)
+    assert.equal(flights[0].signal.aborted, true, outcome)
+    assert.equal(flights[0].aborts.length, 1, outcome)
+    assert.equal(flights.length, 1, outcome)
+    await manager.drain()
+    assert.equal(flights[0].drained, true, outcome)
+    manager.dispose()
+  }
+})
+
+test('two-sided duplicate metadata cannot acquire a normalized committed handoff', async () => {
+  for (const metadata of [
+    '"description":"first","description":"second"',
+    '"metadata":{"label":"first","label":"second"}',
+    '"metadata":[{"label":"first","\\u006cabel":"second"}]',
+  ]) {
+    const prefix = JSON.stringify({ code }).slice(0, -1)
+    const argumentsText = `${prefix},${metadata}}`
+    const finalCall = { type: 'tool-call', id: 'stable-call', name: 'run_code', arguments: argumentsText }
+    const { manager, flights } = harness()
+    const s = stream(manager)
+    s.delta(`${prefix} ,${metadata}}`, { id: finalCall.id })
+    assert.equal(flights.length, 1)
+    s.frame({ type: 'block-end', index: 4, block: finalCall })
+    s.commit([finalCall])
+    assert.equal(manager.take(s.agent, finalCall.id, JSON.parse(argumentsText), new AbortController().signal), undefined)
+    assert.equal(flights[0].signal.aborted, true)
+    assert.equal(flights[0].aborts.length, 1)
+    assert.equal(flights.length, 1)
+    await manager.drain()
+    assert.equal(flights[0].drained, true)
+    manager.dispose()
+  }
+})
+
 test('complete structured args participate in binding, including contracts and dependency lists', async () => {
   const args = {
     code: 'result = work(1)',

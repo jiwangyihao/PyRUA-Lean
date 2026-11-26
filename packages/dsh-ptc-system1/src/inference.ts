@@ -24,6 +24,7 @@ export interface System1InferenceInput {
   readonly pricing?: System1TokenPricing
   readonly maxOutputChars?: number
   readonly context?: { readonly config: System1Config; readonly history: readonly System1JudgeHistoryEntry[];
+    readonly prefix?: readonly RequestMessage[];
     readonly sourceInput?: System1EvaluateInput | System1AdmissionInput }
 }
 
@@ -119,7 +120,7 @@ export async function inferSystem1Json(ctx: Context, input: System1InferenceInpu
         }) ?? Promise.resolve(), signal)
       }
       const built = await withAbort(buildSystem1Context(ctx, input.agent,
-        { text: `${input.prompt}\n\n${instruction}`, images: input.images }, input.context.history, input.context.config, signal), signal)
+        { text: `${input.prompt}\n\n${instruction}`, images: input.images }, input.context.history, input.context.config, signal, input.context.prefix), signal)
       messages = built.messages
       context = built.stats
     } else {

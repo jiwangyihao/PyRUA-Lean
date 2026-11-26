@@ -59,8 +59,18 @@ export class StreamingArgumentDecoder {
   finish(finalSource?: string): DecodedEvolutionArguments {
     const source = this.parts.join('')
     if (finalSource !== undefined && finalSource !== source) {
-      if (this.result || !finalSource.startsWith(source)) throw new Error('Final tool arguments differ from the streamed JSON')
-      this.push(finalSource.slice(source.length))
+      if (!this.result && !this.ended && finalSource.startsWith(source)) {
+        this.push(finalSource.slice(source.length))
+      } else {
+        if (finalSource.length > this.maxChars) throw new Error('Streaming tool arguments exceed the character limit')
+        // Adapters may remove insignificant JSON whitespace at block closure.
+        // Compare complete token streams, never normalize source/metadata strings
+        // or replay callbacks from a replacement or incomplete argument document.
+        if (!this.ended || !sameJsonTokens(source, finalSource)) throw new Error('Final tool arguments differ from the streamed JSON')
+        if (!this.result) JSON.parse(source)
+        const value = JSON.parse(finalSource) as DecodedEvolutionArguments
+        this.result ??= value
+      }
     }
     if (this.result) return this.result
     if (!this.ended || this.stack.length || this.stringKind || this.primitive) {
@@ -235,4 +245,37 @@ export class StreamingArgumentDecoder {
 
 function relevantField(key: string | undefined): Field | undefined {
   return key === 'code' || key === 'declare' || key === 'improve' ? key : undefined
+}
+
+/** Match JSON tokens without collapsing duplicate decoded member names. */
+function sameJsonTokens(left: string, right: string): boolean {
+  let a = 0, b = 0
+  let quoted = false, escaped = false
+  let stringStart = 0, stringEnd = 0
+  const members: Set<string>[] = []
+  for (;;) {
+    if (!quoted) {
+      while (/[ \t\r\n]/.test(left[a] ?? '')) a++
+      while (/[ \t\r\n]/.test(right[b] ?? '')) b++
+    }
+    const character = left[a++]
+    if (character !== right[b++]) return false
+    if (character === undefined) return true
+    if (escaped) escaped = false
+    else if (quoted && character === '\\') escaped = true
+    else if (character === '"') {
+      if (quoted) stringEnd = a
+      else stringStart = a - 1
+      quoted = !quoted
+    } else if (!quoted) {
+      if (character === '{') members.push(new Set())
+      else if (character === '}') members.pop()
+      else if (character === ':') {
+        const names = members.at(-1)
+        const name = JSON.parse(left.slice(stringStart, stringEnd)) as string
+        if (!names || names.has(name)) return false
+        names.add(name)
+      }
+    }
+  }
 }

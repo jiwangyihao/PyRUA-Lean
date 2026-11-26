@@ -77,6 +77,75 @@ test('decoder validates closure, rejects duplicate relevant fields, and bounds n
   assert.throws(() => decoder.finish('{"code":"changed"}'), /differ/)
 })
 
+test('complete arguments tolerate only external JSON whitespace without replaying callbacks', () => {
+  const args = {
+    code: 'value = "a b"\npath = "\\\\tmp"\n',
+    description: 'Keep "quoted spaces", escaped \\" quotes, and a trailing backslash \\',
+    declare: [{ name: 'f', signature: 'def f(value: str)', spec: 'Keep a b unchanged.' }],
+    metadata: { values: ['a b', '" c d "'], entries: [{ label: 'first' }, { label: 'second' }], enabled: true, count: 12 },
+  }
+  const compact = JSON.stringify(args)
+  const spaced = ` \n${JSON.stringify(args, null, '\t')}\r\n`
+  for (const [source, final] of [[spaced, compact], [compact, spaced]]) {
+    const { decoder, output } = collectDecoder()
+    for (const unit of source) decoder.push(unit)
+    const pieces = output.codePieces.length
+    assert.deepEqual(decoder.finish(final), args)
+    assert.deepEqual(decoder.finish(final), args, 'commit can repeat the completed block')
+    assert.deepEqual(decoder.finish(source), args)
+    assert.equal(output.code, args.code)
+    assert.equal(output.ends, 1)
+    assert.equal(output.codePieces.length, pieces, 'completion must not replay code callbacks')
+    assert.deepEqual(output.declarations, args.declare)
+  }
+})
+
+test('whitespace comparison rejects changed strings, ambiguous or invalid JSON, and incomplete replacements', () => {
+  const args = { code: 'x y', description: 'a b', n: 12 }
+  const raw = JSON.stringify(args)
+  for (const final of [
+    JSON.stringify({ ...args, code: 'xy' }),
+    JSON.stringify({ ...args, description: 'ab' }),
+    raw.replace('"n":12', '"n":1 2'),
+    raw.replace('"n":12', '"n":12,'),
+    raw.replace('"n":12', '"code":"x y","n":12'),
+    raw.replace('"n":12', '"description":"a b","n":12'),
+  ]) {
+    const { decoder, output } = collectDecoder()
+    decoder.push(raw)
+    assert.throws(() => decoder.finish(final))
+    assert.equal(output.ends, 1)
+    assert.equal(output.code, args.code)
+  }
+  const incomplete = collectDecoder().decoder
+  incomplete.push(raw.slice(0, -1))
+  assert.throws(() => incomplete.finish(JSON.stringify(args, null, 2)), /differ/)
+  const limited = collectDecoder({ maxChars: raw.length }).decoder
+  limited.push(raw)
+  assert.throws(() => limited.finish(`\n${raw}`), /limit/)
+  const finalized = collectDecoder().decoder
+  finalized.push(raw)
+  finalized.finish()
+  assert.throws(() => finalized.finish(raw.replace('"n":12', '"n":1 2')), SyntaxError)
+})
+
+test('whitespace fallback rejects duplicate decoded members on both sides, including nested metadata', () => {
+  for (const raw of [
+    '{"code":"x","description":"first","description":"second"}',
+    '{"code":"x","metadata":{"label":"first","label":"second"}}',
+    '{"code":"x","metadata":[{"label":"first","\\u006cabel":"second"}]}',
+  ]) {
+    for (const [final, finalized] of [[` ${raw}`, false], [`${raw} `, false], [` ${raw}`, true]]) {
+      const { decoder, output } = collectDecoder()
+      decoder.push(raw)
+      if (finalized) decoder.finish()
+      assert.throws(() => decoder.finish(final), /differ/)
+      assert.equal(output.code, 'x')
+      assert.equal(output.ends, 1)
+    }
+  }
+})
+
 test('Python emits only closed multiline stubs and completed improvement continuations', () => {
   const { parser, declarations, improvements } = collectParser('python')
   const prefix = '# @layer primitives\n# @module primitives/a\nasync def a(\n    value: str,\n) -> str:\n    """Keep {braces}, quotes and Unicode 🚀.\nA deliberately unindented docstring line.\n    """\n    ...\n'

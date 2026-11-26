@@ -134,19 +134,36 @@ async function awaitProgress(boundary, work) {
   return Promise.race([boundary, work.then(result => assert.fail(`Execution ended before the expected overlap boundary: ${JSON.stringify(result)}`))])
 }
 
-test('long host references cannot displace the task tail or the latest update from a real prewriter request', async () => {
-  const task = 'Use named TypeScript calls.\n' + 'reference entry\n'.repeat(2400) + 'Only close the verified-empty gripper after opening.'
+test('prewriter retains the entire task and latest update rather than excerpting away middle constraints', async () => {
+  const task = 'Use named TypeScript calls.\n' + 'reference entry\n'.repeat(1200)
+    + 'Middle constraint: do not operate the unobserved latch.\n' + 'reference entry\n'.repeat(1200)
+    + 'Only continue after verifying the current action.'
   const f = await fixture({ task, hostContext: task, admission: { maxContextChars: 4096 } })
   try {
     f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Latest observation: the gripper is empty.' }] }), { surfaceOp: 'append' })
     await f.execute()
     const request = f.requests.find(r => r.purpose === 'system1-prewrite')
-    const text = request.messages.flatMap(m => m.content).filter(b => b.type === 'text').map(b => b.text).join('\n')
-    const context = text.split('CONTEXT AT SUBMISSION (quoted, not live observations):\n')[1].split('\n\nCURRENT SUBMITTED PROGRAM')[0]
-    assert.ok(context.length <= 4096)
-    assert.match(context, /Use named TypeScript calls/)
-    assert.match(context, /Only close the verified-empty gripper after opening/)
-    assert.match(context, /Latest observation: the gripper is empty/)
+    const prefix = request.messages.slice(0, -1)
+    const text = prefix.flatMap(m => m.content).filter(b => b.type === 'text').map(b => b.text).join('\n')
+    assert.equal(prefix.flatMap(m => m.content).filter(b => b.type === 'text' && b.text === task).length, 1)
+    assert.ok(text.length > 4096, 'the full visible prefix uses contextMax* limits, not the host-supplement limit')
+    assert.match(text, /Middle constraint: do not operate the unobserved latch/)
+    assert.match(text, /Only continue after verifying the current action/)
+    assert.match(text, /Latest observation: the gripper is empty/)
+    assert.doesNotMatch(request.messages.at(-1).content[0].text, /HOST CONTEXT/, 'do not duplicate a host contract already in the prefix')
+  } finally { await f.dispose() }
+})
+
+test('an oversized host-only contract is declined silently, never reduced to a misleading excerpt', async () => {
+  const f = await fixture({ hostContext: 'Mandatory host constraint.\n'.repeat(200), admission: { maxContextChars: 1024 } })
+  try {
+    const result = await f.execute()
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-prewrite').length, 0)
+    assert.equal(f.requests.filter(request => request.purpose === 'system1-admission').length, 0)
+    assert.equal(result.additionalContexts.length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    assert.match(f.events('plugin:dsh-ptc-system1/prewrite-end')[0].data.reason, /declined/)
   } finally { await f.dispose() }
 })
 

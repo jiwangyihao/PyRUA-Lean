@@ -56,42 +56,6 @@ function codeOf(input: ToolBatchInput, root: string): string | undefined {
   return undefined
 }
 
-/** Prefer complete sections. A long API reference between the interface preamble
- * and the operator task must not evict either endpoint or the newest tool evidence. */
-function excerpt(text: string, limit: number): string {
-  if (text.length <= limit) return text
-  const marker = '\n[... omitted ...]\n'
-  if (limit <= marker.length) return limit > 0 ? text.slice(-limit) : ''
-  const available = limit - marker.length, head = Math.floor(available / 3)
-  return text.slice(0, head) + marker + text.slice(-(available - head))
-}
-
-function quotedContext(agent: Agent, host: System1AdmissionHost, maxChars: number): string {
-  const messages = agent.session.deriveMessages()
-  const first = messages.findIndex(msg => msg.role === 'user')
-  const initial = first < 0 ? '' : messages[first]!.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
-  const hostText = host.prewriteContext ?? ''
-  const task = initial || hostText
-  const api = initial && hostText !== initial ? hostText : ''
-  const labels = ['TASK AT SUBMISSION:\n', '\nRECENT EVIDENCE:\n', '\nHOST INTERFACE:\n'] as const
-  const budget = maxChars - labels.reduce((n, label) => n + label.length, 0)
-  if (budget <= 0) return excerpt(task, maxChars)
-  const recent: string[] = []
-  let room = Math.floor(budget / 3)
-  for (let i = messages.length - 1; i > first && room > 0; i--) {
-    const message = messages[i]!
-    if (message.role === 'system' || message.role === 'developer') continue
-    const text = message.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
-    if (!text) continue
-    const entry = excerpt(`${message.role}: ${text}`, room)
-    recent.unshift(entry)
-    room -= entry.length + 1
-  }
-  const updates = recent.join('\n'), left = budget - updates.length
-  const binding = excerpt(api, Math.min(Math.floor(budget / 4), left))
-  return labels[0] + excerpt(task, left - binding.length) + labels[1] + updates + labels[2] + binding
-}
-
 function verdictValid(verdict: System1AdmissionVerdict): boolean {
   return typeof verdict.admit === 'boolean' && typeof verdict.actualJudgment === 'boolean'
     && typeof verdict.reason === 'string' && !!verdict.reason.trim() && verdict.reason.length <= MAX_REASON_CHARS
@@ -112,7 +76,7 @@ export class System1AdmissionCoordinator {
   private disposed = false
 
   constructor(private readonly ctx: Context, private readonly service: PtcSystem1Service) {
-    this.prewriter = new ReadOnlySystem1Prewriter(ctx, service.config.admission)
+    this.prewriter = new ReadOnlySystem1Prewriter(ctx, service.config)
   }
 
   setPrewriter(prewriter: System1Prewriter): void { this.prewriter = prewriter }
@@ -156,7 +120,7 @@ export class System1AdmissionCoordinator {
       try {
         authorSignal.throwIfAborted()
         const raw = await withAbort(this.prewriter.prewrite({ runId, currentCode: code,
-          context: quotedContext(agent, host, this.service.config.admission?.maxContextChars ?? 32_768), agent, signal: authorSignal,
+          context: host.prewriteContext ?? '', agent, signal: authorSignal,
         }), authorSignal)
         authorSignal.throwIfAborted()
         if (this.pending.get(agent.id) !== pending) throw new Error('Stale speculative result')

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createPtcSystem1Service, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
+import { createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
 import { buildSystem1Context, decisionsInput, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
 import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
@@ -43,6 +44,64 @@ for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'm
   assert.equal(end.context.historyImages, 3)
   assert.equal(end.context.currentImages, admission ? 1 : 2)
   assert.match(end.context.prefixSha256, /^[0-9a-f]{64}$/)
+})
+
+test('prewriter freezes the complete public prefix before async metadata lookup, without future observations', async () => {
+  const f = contextFixture(), requests = [], metadata = Promise.withResolvers()
+  const prefix = mainVisibleMessages(f.agent)
+  f.ctx.llm = {
+    resolveModelInfo: () => metadata.promise,
+    async prepareCall(config) { return { config, async *stream(request) {
+      requests.push(request)
+      yield { type: 'text-delta', index: 0, text: JSON.stringify({ candidateCode: '', assumedContextSummary: 'No next program proposed.', description: 'Decline' }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } } },
+  }
+  const author = new ReadOnlySystem1Prewriter(f.ctx)
+  const work = author.prewrite({ agent: f.agent, runId: 'prewrite-run', currentCode: JSON.parse(currentArguments).code,
+    context: 'Host supplement: use only the registered named-object calls.', signal: signal() })
+  f.session.append('tool/result', { turn: 1, step: 2, message: createToolResultMessage({ callId: 'open-call', isError: false,
+    content: [{ type: 'text', text: 'LATE_PENDING_RESULT' }, { type: 'image', attachment: f.ref('late-front') }] }) }, { surfaceOp: 'append' })
+  metadata.resolve({ reasoning: { efforts: [{ id: 'low', name: 'Low' }] } })
+  assert.equal(await work, undefined)
+  const request = requests[0]
+  assert.deepEqual(request.messages.slice(0, prefix.length), prefix)
+  assert.equal(request.messages.length, prefix.length + 1)
+  assert.equal(request.system, '')
+  assert.deepEqual(request.tools, [])
+  assert.equal(request.reasoningEffort, 'low')
+  assert.deepEqual(request.messages.slice(0, 2).map(message => message.role), ['system', 'developer'])
+  assert.equal(request.messages.filter(message => message.role === 'tool').length, 1)
+  assert.deepEqual(request.messages.flatMap(message => message.content).filter(block => block.type === 'image')
+    .map(block => block.attachment.name), ['initial-front', 'state-front'])
+  const instructions = request.messages.at(-1).content[0].text
+  assert.match(instructions, /Host supplement: use only the registered named-object calls/)
+  assert.match(instructions, /self-contained/)
+  assert.match(instructions, /Missing information is unknown, not positive evidence/)
+  assert.ok(instructions.includes(JSON.parse(currentArguments).code))
+  assert.doesNotMatch(JSON.stringify(request), /PRIVATE_|LATE_PENDING_RESULT|late-front/)
+  const end = f.session.snapshotEvents().find(event => event.type === 'plugin:dsh-ptc-system1/inference-end').data
+  assert.equal(end.purpose, 'system1-prewrite')
+  assert.equal(end.context.prefixMessages, prefix.length)
+  assert.equal(end.context.prefixImages, 2)
+  assert.equal(end.context.currentImages, 0)
+  assert.equal(end.context.recentJudgments, 0)
+  assert.doesNotMatch(JSON.stringify(end), /PRIVATE_|data:image|base64|Put the cup/)
+})
+
+test('prewriter refuses an oversized complete prefix instead of dropping instructions or images', async () => {
+  for (const config of [{ contextMaxImages: 1 }, { contextMaxBytes: 100 }, { contextMaxPixels: 1 }]) {
+    const f = contextFixture()
+    let prepared = 0
+    f.ctx.llm = {
+      async resolveModelInfo() { return {} },
+      async prepareCall() { prepared++; assert.fail('an incomplete prefix must not be sent to the model') },
+    }
+    const author = new ReadOnlySystem1Prewriter(f.ctx, config)
+    await assert.rejects(author.prewrite({ agent: f.agent, runId: 'bounded-prewrite',
+      currentCode: JSON.parse(currentArguments).code, context: '', signal: signal() }), /System 1 inference failed/)
+    assert.equal(prepared, 0)
+  }
 })
 
 test('native wire keeps closed calls and exact current call context, without a synthetic result', async () => {

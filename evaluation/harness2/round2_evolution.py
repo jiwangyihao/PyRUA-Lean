@@ -119,9 +119,15 @@ def verify_release(packages: Path, manifest: Path, expected: str) -> dict:
                 release_manifest_sha256=expected, verified_files=len(seen))
 
 
-def make_plan(cohort: str = "all", natural_budget_s: float = 600, controlled_budget_s: float = 180) -> dict:
+def make_plan(cohort: str = "all", natural_budget_s: float = 600, controlled_budget_s: float = 180, *,
+              variant: str | None = None, seed: int = SEED) -> dict:
     if cohort not in {"all", "natural", "controlled"}:
         raise ValueError("Unknown cohort")
+    if variant is not None and (cohort != "controlled" or variant not in VARIANTS):
+        raise ValueError("A single language can be selected only for a controlled pair")
+    if type(seed) is not int or seed < 0:
+        raise ValueError("The simulator seed must be a nonnegative integer")
+    variants = (variant,) if variant is not None else VARIANTS
     for value in (natural_budget_s, controlled_budget_s):
         if not math.isfinite(value) or value <= 0:
             raise ValueError("Budgets must be positive and finite")
@@ -130,20 +136,20 @@ def make_plan(cohort: str = "all", natural_budget_s: float = 600, controlled_bud
         if cohort not in {"all", group}:
             continue
         for phase in ("cold", "warm"):
-            for variant in VARIANTS:
+            for variant in variants:
                 for arm in (("streaming",) if group == "natural" else ("full", "streaming")):
-                    episode = f"round2-t2-{group}-{variant}-{arm}-{phase}-s{SEED}"
+                    episode = f"round2-t2-{group}-{variant}-{arm}-{phase}-s{seed}"
                     prompt = "" if group == "natural" else controlled_prompt(variant)
                     episodes.append(dict(episode=episode, cohort=group, phase=phase, variant=variant,
-                        evolution=arm, task=TASK, seed=SEED, monitor="none", no_vla=True,
+                        evolution=arm, task=TASK, seed=seed, monitor="none", no_vla=True,
                         budget_s=natural_budget_s if group == "natural" else controlled_budget_s,
                         max_turns=40, max_executions=40, max_env_steps=1200,
                         repository=f"repositories/{group}-{variant}-{arm}", extra_prompt=prompt,
                         extra_prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
     return dict(schema="pyrualean-round2-t2-protocol-v1", cohort=cohort, episodes=episodes,
         model=MODEL, reasoning_effort="low", automatic_retries=0, warm_unconditional=True,
-        order=[row["episode"] for row in episodes], task=TASK, seed=SEED,
-        seed_sha256={variant: hashlib.sha256(source.encode()).hexdigest() for variant, source in SEEDS.items()},
+        order=[row["episode"] for row in episodes], task=TASK, seed=seed, variants=list(variants),
+        seed_sha256={v: hashlib.sha256(SEEDS[v].encode()).hexdigest() for v in variants},
         wait_reduction_min_ms=WAIT_REDUCTION_MS, wait_reduction_min_fraction=WAIT_REDUCTION_FRACTION,
         schema_smoke=dict(total_requests=10, per_language=5, sequential=True, execute_generated_code=False,
                           order=[variant for _ in range(5) for variant in VARIANTS], timeout_s=120, max_output_tokens=4096),
@@ -172,7 +178,7 @@ def run_cohort(args) -> int:
     out = fresh_output(args.out)
     receipt = authorization(args)  # Before mkdir, bootstrap or model/simulator work.
     release = verify_release(args.packages, args.checksum_manifest, args.checksum_sha256)
-    plan = make_plan(args.cohort, args.natural_budget_s, args.controlled_budget_s)
+    plan = make_plan(args.cohort, args.natural_budget_s, args.controlled_budget_s, variant=args.variant, seed=args.seed)
     plan.update(release=release, authorization_sha256=sha256(args.authorization),
                 gateway_ready_sha256=sha256(args.gateway_ready), node_sha256=sha256(args.node),
                 model_patch_sha256=sha256(args.model_patch),
@@ -184,11 +190,11 @@ def run_cohort(args) -> int:
     save(out / "authorization.json", receipt)
     save(out / "runtime-selection.json", dict(schema="pyrualean-harness2-runtime-selection-v1",
         variants={variant: {"evolution": dict(release, reason="Round-two preregistered Stage-B T2 cohort")}
-                  for variant in VARIANTS}))
+                  for variant in plan["variants"]}))
     (out / "repositories").mkdir(mode=0o700)
     (out / "attempts").mkdir(mode=0o700)
     if args.cohort in {"controlled", "all"}:
-        for variant in VARIANTS:
+        for variant in plan["variants"]:
             for arm in ("full", "streaming"):
                 publish_seed(args.node, args.packages.resolve(), out, variant, arm)
     for row in plan["episodes"]:
@@ -300,6 +306,9 @@ def fork_metrics(trace: list[dict], events: list[dict]) -> dict:
         improved=sum(len(row.get("improved", [])) for row in materialized),
         materialized_reused=sum(len(row.get("reused", [])) for row in materialized),
         materialized_programs=len(materialized), repair_events=repairs,
+        materialization_handoffs=[dict(call_id=r.get("callId"), source_sha256=r.get("originalSha256"),
+            handoff=r.get("handoff") if type(r.get("handoff")) is bool else None,
+            implementations=len(r.get("implemented", [])), improvements=len(r.get("improved", []))) for r in materialized],
         repeated_fork_labels=sum(count - 1 for count in labels.values()),
         repair_reason_coverage="observed" if repairs else "no repair event observed; duplicate-label causes, if any, unknown")
 
@@ -426,6 +435,8 @@ def summarize_episode(root: Path, planned: dict, bridge: list[dict]) -> dict:
 
 def evaluate_gates(rows: list[dict], stream_report: dict | None) -> dict:
     cells = {(row["cohort"], row["variant"], row["evolution"], row["phase"]): row for row in rows}
+    if len(cells) != len(rows) or len({row.get("seed") for row in rows}) > 1:
+        raise ValueError("Independent seeds/duplicate cells require separate gate reports")
     gates, comparisons = {}, []
     def available(row):
         return bool(row and row.get("evidence_complete") and row.get("startup_verified") and row.get("bridge_complete") and row.get("identity_matches"))
@@ -1121,7 +1132,7 @@ def schema_capture(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("protocol", help="Print preregistered protocol only; no network or filesystem writes")
+    protocol = commands.add_parser("protocol", help="Print preregistered protocol only; no network or filesystem writes")
     run = commands.add_parser("run", help="Run authorized real-simulator cohort, never retrying an episode")
     smoke = commands.add_parser("stream-smoke", help="Ten actual streamed calls, parse only; never executes returned code")
     capture = commands.add_parser("schema-capture", help="Fallback native schema-only sessions; zero provider requests and zero tool execution")
@@ -1134,11 +1145,14 @@ def main(argv=None) -> int:
         online.add_argument("--node", type=Path, required=True)
         online.add_argument("--model-patch", type=Path, required=True)
         online.add_argument("--out", type=Path, required=True)
-    run.add_argument("--cohort", choices=("natural", "controlled", "all"), default="all")
+    for planner in (protocol, run):
+        planner.add_argument("--cohort", choices=("natural", "controlled", "all"), default="all")
+        planner.add_argument("--variant", choices=VARIANTS, help="One controlled language; both schedules and cold/warm remain mandatory")
+        planner.add_argument("--seed", type=int, default=SEED)
+        planner.add_argument("--natural-budget-s", type=float, default=600)
+        planner.add_argument("--controlled-budget-s", type=float, default=180)
     run.add_argument("--simulator-url", required=True)
     run.add_argument("--bridge-token-file", type=Path, required=True)
-    run.add_argument("--natural-budget-s", type=float, default=600)
-    run.add_argument("--controlled-budget-s", type=float, default=180)
     for name in ("baseline-ts", "baseline-python", "evolution-ts", "evolution-python"):
         smoke.add_argument("--" + name, type=Path, required=True, help="Official new Stage-B trace.jsonl containing observed run_code schema")
     summary = commands.add_parser("report", help="Read new cohort evidence only; write a NEW out-of-repo gate report")
@@ -1151,7 +1165,7 @@ def main(argv=None) -> int:
         for name in ("authorization", "packages", "checksum_manifest", "gateway_ready", "node", "model_patch"):
             setattr(args, name, getattr(args, name).resolve(strict=True))
     if args.command == "protocol":
-        print(json.dumps(make_plan(), indent=2))
+        print(json.dumps(make_plan(args.cohort, args.natural_budget_s, args.controlled_budget_s, variant=args.variant, seed=args.seed), indent=2))
         return 0
     if args.command == "run":
         return run_cohort(args)

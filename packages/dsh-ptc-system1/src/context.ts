@@ -157,8 +157,8 @@ async function evidenceMessage(ctx: Context, evidence: System1Evidence, signal: 
  * If the real main prefix/current evidence cannot fit, reject rather than silently summarize it. */
 export async function buildSystem1Context(ctx: Context, agent: Agent, current: System1Evidence,
   history: readonly System1JudgeHistoryEntry[], config: System1Config, signal: AbortSignal,
+  prefix: readonly RequestMessage[] = mainVisibleMessages(agent),
 ): Promise<{ messages: RequestMessage[]; stats: System1ContextStats }> {
-  const prefix = mainVisibleMessages(agent)
   const latest = await evidenceMessage(ctx, current, signal)
   const required = [...prefix, latest]
   if (!within(measure(required), config)) throw new Error('System 1 committed prefix and current evidence exceed context limits')

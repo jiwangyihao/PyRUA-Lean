@@ -141,6 +141,7 @@ export interface System1Candidate {
 export interface System1PrewriteInput {
   readonly runId: string
   readonly currentCode: string
+  /** Additional host contract; the built-in author also snapshots the complete visible main prefix. */
   readonly context: string
   readonly agent: Agent
   readonly signal: AbortSignal
@@ -165,6 +166,7 @@ export interface System1AdmissionConfig {
   readonly candidateWaitMs?: number
   readonly evaluateTimeoutMs?: number
   readonly maxCandidateChars?: number
+  /** Maximum submitted code or host-only supplement size; the full prefix uses contextMax* limits. */
   readonly maxContextChars?: number
   readonly maxChainedPrograms?: number
   readonly maxTokens?: number
