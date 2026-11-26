@@ -68,7 +68,8 @@ class Simulator:
         memory = out / "empty-memory"
         memory.mkdir(mode=0o700)
         (memory / "MEMORY.md").write_text("", encoding="utf-8")
-        self.event("boot_begin", cell=dataclasses.asdict(cell), no_vla=True)
+        self.event("boot_begin", cell=dataclasses.asdict(cell), no_vla=True,
+                   host=os.uname().nodename, bridge_pid=os.getpid())
         started = time.monotonic()
         self.toolkit, self.daemons = boot(
             cell, out, rpent_root=str(self.args.rpent), vla_enabled=False,
@@ -151,6 +152,7 @@ def main():
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--ready-file", type=Path, help="Exclusive owner-private receipt for a directly launched bridge")
     args = parser.parse_args()
     os.umask(0o077)
     args.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -198,8 +200,12 @@ def main():
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print(json.dumps({"event": "bridge_ready", "host": "127.0.0.1", "port": server.server_port,
-                      "root": str(args.root), "pid": os.getpid()}), flush=True)
+    ready = {"event": "bridge_ready", "host": "127.0.0.1", "port": server.server_port,
+             "root": str(args.root), "pid": os.getpid(), "node": os.uname().nodename, "gpu": args.gpu}
+    if args.ready_file is not None:
+        with args.ready_file.open("x", encoding="utf-8") as stream:
+            print(json.dumps(ready), file=stream)
+    print(json.dumps(ready), flush=True)
     try:
         server.serve_forever(poll_interval=0.1)
     finally:

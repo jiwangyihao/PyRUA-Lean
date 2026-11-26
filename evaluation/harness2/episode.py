@@ -177,6 +177,7 @@ def run(args):
                   arm=args.arm, variant=args.variant, task=args.task, seed=args.seed,
                   suite="target", no_vla=True, status="starting", success=None,
                   success_source="simulator_predicate", errors=[], boot_s=None)
+    record["placement"] = {"coordinator_host": os.uname().nodename, "coordinator_pid": os.getpid()}
     surface = mcp = host_control = clock = None
     process = None
     try:
@@ -326,6 +327,7 @@ def run(args):
         with (out / "host.stdout.log").open("wb") as stdout, (out / "host.stderr.log").open("wb") as stderr:
             process = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
                                        start_new_session=True)
+            record["placement"]["launcher_pid"] = process.pid
             try:
                 code = process.wait(timeout=args.budget_s+60)
             except subprocess.TimeoutExpired:

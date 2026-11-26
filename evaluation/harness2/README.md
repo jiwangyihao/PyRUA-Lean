@@ -1,17 +1,17 @@
 # Harness 2 real-simulator evaluation
 
-This directory drives the **official DSH host** against a newly launched remote RoboCasa365 simulator. OMP supplies the local model transport only. Neither a learned VLA nor a substitute agent/tool loop is used.
+This directory drives the **official DSH host** and a real RoboCasa365 simulator. In direct DAG mode the episode coordinator, DSH, PTC execution and simulator all run on the selected GPU node, without a scheduler. Only the OMP-backed model gateway stays on the controller. The earlier split deployment ran the coordinator and DSH on the controller. Neither mode uses a learned VLA or a substitute agent/tool loop.
 
 For the release-bound second audit, see [round-two mechanism results](round2-results.md) and [per-attempt evidence](round2-results.json). These are distinct from the original scored ablation.
 
 ## Safety and evidence boundaries
 
 - Start only newly authorized experiments. Do not discover, attach to, stop, or modify other jobs, mounts, or run directories.
-- Keep the coordinator, DSH, OMP credential store/refresh, and provider gateway local. Never copy an OMP/provider token, account database, or credential directory to the simulator.
+- Keep OMP credential discovery/refresh and the provider gateway on the controller. In direct mode give the target host only the dedicated per-run gateway capability, outside the study, source and generated-code workspace. Never copy an upstream token, account database or credential directory to the node.
 - `remote_bridge.py` binds literal `127.0.0.1` and requires a distinct owner-private bridge bearer before **every** RPC. It refuses VLA primitives.
 - `episode.py` creates separate local MCP, host-control, and policy-clock capabilities. The host-control socket remains PID-bound. Tokens are passed in process environments or private files, not prompts, argv values, reports, or git artifacts.
-- Test missing/wrong bridge bearer rejection on the remote host **before** opening the SSH forward. A rejected request must not create a simulator episode.
-- Use `/var/tmp` for local executable/runtime/control roots. The official bubblewrap workspace-write profile masks `/tmp`; an executable there is not sandbox-visible. The remote simulator can use a private node-local `/tmp` root.
+- Test rejection of unauthenticated requests before model or simulator work. In direct mode the simulator and coordinator share a node-local loopback; forward only the model endpoint. In split mode verify the simulator bridge before forwarding it. A rejected request must not create an episode.
+- Use an owner-private, executable `/var/tmp` tree for the staged host. Keep the existing SDK workspace policy: `bwrap` is not the only supported runner; the maintained host also accepts `landlock-run` with partial enforcement if its real workspace/control-write probe passes. No system-wide sandbox installation or kernel-policy change is required by this deployment.
 - Raw RGB, NPZ, videos, complete traces, and generated repositories stay in private evidence directories. Only sanitized metrics, reports, code, and input hashes belong in git.
 
 ## Prerequisites
@@ -27,6 +27,49 @@ ASSETS="$HOME/pyrualean-repro/robocasa/assets"
 A launch needs Node >=24.9, the pinned DSH `0.2.2-rc.1` peers, Python MCP/runtime dependencies, the RoboCasa assets, and a free authorized GPU allocation. Inspect GPU capacity, not other jobs' state. The recorded runs shared GPU 1; they are not exclusive-resource performance measurements.
 
 The repository's native v1 launcher is not the DSH v2 protocol. `episode.py` explicitly composes the versioned `pyrualean.sdk_ptc_surface.SdkPtcSurface` and `HostControlServer` with the official DSH launcher. Its remote backend honors exact recorded-step artifact reads while the next action runs.
+
+## Direct GPU-node execution (no scheduler)
+
+Choose a DAG node with the RPent environment/assets, an executable owner-private staging filesystem and sufficient **current** GPU headroom. A free-memory sample is not an exclusive lease. Use a new `/var/tmp` deployment root. The controller builds and holds OMP auth; the node runs the official coordinator, DSH service, PTC programs, simulator bridge and RPent. Do not move the OMP database, cloud keys, HOME, or experiment capabilities in the software archive.
+
+**Controller:** use the [tested release workflow](#round-two-test-freeze-and-verify-before-a-new-run) and a **fresh dedicated** gateway. Pack its Phase-A artifacts and register its gateway for one unique run ID:
+
+```sh
+python3 -B "$E/dag_bundle.py" pack --phase-a-root "$STUDY" --coordinator "$COORDINATOR"   --node "$NODE24" --uv "$UV" --wheelhouse "$WHEELS" --out "$TRANSFER/bundle.tar.gz"
+python3 -B "$E/dag_gateway.py" export --ready "$STUDY/gateway/ready.json"   --phase-a "$STUDY/phase-a.json" --run-id "$RUN_ID" --out "$TRANSFER/controller-gateway.json"
+```
+
+The wheelhouse is the ten hash-pinned, CPython-3.10-compatible PTC distributions; packing produces an inventory, archive SHA256 and independent bootstrap/manifest pins. Transfer the archive, both sidecars, `dag_bundle.py`, and the safe gateway metadata through verified SSH. Copy **only this gateway's random local capability** via SSH stdin to an exclusive `0600` file outside the target study, source and workspaces. The simulator uses a different, target-generated capability. Use `umask 077` and private (`0700`) parent directories on both machines.
+
+Forward **only** the controller gateway. With a dedicated SSH control socket on the controller:
+
+```sh
+FORWARD="127.0.0.1:0:127.0.0.1:$CONTROLLER_GATEWAY_PORT"
+PORT=$(ssh -S "$MUX" -O forward -R "$FORWARD" "$HOST")
+ssh -S "$MUX" "$HOST" "ss -H -ltn 'sport = :$PORT'"
+```
+
+Require a literal `127.0.0.1:$PORT` listener, **not a wildcard**. Do not enable agent forwarding, a general HTTP proxy, or `GatewayPorts`. Model requests without the capability must fail. Copy the genuine ledger prefix of this dedicated controller gateway to `study/controller-ledger/requests.jsonl` **after staging and before binding**; mirror subsequent rows over the authenticated channel. Check the final ledger hash before scoring. A delayed/missing receipt is not zero retries or free usage.
+
+**Target:** verify the bootstrap and archive against the controller's independent SHA256 pins before running them. `PAYLOAD` must not yet exist. This runs the real target interpreter/library, Node and SDK peer-resolution probes, not a relabelled controller `verification.json`:
+
+```sh
+python3 -B "$IN/dag_bundle.py" stage --bundle "$IN/bundle.tar.gz"   --manifest-sha256 "$MANIFEST_SHA" --python-base "$CPYTHON_31021_BASE" --out "$PAYLOAD"
+E="$PAYLOAD/source/evaluation/harness2"; S="$PAYLOAD/study"
+export PYTHONPATH="$PAYLOAD/source/src:$PAYLOAD/coordinator:$E"
+export PYRUALEAN_COORDINATOR_ROOT="$PAYLOAD/coordinator" PYRUALEAN_SDK_PTC_SOURCE_ROOT="$PAYLOAD/source"
+"$SIM_PY" -B "$E/dag_gateway.py" bind --study "$S" --metadata "$IN/controller-gateway.json"   --run-id "$RUN_ID" --base-url "http://127.0.0.1:$PORT/v1" --capability-file "$MODEL_CAP"   --ledger-mirror "$S/controller-ledger/requests.jsonl"
+```
+
+Run the simulator on the selected physical GPU directly; with no pre-existing device mask, pass its `nvidia-smi` index. Set `MUJOCO_GL=egl`, `PYOPENGL_PLATFORM=egl`, and put the RPent virtual environment on `PATH`. In a dedicated foreground service:
+
+```sh
+"$SIM_PY" -B "$E/remote_bridge.py" --root "$SIM_ROOT" --rpent "$RPENT" --assets "$ASSETS"   --gpu "$GPU" --token-file "$SIM_CAP" --ready-file "$OPS/bridge-ready.json"
+```
+
+Run the existing episode / System 1 / Code Evolution drivers **on this same node**. Use `--authorization "$S/stage-b.json"`, `--packages "$S/runtime/packages"`, `--node "$S/runtime/bin/node"`, `--gateway-ready "$S/gateway/ready.json"`, `--model-patch "$E/model/cordis.patch.yml"` on gated drivers, the target loopback simulator URL from `bridge-ready.json`, and `--bridge-token-file "$SIM_CAP"`. Evolution also verifies `$S/release/SHA256SUMS`; all new output goes below `$S/episodes`. For evidence join the target simulator ledger, target traces and the dedicated controller ledger mirror by episode/request ID. `episode.json` reports coordinator placement; `agent/created` reports the actual Node host/PID; `boot_begin` reports the bridge host/PID and selected device. Paths or a successful SSH login alone prove none of these.
+
+Revoke only the owned gateway capability/forward and stop only the bridge and processes created for this deployment. `ssh -S "$MUX" -O cancel -R "$FORWARD" "$HOST"` removes the above forward. The split-host instructions below are for previous experiments, not a prerequisite for direct DAG runs.
 
 ## Fresh remote bridge and tunnel
 

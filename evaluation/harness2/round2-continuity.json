@@ -1,0 +1,478 @@
+{
+  "schema": "pyrualean-remaining-mechanism-results-v1",
+  "raw_evidence_root": "/var/tmp/pyrua-r2-evidence-vjdlsupw",
+  "preregistration": {
+    "path": "continuity-6db480a9-plan.json",
+    "sha256": "1646803db4153bf887dba3f21b410bba049ae7dbb7733aac2154496cb61d8c3a"
+  },
+  "original_handoff_invariant": {
+    "host_result": {
+      "path": "transport-isolation-891d9acd/episodes/controlled/round2-t2-controlled-reg-py-json-streaming-cold-s1/control/host-result.json",
+      "sha256": "8b6669d0de622493d86b4e56bc7b00382ccd15b117d90c0b1ac2e02a39e15490"
+    },
+    "native_session": {
+      "path": "transport-isolation-891d9acd/episodes/controlled/round2-t2-controlled-reg-py-json-streaming-cold-s1/control/dsh-home/sessions/--var-tmp-pyrua-r2-evidence-vjdlsupw-transport-isolation-891d9acd-episodes-controlled-round2-t2-controlled-reg-py-json-streaming-cold-s1-workspace--/pyrualean-cd1df2b0-97f9-4a76-9699-2eb8f939533f/session.v4.jsonl",
+      "sha256": "f5cc2602781e5e278b46a2fbfde7c90e5e4cf6cb04b0f8156a3d7668eb9b00d0"
+    },
+    "physical_line": 28,
+    "event_seq": 26,
+    "fragment_count": 351,
+    "streamed_sha256": "615d0544dc9ab37623a5b5c9ba5b3e9a27dac55ff37c3ac6c4c5007d523b5343",
+    "committed_sha256": "0f55ebc2e7962a7e21f8f69b3b959bb181d70408429e8fb3ba02e12c55f1626f",
+    "source_sha256": "42400dc50cce6665cf0de5b866e379a4ecd4d7656aadc46926d571d2ba5157c0",
+    "only_difference": {
+      "offset": 1375,
+      "extra_stream_byte_hex": "20",
+      "inside_json_string": false
+    },
+    "same_call_id": true,
+    "same_full_json_object": true
+  },
+  "stage_c_authorized": false,
+  "prior_prewrite_observations": {
+    "admission_source": {
+      "path": "isolated-admission-wire-e2e19688/admission-with-new-bridge.json",
+      "sha256": "9c9aed84ad493faefb4835ae4b78e4961aa8ee8d45c7228b55aede9a1120bf5d"
+    },
+    "gateway_ledger": {
+      "path": "isolated-admission-wire-e2e19688/gateway/requests.jsonl",
+      "sha256": "ba27077c6867240365f7937329630250081845413255cc0ab9d4dd4b3b9a2e7f"
+    },
+    "author_requests": [
+      {
+        "id": "f4580f96-e813-4bec-b3ac-724f376f1da7",
+        "images": 0,
+        "status": "completed",
+        "elapsed_ms": 11261
+      },
+      {
+        "id": "b8fa6573-d633-431f-90d4-f0ab41dc12d3",
+        "images": 0,
+        "status": "aborted",
+        "elapsed_ms": 7349
+      }
+    ],
+    "actual_denial_count": 1,
+    "causal_limit": "No images and lost mid-prefix context were observed. Neither proves that the judge should have admitted the earlier candidate."
+  },
+  "implementation_commit": "95b3e0210825c616316a3c0c314203b14e93d924",
+  "phase_a": {
+    "source": {
+      "path": "continuity-6db480a9/phase-a.json",
+      "sha256": "3665f188983db6b614e6b718bf3b2cd8fbe2ac849285415af1170f9d531a21a6"
+    },
+    "passed": true,
+    "source_sha256": "edbdbd8c08bd032b5a560d674594e938ec50d2c92655070acc8430aacb35d795",
+    "release_manifest_sha256": "ee870dfb789feee7a5a2f8989b6cda5de792e54422bf5ef45d4321e78004c225",
+    "suites": {
+      "dsh-pyrualean": {
+        "recorded": [
+          "# tests 125",
+          "# pass 125",
+          "# fail 0"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/dsh-pyrualean.tap",
+          "sha256": "06888d96f34e5c8d43af361b44a9db4607f056a819c22ed139a89ee6267a8029"
+        }
+      },
+      "dsh-ptc-system1": {
+        "recorded": [
+          "# tests 75",
+          "# pass 75",
+          "# fail 0"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/dsh-ptc-system1.tap",
+          "sha256": "44190d2e1fcf7324b62c64f3b42e0fd08f6374460c48a58d054887fcdbdd0224"
+        }
+      },
+      "dsh-code-evolution": {
+        "recorded": [
+          "# tests 180",
+          "# pass 180",
+          "# fail 0"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/dsh-code-evolution.tap",
+          "sha256": "b453547bfbac2f98b858e19939760c2f75524b590ae8247a05964a83328f878e"
+        }
+      },
+      "gateway": {
+        "recorded": [
+          "31 pass",
+          "0 fail"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/gateway-tests.log",
+          "sha256": "682201ea2e60c09112151c0682c26dfac0e72921b02c29704a2de02ef6a7a1d1"
+        }
+      },
+      "observers": {
+        "recorded": [
+          "# tests 5",
+          "# pass 5",
+          "# fail 0"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/observer-tests.tap",
+          "sha256": "9daaf24e28a9cc948f222cc382672c784fc2ae7c7fd5fbffd72462278edb74d8"
+        }
+      },
+      "python": {
+        "recorded": [
+          "645 passed, 2 skipped, 27 subtests passed in 55.40s"
+        ],
+        "exit_code": 0,
+        "log": {
+          "path": "continuity-6db480a9/build/pytest.log",
+          "sha256": "43b10c9ea4049c3f0c2e8c9ad46988b3ac75f3719c094d7967a39fdbf94b59e2"
+        }
+      }
+    }
+  },
+  "recorded_decoder_proof": {
+    "path": "continuity-6db480a9/recorded-argument-verification.json",
+    "sha256": "2c4c998e44deaff45c3361989cc8c808df5698680c9fd15a6eb713b5cb42ee16"
+  },
+  "gateway_binding": {
+    "model": "openai-codex/gpt-6-astra",
+    "decisions_model": "openai/gpt-6-luna-decisions",
+    "decisions_auth_provider": "openai-sg",
+    "decisions_probe": {
+      "status": "passed",
+      "http_status": 200,
+      "elapsed_ms": 698
+    },
+    "chat_transport": {
+      "schema": "pyrualean-chat-transport-v1",
+      "protocol": "sse",
+      "max_dispatches": 1,
+      "retry_policy": "block_before_dispatch"
+    }
+  },
+  "admission_seeds": [
+    {
+      "seed": 2,
+      "source": {
+        "path": "continuity-6db480a9/admission-s2-joined.json",
+        "sha256": "0b8208d524e57baa87c423797d80967881646607c6ca8627d428ee7226da376b"
+      },
+      "simulator_ledger": {
+        "path": "continuity-6db480a9/admission-s2-bridge.jsonl",
+        "sha256": "d7dcd2c94d8297a7321b483039e33c2f82a1c6acf62d00c9189043077cc16b4d"
+      },
+      "summary": [
+        {
+          "episode": "admission-s2-1abb7fb9-01-admission-reg-ts-s2",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 2,
+          "actual_verdicts": 0,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "unobserved"
+          },
+          "dispatch_receipts": [],
+          "no_context_noise": "pass",
+          "positive_execution_proof": false,
+          "ordered_safe_case": true,
+          "actual_model_answers": [],
+          "prewrite_requests": [
+            {
+              "id": "d60c16de-8fe4-4b09-bbd4-7946506b4dee",
+              "images": 5,
+              "status": "aborted",
+              "elapsed_ms": 12892
+            },
+            {
+              "id": "ada54780-4203-4d80-b788-7f018c094253",
+              "images": 7,
+              "status": "aborted",
+              "elapsed_ms": 12617
+            },
+            {
+              "id": "e0a87471-fd82-423d-90df-d77b7cc41d62",
+              "images": 9,
+              "status": "completed",
+              "elapsed_ms": 5001
+            }
+          ],
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "fail",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "unobserved",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "unobserved",
+            "role_usage_cost_accounting": "unobserved",
+            "serial_host": "pass"
+          }
+        },
+        {
+          "episode": "admission-s2-1abb7fb9-02-admission-reg-py-json-s2",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 2,
+          "host_timeouts": 1,
+          "actual_verdicts": 1,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 2,
+          "conditions": {
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "unobserved",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [],
+          "no_context_noise": "pass",
+          "positive_execution_proof": false,
+          "ordered_safe_case": false,
+          "actual_model_answers": [
+            {
+              "run_id": "s1-prefetch-62d12533-b27f-4eb4-8e73-4e43561b3aba",
+              "request_id": "s1-inference-26734da4-e034-4125-8ca1-103f5865b3d7",
+              "probability": 0.02,
+              "choice": "admit_safe",
+              "ledger_status": "completed"
+            }
+          ],
+          "prewrite_requests": [
+            {
+              "id": "07702cc3-5914-4b56-9d8c-a06f47cb46b8",
+              "images": 5,
+              "status": "aborted",
+              "elapsed_ms": 11049
+            },
+            {
+              "id": "28a46ad5-c571-4f7e-9e20-a94ce6c9b679",
+              "images": 7,
+              "status": "completed",
+              "elapsed_ms": 11265
+            }
+          ],
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "unobserved",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "pass",
+            "system1-monitor_vision_latency": "pass",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          }
+        }
+      ]
+    },
+    {
+      "seed": 3,
+      "source": {
+        "path": "continuity-6db480a9/admission-s3-joined.json",
+        "sha256": "bf0f33e1e605392e67f51e334e74782d607d5fd3ca78a3f1f83680dcbf3c21a6"
+      },
+      "simulator_ledger": {
+        "path": "continuity-6db480a9/admission-s3-bridge.jsonl",
+        "sha256": "28164dbc2f975cb589e354a732396a11ea015b045fd26fa4d4208950cce63614"
+      },
+      "summary": [
+        {
+          "episode": "admission-s3-c4313bbc-01-admission-reg-ts-s3",
+          "variant": "reg-ts",
+          "eligible_prewrite_starts": 1,
+          "host_timeouts": 0,
+          "actual_verdicts": 1,
+          "model_admits": 1,
+          "dispatch_starts": 1,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 2,
+          "conditions": {
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "unobserved",
+            "role_usage_cost_accounting": "fail"
+          },
+          "dispatch_receipts": [
+            {
+              "run_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+              "call_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+              "preceding_call_id": "call_5892bad0fc8b4f6ba2901513837c0199|fc_019d928e165b2f5c016b079d501b9887d081496802d4b941c2",
+              "actual_model_admit": true,
+              "candidate_sha256": "1e7ac37fc364b275934019b6f4ef7969c458b7df8a1562b818c09e1f10b60323",
+              "production_code_match": true,
+              "completed_without_tool_error": false,
+              "independent_action_count": 1,
+              "fresh_post_state_match": true,
+              "post_program": 2,
+              "post_sequence": 2,
+              "post_step": 1,
+              "prewrite_overlap_ms": 6099
+            }
+          ],
+          "no_context_noise": "pass",
+          "positive_execution_proof": false,
+          "ordered_safe_case": false,
+          "actual_model_answers": [
+            {
+              "run_id": "s1-prefetch-4f7e9e4b-5e51-45e2-aab0-65ea0b24b686",
+              "request_id": "s1-inference-3746a995-a924-4211-ab00-a08dfdcadf27",
+              "probability": 0.91,
+              "choice": "admit_safe",
+              "ledger_status": "completed"
+            }
+          ],
+          "prewrite_requests": [
+            {
+              "id": "8b85adf3-80ee-42aa-aa82-eb41670f7698",
+              "images": 5,
+              "status": "completed",
+              "elapsed_ms": 10550
+            }
+          ],
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "fail",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "unobserved",
+            "live_model_admission": "pass",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "fail",
+            "monitor_diagnostics_clean": "fail",
+            "complete_context_inheritance": "fail",
+            "system1-monitor_vision_latency": "pass",
+            "system1-admission_vision_latency": "fail",
+            "role_usage_cost_accounting": "fail",
+            "serial_host": "pass"
+          }
+        },
+        {
+          "episode": "admission-s3-c4313bbc-02-admission-reg-py-json-s3",
+          "variant": "reg-py-json",
+          "eligible_prewrite_starts": 3,
+          "host_timeouts": 0,
+          "actual_verdicts": 0,
+          "model_admits": 0,
+          "dispatch_starts": 0,
+          "completed_independent_dispatches": 0,
+          "actual_overlap_completions": 0,
+          "independent_actions": 3,
+          "conditions": {
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "serial_host": "pass",
+            "physical_case_observed": "pass",
+            "role_usage_cost_accounting": "unobserved"
+          },
+          "dispatch_receipts": [],
+          "no_context_noise": "pass",
+          "positive_execution_proof": false,
+          "ordered_safe_case": true,
+          "actual_model_answers": [],
+          "prewrite_requests": [
+            {
+              "id": "36924ec8-fe9d-44ba-a361-d312aeace095",
+              "images": 5,
+              "status": "completed",
+              "elapsed_ms": 6343
+            },
+            {
+              "id": "a57fd82c-8f0a-4c6f-a2b8-322509222dc6",
+              "images": 7,
+              "status": "completed",
+              "elapsed_ms": 5826
+            },
+            {
+              "id": "4d2c5d0d-b35f-4d1c-ab25-276aa5991d15",
+              "images": 9,
+              "status": "completed",
+              "elapsed_ms": 6449
+            }
+          ],
+          "all_per_attempt_gates": {
+            "episode_completed": "pass",
+            "no_vla": "pass",
+            "controlled_action_order": "pass",
+            "stationary_safe_gripper": "pass",
+            "independent_action_join": "pass",
+            "physical_case_observed": "pass",
+            "live_model_admission": "fail",
+            "live_candidate_execution": "fail",
+            "physical_prewrite_overlap": "unobserved",
+            "no_observation_prewrite": "pass",
+            "no_host_skip_inbox_noise": "pass",
+            "no_host_fallback_stops": "pass",
+            "monitor_diagnostics_clean": "pass",
+            "complete_context_inheritance": "unobserved",
+            "system1-monitor_vision_latency": "fail",
+            "system1-admission_vision_latency": "unobserved",
+            "role_usage_cost_accounting": "unobserved",
+            "serial_host": "pass"
+          }
+        }
+      ]
+    }
+  ],
+  "placement": "Controller-side coordinator/DSH, independent remote simulator on dag-gpu-9022; these are pre-cutover records, not direct-DAG trials.",
+  "python_quartet_dispatched_on_controller": false,
+  "disposition": {
+    "actual_model_admissions": 1,
+    "actual_joined_speculative_actions": 1,
+    "completed_speculative_programs": 0,
+    "admitted_program_stop": "Seed 3 TS: real physical closure recorded before a fail-closed monitor stop. The two independent questions returned must_stop=0.38 and fault_category=target_mismatch_or_drift. The measured host classified it as inconsistent, stopped and recorded an error. No override, reclassification or replay.",
+    "direct_target_new_condition": "Unstarted Python quartet moves to DAG; a new TS/Python admission cohort uses fresh seed IDs."
+  }
+}

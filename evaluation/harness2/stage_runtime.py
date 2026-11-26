@@ -72,6 +72,8 @@ def stage(args):
     release = args.release.resolve(strict=True)
     peer_packages = args.peer_packages.resolve(strict=True)
     source_base = args.python_base.resolve(strict=True) if args.python_base is not None else None
+    wheelhouse = getattr(args, "wheelhouse", None)
+    wheelhouse = wheelhouse.resolve(strict=True) if wheelhouse is not None else None
     requested_out = args.out.absolute()
     if requested_out.exists() or requested_out.is_symlink():
         raise FileExistsError("Output root must be new and nonexistent")
@@ -81,6 +83,11 @@ def stage(args):
     inputs = {"release": release, "peer-packages": peer_packages}
     if source_base is not None:
         inputs["python-base"] = source_base
+    if wheelhouse is not None:
+        inputs["wheelhouse"] = wheelhouse
+        requirements = wheelhouse / "requirements.txt"
+        if requirements.is_symlink() or not requirements.is_file():
+            raise ValueError("Offline wheelhouse requires a regular, hash-pinned requirements.txt")
     for name, source in inputs.items():
         if out.is_relative_to(source) or source.is_relative_to(out):
             raise ValueError(f"Output root overlaps immutable input: {name}")
@@ -146,9 +153,14 @@ def stage(args):
     shutil.copytree(source_base, base, symlinks=True)
     subprocess.run([str(base / "bin/python3"), "-m", "venv", "--without-pip", str(libs)],
                    check=True, env=child_env)
-    subprocess.run([str(uv), "pip", "install", "--python", str(libs / "bin/python3"),
-                    *(f"{name}=={version}" for name, version in DISTRIBUTIONS.items())],
-                   check=True, env=child_env)
+    install = [str(uv), "pip", "install", "--python", str(libs / "bin/python3")]
+    if wheelhouse is None:
+        install.extend(f"{name}=={version}" for name, version in DISTRIBUTIONS.items())
+    else:
+        child_env["UV_OFFLINE"] = "1"
+        install.extend(["--no-index", "--find-links", str(wheelhouse), "--require-hashes",
+                        "--only-binary", ":all:", "--requirement", str(requirements)])
+    subprocess.run(install, check=True, env=child_env)
     observed = probe_python(libs / "bin/python3")
     if (observed["version"] != "3.10.21" or observed["implementation"] != "CPython"
             or Path(observed["prefix"]).resolve() != libs
@@ -193,6 +205,8 @@ def main():
     parser.add_argument("--node", type=Path, required=True)
     parser.add_argument("--uv", type=Path, required=True)
     parser.add_argument("--python-base", type=Path, help="Optional read-only standalone CPython 3.10.21; otherwise downloaded into the fresh root")
+    parser.add_argument("--wheelhouse", type=Path,
+                        help="Offline wheels plus hash-pinned requirements.txt; never uses an index")
     parser.add_argument("--out", type=Path, required=True, help="New, nonexistent root outside /tmp")
     stage(parser.parse_args())
 

@@ -25,6 +25,8 @@ const expectedAuthorization = Buffer.from(`Bearer ${bearer}`)
 const tokenFile = join(directory, 'bearer.token')
 writeFileSync(tokenFile, bearer, { flag: 'wx', mode: 0o600 })
 const record = (value: unknown) => appendFileSync(ledger, JSON.stringify(value) + '\n')
+const gatewaySessionId = randomUUID()
+record({ type: 'gateway-session', schema: 'pyrualean-gateway-session-v1', gateway_session_id: gatewaySessionId })
 // Never persist native log context: it can contain account/credential identifiers.
 setLogForwarder({
   emit(event) { record({ type: 'omp-log', at: event.timestamp.toISOString(), level: event.level }) },
@@ -77,17 +79,17 @@ const server = Bun.serve({
   error() { return gatewayError(new GatewayError(502, 'gateway_request_failed')) },
   async fetch(request): Promise<Response> {
     const path = new URL(request.url).pathname
-    if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, model: selector, billing,
+    if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, gateway_session_id: gatewaySessionId, model: selector, billing,
       chat_transport: CHAT_TRANSPORT_POLICY,
       decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }, { headers: { 'cache-control': 'no-store' } })
     const denied = guardRequest(request, expectedAuthorization)
     if (denied) return denied
     if (request.method === 'GET' && path === '/v1/models') {
       const listed = await router.route(request, 'local-dsh')
-      if (!decisions.available() || !listed.ok) return listed
+      if (!listed.ok) return listed
       const body = await listed.json()
-      body.data.push({ id: DECISIONS_SELECTOR, object: 'model', owned_by: 'openai' })
-      return Response.json(body, { headers: { 'cache-control': 'no-store' } })
+      if (decisions.available()) body.data.push({ id: DECISIONS_SELECTOR, object: 'model', owned_by: 'openai' })
+      return Response.json(body, { headers: { 'cache-control': 'no-store', 'x-pyrua-gateway-session': gatewaySessionId } })
     }
     if (path === '/v1/decisions') return decisions.route(request)
     let body: any
@@ -188,7 +190,7 @@ const server = Bun.serve({
     }
   },
 })
-const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, model: selector,
+const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, gateway_session_id: gatewaySessionId, model: selector,
   token_file: tokenFile, pid: process.pid, directory, ledger: join(directory, 'requests.jsonl'),
   chat_transport: CHAT_TRANSPORT_POLICY,
   omp_version: '19.2.0', input: model.input, context_window: model.contextWindow, max_tokens: model.maxTokens, billing,

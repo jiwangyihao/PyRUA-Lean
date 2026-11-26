@@ -67,6 +67,12 @@ For Python the measured reduction was **6,378 ms (33.4%)** in this one pair. All
 
 For TS, the gateway recorded one model POST and blocked an attempted replay on full/cold (`58bfdc32-a2b4-46e7-95f3-dd6d4424ca40`). The planner returned `PI_AI_ERROR`; that cell had no motion. Its warm counterpart then had to build rather than reuse its cold repository. Both TS streaming cells executed a motion, but this release has no valid TS cold wait comparison. Seven of eight host processes completed; zero of eight satisfied the simulator task. These are distinct endpoints.
 
+## Continuity release and placement cutover
+
+[Continuity receipts](round2-continuity.json) preserve the subsequent targeted investigation. At native seq 26 in the earlier Python streaming/cold case, 351 argument fragments totaled 1,471 bytes; the committed call was 1,470 bytes. Only an ASCII space outside a JSON string differed (offset 1,375). IDs, decoded source and metadata matched. The decoder had rejected this before handing off the original flight. The corrected release accepted the exact recorded input without executing it. It still rejects invalid or ambiguous documents, different string contents and discarded calls.
+
+The new prewriter retained the bounded public submission context and actual images. In the fresh seed-2/3 TS/Python admission pairs, **one actual grant caused an independently observed gripper closure**, with matching candidate code, fresh predecessor state and 6,099 ms measured predecessor/prewrite overlap. That program did **not** complete cleanly. The post-action monitor's predicate was 0.38 and its plurality category `target_mismatch_or_drift`; the existing host consistency rule triggered a fail-closed stop. The action is not replayed and the error is not reclassified as a complete program. The Python quartet had not been dispatched on the controller when execution moved to DAG.
+
 ## Decision for the benchmark
 
-Stage B remains incomplete. A live denial is not a dispatched speculative program; the newest controlled matrix still has excess forks and an incomplete TS full/stream pair. The ten-call wire check and Python warm-reuse gates did pass. Keep the T3 formal ablation closed: do not pool releases, rerun a denied action to obtain a favorable result, or infer task efficacy from these mechanism diagnostics.
+Stage B remains incomplete at this cutover. One real speculative physical action is stronger evidence than a denial, but not a clean completed speculative program. The earlier Python quartet showed reuse and lower wait but excess cold forks; the TS full/stream comparison was incomplete. The ten-call wire gate passed. Do not pool controller and direct-DAG releases, replay a started action, or infer efficacy from mechanism diagnostics.

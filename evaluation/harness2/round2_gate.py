@@ -19,8 +19,8 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def source_digest(repo: Path = REPO) -> str:
-    """Hash product, deployment, evaluation and test inputs, never node_modules or run directories."""
+def source_files(repo: Path = REPO) -> list[Path]:
+    """Allowlisted inputs shared by provenance hashing and direct-DAG transport."""
     files = {repo / 'pyproject.toml', repo / 'LICENSE', repo / 'NOTICE'}
     for package in PACKAGES:
         root = repo / 'packages' / package
@@ -34,8 +34,13 @@ def source_digest(repo: Path = REPO) -> str:
     for folder in (repo / 'evaluation/harness2', repo / 'evaluation/harness2/model'):
         files.update(p for p in folder.iterdir() if p.is_file() and
                      (p.suffix in ('.py', '.ts', '.mjs', '.yml', '.lock') or p.name == 'package.json'))
+    return sorted(files)
+
+
+def source_digest(repo: Path = REPO) -> str:
+    """Hash product, deployment, evaluation and test inputs, never node_modules or run directories."""
     h = hashlib.sha256()
-    for p in sorted(files):
+    for p in source_files(repo):
         h.update(p.relative_to(repo).as_posix().encode() + b'\0' + bytes.fromhex(digest(p)))
     return h.hexdigest()
 
@@ -56,6 +61,8 @@ def require_stage_b(authorization: Path, *, packages: Path, gateway_ready: Path,
     expected_sources = gate['phase_a']['source_sha256']
     if source_digest() != expected_sources:
         raise ValueError('Source tree differs from the tested release')
+    if gate['phase_a'].get('release_manifest_sha256') != gate['release_manifest_sha256']:
+        raise ValueError('Phase A and Stage B bind different release manifests')
     packages = Path(packages).resolve(strict=True)
     ready = Path(gateway_ready).resolve(strict=True)
     parent = Path(gate['output_parent']).resolve(strict=True)
@@ -71,15 +78,31 @@ def require_stage_b(authorization: Path, *, packages: Path, gateway_ready: Path,
         raise ValueError('Selected model overlay is not the tested gateway overlay')
     if packages.name != 'packages' or digest(root / 'verification.json') != gate['verification_sha256']:
         raise ValueError('Runtime verification receipt differs')
+    verify_runtime(root, gate['release_manifest_sha256'])
+    if gate.get('deployment') == 'direct-dag':
+        from dag_gateway import require_target_binding
+        require_target_binding(gate, packages=packages, gateway_ready=ready)
+    return gate
+
+
+def verify_runtime(root: Path, release_manifest_sha256: str) -> dict:
+    """Verify the locally staged receipt and every manifested product byte."""
     verification = private_json(root / 'verification.json')
     manifest = root / 'manifest.json'
-    if (verification.get('root') != str(root) or verification['release_manifest_sha256'] != gate['release_manifest_sha256']
+    if (verification.get('schema') != 'pyrualean-harness2-staging-verification-v1'
+            or verification.get('root') != str(root)
+            or verification['release_manifest_sha256'] != release_manifest_sha256
             or digest(manifest) != verification['manifest_sha256']
             or digest(root / 'python/provenance.json') != verification['python_provenance_sha256']
+            or (root / 'bin/node').resolve(strict=True) != root / 'bin/node'
             or digest(root / 'bin/node') != verification['node_sha256']):
         raise ValueError('Staged manifest, interpreter provenance or Node binary differs')
+    inventory = private_json(manifest)
+    if (inventory.get('schema') != 'native-atomic-deployment-v1'
+            or inventory.get('source_release_manifest_sha256') != release_manifest_sha256):
+        raise ValueError('Staged inventory binds a different release')
     seen = set()
-    for entry in private_json(manifest)['files']:
+    for entry in inventory['files']:
         rel = Path(entry['path'])
         if (len(rel.parts) < 3 or rel.parts[0] != 'packages' or rel.parts[1] not in PACKAGES or '..' in rel.parts
                 or rel in seen or entry['type'] != 'file' or (root / rel).resolve(strict=True) != root / rel
@@ -88,4 +111,4 @@ def require_stage_b(authorization: Path, *, packages: Path, gateway_ready: Path,
         seen.add(rel)
     if {p.parts[1] for p in seen} != set(PACKAGES) or len(seen) != verification['verified_release_files']:
         raise ValueError('Incomplete staged package inventory')
-    return gate
+    return verification

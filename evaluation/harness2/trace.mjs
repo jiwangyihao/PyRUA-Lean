@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname } from 'node:path'
 
 export const name = 'harness2-trace'
@@ -14,7 +15,9 @@ export function apply(ctx) {
     episode: process.env.PYRUALEAN_MODEL_EPISODE, ...value,
   }) + '\n', { mode: 0o600 })
   const identity = agent => ({ agentId: agent.id, sessionId: agent.session.id })
-  ctx.on('agent/created', ({ agent, source }) => { record('agent/created', { ...identity(agent), source }) })
+  ctx.on('agent/created', ({ agent, source }) => {
+    record('agent/created', { ...identity(agent), source, host: hostname(), pid: process.pid })
+  })
   ctx.on('agent/disposed', ({ agent }) => { record('agent/disposed', identity(agent)) })
   const schemaSessions = new Set()
   ctx.on('llm/stream', (request, next) => {
