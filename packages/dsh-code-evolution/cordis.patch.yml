@@ -23,5 +23,6 @@
         subagentProvider: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER
         subagentModel: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_MODEL
         # Implementer/improver forks write focused helpers; cap inherited high/xhigh effort to low unless explicitly overridden.
-        subagentReasoning: !!js process.env.DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING || (['high', 'xhigh'].includes(process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING || '') ? 'low' : process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING)
+        subagentReasoning: !!js >-
+          process.env.DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING || (['high', 'xhigh'].includes(process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING || '') ? 'low' : process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING)
         subagentPreset: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PRESET

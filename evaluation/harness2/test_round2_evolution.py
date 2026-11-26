@@ -9,12 +9,41 @@ import subprocess
 import time
 
 import pytest
+import yaml
 
 from mechanism import EXAMPLES, PUBLISH_SCRIPT, VARIANTS, controlled_prompt
 from round2_evolution import (
     MODEL, CHAT_TRANSPORT_POLICY, apply_transport_receipt, chat_transport_receipt, evaluate_gates, fork_metrics, fresh_output, interval_union, make_plan,
     observed_schema, parse_sse, schema_trace_provenance, single_attempt_completed, stream_attempt_counts, strict_json, usage_metrics,
 )
+
+
+def test_evolution_overlay_applies_implementer_effort_policy():
+    class CordisConfig(yaml.SafeLoader):
+        pass
+
+    # Cordis evaluates !!js scalars. A plain ternary containing ': ' can
+    # instead become a YAML mapping, silently preventing plugin activation.
+    CordisConfig.add_constructor('tag:yaml.org,2002:js',
+                                 lambda loader, node: {'js': loader.construct_scalar(node)})
+    root = Path(__file__).resolve().parents[2]
+    overlay = root / 'packages/dsh-code-evolution/cordis.patch.yml'
+    entries = yaml.load(overlay.read_text(), Loader=CordisConfig)
+    [plugin] = [p for group in entries for p in group['insert'] if p['id'] == 'code-evolution']
+    expression = plugin['config']['subagentReasoning']['js']
+    probe = """
+        const { expression, cases } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+        const resolve = new Function('process', 'return (' + expression + ')');
+        const efforts = cases.map(([parent, override]) => resolve({env: {
+            DSH_CODE_EVOLUTION_SUBAGENT_REASONING: parent ?? undefined,
+            DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING: override ?? undefined,
+        }}));
+        process.stdout.write(JSON.stringify(efforts));
+    """
+    cases = [('high', None), ('xhigh', None), ('medium', None), ('high', 'xhigh'), (None, None)]
+    result = subprocess.run(['node', '-e', probe], check=True, capture_output=True, text=True,
+                            input=json.dumps({'expression': expression, 'cases': cases}))
+    assert json.loads(result.stdout) == ['low', 'low', 'medium', 'xhigh', None]
 
 
 def test_fixed_pair_order_and_repository_isolation():
