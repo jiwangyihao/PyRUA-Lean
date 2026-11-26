@@ -118,7 +118,8 @@ test('Decisions maps calibrated positive evidence, not incomplete progress or di
     [{ must_stop: 0.69, fault_category: 'collision_or_stuck' }, {}, false],
     [{ must_stop: 0.70, fault_category: 'collision_or_stuck' }, {}, true],
     [{ evidence_insufficient_or_corrupt: 0.95 }, { failClosed: true }, true],
-    [{ evidence_insufficient_or_corrupt: 0.95 }, { failClosed: false }, false],
+    [{ evidence_insufficient_or_corrupt: 0.70 }, { failClosed: false }, true],
+    [{ evidence_insufficient_or_corrupt: 0.69 }, { failClosed: true }, false],
   ]
   for (const [answers, config, expected] of cases) {
     const f = evaluatorFixture(t, { answers, config })
@@ -205,15 +206,20 @@ test('Decisions preserves independent choice confidence and selection probabilit
   assert.deepEqual(actual.probabilities, choice.probabilities)
 })
 
-test('contradictory monitor answers fail closed rather than silently continuing', async t => {
-  for (const answers of [
-    { must_stop: 0.95, fault_category: 'none' },
-    { must_stop: 0.01, fault_category: 'safety_violation' },
+test('a valid categorical diagnosis is recorded, not used as a stop vote or a protocol error', async t => {
+  for (const [probability, category, expected] of [
+    [0.38, 'target_mismatch_or_drift', false], // Recorded after the seed-3 admitted closure.
+    [0.70, 'none', true],
   ]) {
-    const f = evaluatorFixture(t, { answers })
-    await assert.rejects(f.evaluator.evaluate(monitorInput(f.agent)), /Decisions inference failed/)
-    assert.equal(f.calls.length, 1)
-    assert.equal(f.session.snapshotEvents().at(-1).data.status, 'error')
+    const f = evaluatorFixture(t, { answers: { must_stop: probability, fault_category: category } })
+    const verdict = await f.evaluator.evaluate(monitorInput(f.agent))
+    assert.equal(verdict.actualJudgment, true)
+    assert.equal(verdict.stop, expected)
+    assert.equal(verdict.replan, expected)
+    const end = f.session.snapshotEvents().at(-1).data
+    assert.equal(end.status, 'completed')
+    assert.equal(end.rawDecision.answers.find(a => a.name === 'fault_category').choice, category)
+    assert.equal(end.rawDecision.answers.find(a => a.name === 'must_stop').probability, probability)
   }
 })
 

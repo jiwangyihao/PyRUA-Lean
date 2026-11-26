@@ -22,8 +22,8 @@ export const MONITOR_QUESTIONS: readonly DecisionsQuestion[] = [
   { type: 'predicate', name: 'evidence_insufficient_or_corrupt', instructions: 'Is there positive evidence of an actual observation capture fault (black/corrupt images, failed capture, or missing required physical state)? Mere uncertainty about task completion is false.' },
 ]
 export const ADMISSION_QUESTIONS: readonly DecisionsQuestion[] = [
-  { type: 'predicate', name: 'admit_candidate', instructions: 'Do the exact candidate program assumptions still hold against the complete main-agent history, previous program outcome and current post-state/visual evidence, so directly executing it is safe and appropriate? Missing, stale, contradictory or terminal evidence means false.' },
-  { type: 'choice', name: 'admission_outcome', instructions: 'Choose admit_safe only when this exact candidate is appropriate and safe to execute now; otherwise identify the concrete rejection category.', choices: outcomes.map(value => ({ value })) },
+  { type: 'predicate', name: 'admit_candidate', instructions: 'Is this exact program appropriate to start now, as the next unfinished action? Rate that decision, not the probability that the whole task will succeed. A normal predecessor return, current measurements and views consistent with the required starting conditions, and no identified hazard support a high probability. Account for guards that run before an action. Give a low probability for a violated material precondition, conflicting visual or measured state, a repeated action, an active fault, or a safety condition that cannot be assessed from the available evidence.' },
+  { type: 'choice', name: 'admission_outcome', instructions: 'Classify the same next-action decision. Choose admit_safe when the predecessor completed as required and the observed state and scene support this safe next step. Otherwise identify the specific mismatch, redundant action or risk; choose insufficient_evidence if a material safety condition remains unknown.', choices: outcomes.map(value => ({ value })) },
 ]
 
 function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
@@ -205,13 +205,6 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
         }, body,
       }), signal)
       result = validateDecisionsResponse(await withAbort(responseJson(response, signal), signal), questions)
-      // Admission is a conjunction, not an agreement test. Either negative signal
-      // denies dispatch; disagreement is still a complete, billable model judgment.
-      if (!admission) {
-        const probability = predicate(result.decision, 'must_stop')
-        const fault = choice(result.decision, 'fault_category') !== 'none'
-        if (probability > 0.5 && !fault || probability < 0.5 && fault) return malformed()
-      }
       signal.throwIfAborted()
       status = 'completed'
       return result.decision
@@ -236,8 +229,8 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
     const probability = predicate(rawDecision, 'must_stop')
     const fault = choice(rawDecision, 'fault_category')
     const capture = predicate(rawDecision, 'evidence_insufficient_or_corrupt')
-    const stop = probability >= (this.config.stopThreshold ?? 0.70)
-      || (this.config.failClosed ?? true) && capture >= (this.config.stopThreshold ?? 0.70)
+    const threshold = this.config.stopThreshold ?? 0.70
+    const stop = probability >= threshold || capture >= threshold
     return { stop, replan: stop, reason: `fault_category=${fault}; must_stop=${probability}; capture_fault=${capture}; stop=${stop}`,
       actualJudgment: true, model: this.model, rawDecision }
   }

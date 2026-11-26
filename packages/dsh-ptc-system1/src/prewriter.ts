@@ -7,9 +7,9 @@ import type { System1Candidate, System1Config, System1PrewriteInput, System1Prew
 export const SYSTEM1_PREWRITE_SCHEMA: ObjectJsonSchema = {
   type: 'object',
   properties: {
-    candidateCode: { type: 'string', description: 'Complete next program, or an empty string when no safe next program can be predicted.' },
-    assumedContextSummary: { type: 'string', description: 'Explicit assumptions about the preceding program completing and the next starting state.' },
-    description: { type: 'string', description: 'Short description of the candidate program.' },
+    candidateCode: { type: 'string', description: 'Self-contained executable code for the next safe canonical action, or an empty string if no useful continuation is justified.' },
+    assumedContextSummary: { type: 'string', description: 'Succinct, evidence-relevant preconditions for the next action; distinguish observed facts from unverified conditions.' },
+    description: { type: 'string', description: 'Brief description of the next action, not a predicted result.' },
   },
   required: ['candidateCode', 'assumedContextSummary', 'description'],
   additionalProperties: false,
@@ -57,11 +57,12 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     if (hostContext.length > maxContextChars) return undefined
     const maxChars = config.maxCandidateChars ?? 16_384
     const prompt = [
-      'Draft at most one complete next PTC program while the current program is still executing, using the visible main-session prefix captured at submission.',
-      'Do not execute code, use tools, modify files, claim observations you have not seen, or repeat already submitted actions.',
+      'Draft at most one concise, complete next PTC program for the next safe canonical action while the current program is still executing, using the visible main-session prefix captured at submission.',
+      'Do not execute code, use tools, modify files, invent observations or safety claims, predict results, or repeat already submitted actions.',
       'Use the same runtime, bindings, call conventions and return-value shapes as the main program. The candidate must be self-contained; do not rely on local variables or helpers from another program unless the runtime explicitly preserves them.',
-      'Assume the current program completes as intended, but distinguish observed facts, still-unverified material preconditions, and checks the candidate itself performs. Missing information is unknown, not positive evidence of success or safety.',
-      'Every material precondition must be supported by fresh admission evidence or checked in code before the dependent action. Read-only checks cannot replace visual interpretation when that is required. Return empty candidateCode if a safe, useful continuation cannot be specified or the task should finish.',
+      'In assumedContextSummary, state only succinct, evidence-relevant preconditions for the next action: distinguish observed facts, still-unverified completion of the current program and checks the candidate itself performs. Missing information is unknown, not positive evidence of success or safety. Do not narrate predicted results.',
+      'Every material precondition must be supported by fresh admission evidence or checked in code before the dependent action. Read-only checks cannot replace visual interpretation when that is required. If a safe, useful continuation cannot be specified or the task should finish, return all three fields as empty strings instead of an explanatory narrative.',
+      'Keep description to a brief action label. Use idiomatic executable code with only material checks; avoid repeated context, unnecessary wrappers and verbose commentary. Do not mask errors, fabricate progress or add artificial waits to create overlap.',
       `Maximum candidate length: ${maxChars} characters. Maximum assumptions: 4000 characters. Maximum description: 400 characters.`,
       ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
       `CURRENT SUBMITTED PROGRAM (not yet completed):\n${input.currentCode}`,
@@ -71,7 +72,8 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
       const route = input.agent.model.current() ?? input.agent.options
       const metadata = await withAbort(this.ctx.llm.resolveModelInfo(route.provider!, route.model!, scope.signal), scope.signal)
       const efforts = metadata.reasoning?.efforts ?? []
-      const effort = efforts.find(item => item.id === 'minimal' || item.id === 'low') ?? efforts[0]
+      // Prefer an explicit minimal/low setting: some adapters' "off" omits the wire control and preserves the provider default.
+      const effort = efforts.find(item => item.id === 'minimal') ?? efforts.find(item => item.id === 'low') ?? efforts[0]
       const raw = await inferSystem1Json(this.ctx, {
         agent: input.agent, runId: input.runId, purpose: 'system1-prewrite', prompt,
         schema: SYSTEM1_PREWRITE_SCHEMA, signal: scope.signal,

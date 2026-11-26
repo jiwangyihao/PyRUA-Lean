@@ -439,7 +439,6 @@ test('default concurrency is eight and the ninth child waits for an available sl
 })
 
 test('abandonment cancels a flight waiting for another publisher without waiting for that publisher', { timeout: 10000 }, async t => {
-  const { watch } = await import('node:fs')
   const { withRepositoryLock } = await import('../lib/store-transaction.js')
   const store = await fixture(t)
   await store.init()
@@ -447,10 +446,6 @@ test('abandonment cancels a flight waiting for another publisher without waiting
   const release = Promise.withResolvers()
   const holding = withRepositoryLock(store.rootDir, undefined, async () => { held.resolve(); await release.promise })
   await held.promise
-  const waiting = Promise.withResolvers()
-  const watcher = watch(store.rootDir, (_event, filename) => {
-    if (filename?.toString().startsWith('.evolution-lock.owner-')) waiting.resolve()
-  })
   let dispatched = 0
   const current = flight(t, store, {
     name: 'blocked-snapshot-fixture',
@@ -459,12 +454,13 @@ test('abandonment cancels a flight waiting for another publisher without waiting
   })
   try {
     current.addDeclarations([declaration('cancelled')])
-    await waiting.promise
+    // The contender keeps its owner directory until it acquires the held lock or aborts.
+    await t.waitFor(async () => assert.ok((await readdir(store.rootDir)).some(name => name.startsWith('.evolution-lock.owner-'))),
+      { interval: 10, timeout: 5000 })
     current.abort(new Error('Abandoned while waiting for publication lock'))
     await current.drain()
     assert.equal(dispatched, 0)
   } finally {
-    watcher.close()
     release.resolve()
     await holding
   }

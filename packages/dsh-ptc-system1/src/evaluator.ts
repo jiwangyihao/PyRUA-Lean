@@ -110,8 +110,8 @@ export function buildAdmissionPrompt(input: System1AdmissionInput): string {
   const views = input.actualPostState.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
   return [
     'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
-    'Compare its explicit assumptions with the preceding program outcome and actual post-state, including every attached image.',
-    'Admit only if the exact code remains appropriate and safe. Reject missing, stale, contradictory or terminal evidence; explain how to replan.',
+    'The author made a prediction before the predecessor finished. Use the completed result, measured post-state and current camera views to resolve its assumptions now; the prediction is not a second observation.',
+    'Evaluate the next action, not eventual task success. Distinguish entry conditions from postconditions and from checks the code performs before motion. Do not admit a contradicted assumption, repeated action, unresolved hazard or terminal state.',
     `OPERATOR POLICY:\n${input.policy}`,
     `CANDIDATE CODE:\n${input.candidateCode}`,
     `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,

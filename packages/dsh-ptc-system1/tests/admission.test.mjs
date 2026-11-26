@@ -11,7 +11,7 @@ import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
-import { deadlineScope } from '../lib/prewriter.js'
+import { deadlineScope, ReadOnlySystem1Prewriter } from '../lib/prewriter.js'
 
 const candidate = { candidateCode: 'await tools.act({ id: 3 })', assumedContextSummary: 'Actions one and two completed successfully.', description: 'Perform the next action' }
 const primaryCode = 'await Promise.all([tools.act({ id: 1 }), tools.act({ id: 2 })])'
@@ -37,7 +37,7 @@ async function fixture(options = {}) {
     return parts.map(part => part.type === 'image' ? { type: 'image', attachment } : part)
   } })
   ctx.provide('llm', { async resolveModelInfo() {
-    return { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }
+    return options.modelInfo ?? { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }
   }, async prepareCall(config) {
     return { config, async *stream(request) {
       requests.push(request)
@@ -211,6 +211,60 @@ test('an oversized host-only contract is declined silently, never reduced to a m
     assert.equal(result.additionalContexts.length, 0)
     assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
     assert.match(f.events('plugin:dsh-ptc-system1/prewrite-end')[0].data.reason, /declined/)
+  } finally { await f.dispose() }
+})
+
+for (const [efforts, expected] of [
+  [['low', 'high', 'minimal'], 'minimal'],
+  [['off', 'high', 'low'], 'low'],
+  [['low', 'medium', 'high', 'xhigh'], 'low'],
+  [['provider-small', 'provider-large'], 'provider-small'],
+  [undefined, undefined],
+]) test(`prewriter selects ${expected ?? 'no reasoning override'} from ${efforts?.join(',') ?? 'no reasoning capability'}`, async () => {
+  const modelInfo = efforts ? { reasoning: { efforts: efforts.map(id => ({ id, name: id })) } } : {}
+  const f = await fixture({ modelInfo })
+  try {
+    const prefix = mainVisibleMessages(f.agent)
+    const pending = new ReadOnlySystem1Prewriter(f.ctx).prewrite({
+      agent: f.agent, runId: 'effort-selection', currentCode: primaryCode,
+      context: 'TypeScript function body; tools.act({id:number}) is the only action.',
+      signal: new AbortController().signal,
+    })
+    f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Late observation after author submission.' }] }), { surfaceOp: 'append' })
+    assert.deepEqual(await pending, candidate)
+    assert.equal(f.requests.length, 1)
+    const request = f.requests[0]
+    assert.equal(request.purpose, 'system1-prewrite')
+    assert.equal(request.reasoningEffort, expected)
+    assert.equal(Object.hasOwn(request, 'reasoningEffort'), expected !== undefined)
+    assert.deepEqual(request.tools, [])
+    assert.deepEqual(request.messages.slice(0, -1), prefix, 'metadata lookup cannot advance the captured main prefix')
+    const prompt = request.messages.at(-1).content[0].text
+    assert.match(prompt, /succinct, evidence-relevant preconditions/)
+    assert.match(prompt, /brief action label/)
+    assert.match(prompt, /idiomatic executable code/)
+    assert.match(prompt, /fresh admission evidence or checked in code before the dependent action/)
+    assert.match(prompt, /Do not mask errors, fabricate progress or add artificial waits/)
+    assert.doesNotMatch(prompt, /Late observation after author submission/)
+    assert.deepEqual(f.calls, [], 'authoring never executes its candidate')
+    assert.deepEqual(f.roots, [])
+    assert.equal(f.events('assistant/message').length, 0)
+  } finally { await f.dispose() }
+})
+
+test('prewriter accepts a compact decline without executing or publishing it', async () => {
+  const f = await fixture({ infer: () => ({ candidateCode: '', assumedContextSummary: '', description: '' }) })
+  try {
+    const result = await new ReadOnlySystem1Prewriter(f.ctx).prewrite({
+      agent: f.agent, runId: 'compact-decline', currentCode: primaryCode,
+      context: 'TypeScript function body; tools.act({id:number}) is the only action.',
+      signal: new AbortController().signal,
+    })
+    assert.equal(result, undefined)
+    assert.equal(f.requests.length, 1)
+    assert.match(f.requests[0].messages.at(-1).content[0].text, /return all three fields as empty strings instead of an explanatory narrative/)
+    assert.deepEqual(f.calls, [])
+    assert.equal(f.events('assistant/message').length, 0)
   } finally { await f.dispose() }
 })
 
