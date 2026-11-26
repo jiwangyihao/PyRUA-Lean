@@ -67,11 +67,12 @@ export function gatewayOptions(args: string[], environment: Record<string, strin
   let authProvider = environment.PYRUA_DECISIONS_AUTH_PROVIDER
   let authOrigin = environment.PYRUA_DECISIONS_AUTH_ORIGIN
   let mainModel = LEGACY_MAIN_SELECTOR
-  let probe = false, allowChatOnly = false
+  let probe = false, allowChatOnly = false, codeEvolutionLow = false
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]
     if (arg === '--probe-decisions') probe = true
     else if (arg === '--allow-chat-only') allowChatOnly = true
+    else if (arg === '--code-evolution-low') codeEvolutionLow = true
     else if (arg === '--main-model' || arg === '--decisions-auth-provider' || arg === '--decisions-auth-origin') {
       const value = args[++index]
       if (!value || value.startsWith('--')) throw new GatewayError(400, 'invalid_gateway_option')
@@ -82,9 +83,10 @@ export function gatewayOptions(args: string[], environment: Record<string, strin
     else directory = arg
   }
   if (mainModel !== LEGACY_MAIN_SELECTOR && mainModel !== SIWC_MAIN_SELECTOR) throw new GatewayError(400, 'invalid_main_model')
+  if (codeEvolutionLow && mainModel !== SIWC_MAIN_SELECTOR) throw new GatewayError(400, 'code_evolution_low_requires_siwc')
   if (authProvider !== undefined && !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(authProvider)) throw new GatewayError(400, 'invalid_auth_provider')
   if (authOrigin !== undefined && (!authProvider || authOrigin !== 'https://api.openai.com')) throw new GatewayError(400, 'invalid_auth_origin')
-  return { directory, mainModel, authProvider, authOrigin, probe, allowChatOnly }
+  return { directory, mainModel, authProvider, authOrigin, probe, allowChatOnly, codeEvolutionLow }
 }
 
 // Native chat errors can include upstream response bodies. Preserve successful

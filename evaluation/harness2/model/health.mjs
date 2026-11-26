@@ -7,6 +7,7 @@ import { DeepSeekHarness } from '../../../packages/dsh-pyrualean/node_modules/@d
 
 if (!process.argv[2] || !process.argv[3]) throw new Error('Expected gateway ready.json and a NEW real simulator PNG')
 const ready = JSON.parse(await readFile(resolve(process.argv[2]), 'utf8'))
+const reasoningEffort = ready.main_reasoning_effort ?? 'low'
 const token = await readFile(ready.token_file, 'utf8')
 const output = await mkdtemp(join(tmpdir(), 'pyrualean-model-health-'))
 const workspace = join(output, 'workspace')
@@ -18,10 +19,13 @@ const harness = new DeepSeekHarness({
   profile: 'sdk-minimal', provider: 'omp-codex', model: ready.model,
   patches: [join(here, 'cordis.patch.yml'), join(here, 'health.patch.yml')],
   dshHome: join(output, 'dsh-home'), cwd: workspace, processCwd: workspace,
-  maxTokens: 1200, reasoningEffort: 'low', initializeTimeoutMs: 30000,
+  maxTokens: 1200, reasoningEffort, initializeTimeoutMs: 30000,
   requestTimeoutMs: 180000,
   env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG,
     PYRUALEAN_MODEL_BASE_URL: ready.base_url, PYRUALEAN_MODEL_API_KEY: token,
+    PYRUALEAN_MODEL_SELECTOR: ready.model,
+    ...(ready.main_reasoning_effort ? { PYRUALEAN_MODEL_REASONING_EFFORT: ready.main_reasoning_effort } : {}),
+    PYRUALEAN_CODE_EVOLUTION_LOW: ready.code_evolution_low === true ? '1' : '0',
     DSH_HOME: join(output, 'dsh-home') },
 })
 const started = Date.now()
@@ -33,6 +37,7 @@ try {
   const evidence = { schema: 'pyrualean-model-health-v1', actual_inference: true,
     source_frame: resolve(process.argv[3]), session_id: result.sessionId,
     provider: 'omp-codex', model: ready.model, finish_reason: result.finishReason,
+    main_reasoning_effort: reasoningEffort, code_evolution_low: ready.code_evolution_low === true,
     elapsed_ms: Date.now() - started, final_response: result.finalResponse,
     event_types: eventTypes, gateway_ledger: ready.ledger,
     billing_mode: 'codex-subscription', actual_charge_usd: null }

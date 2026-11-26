@@ -9,19 +9,28 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build'
 import { toModelSpec } from '@oh-my-pi/pi-catalog/provider-models/bundled-references'
 import type { FetchImpl } from '@oh-my-pi/pi-utils'
 import type { ChatAttempt } from './chat-transport'
-import { GatewayError, MAX_BODY_BYTES, readJsonBody, sessionCacheKey } from './gateway-policy'
+import { GatewayError, MAX_BODY_BYTES, readJsonBody, safeId, sessionCacheKey } from './gateway-policy'
 
 export const SIWC_PROVIDER = 'openai-siwc-sg'
 export const SIWC_MODEL = 'gpt-6-astra'
 export const SIWC_BASE_URL = 'https://api.openai.com/v1'
 export const SIWC_RESPONSES_URL = `${SIWC_BASE_URL}/responses`
 export const SIWC_REASONING_EFFORT = 'high'
+export type SiwcReasoningEffort = 'low' | 'high'
 export const SIWC_POLICY = Object.freeze({
   schema: 'pyrualean-siwc-wire-v1', credential_namespace: SIWC_PROVIDER,
   api: 'openai-responses', protocol: 'https-responses-sse', method: 'POST', url: SIWC_RESPONSES_URL,
   model: SIWC_MODEL, reasoning_effort: SIWC_REASONING_EFFORT, redirect: 'error',
   credential_policy: 'one_stored_oauth_account_no_rotation',
 })
+
+export function siwcEvidence(codeEvolutionLow: boolean) {
+  const efforts = codeEvolutionLow ? ['low', 'high'] : ['high']
+  return { code_evolution_low: codeEvolutionLow, main_reasoning_effort: SIWC_REASONING_EFFORT,
+    main_reasoning_efforts: efforts, main_auth_provider: SIWC_POLICY.credential_namespace, main_api: SIWC_POLICY.api,
+    main_wire: codeEvolutionLow ? { ...SIWC_POLICY, reasoning_effort: 'request-local', reasoning_efforts: efforts,
+      default_reasoning_effort: SIWC_REASONING_EFFORT, low_effort_scope: 'attributed_native_implementer_or_improver_uuidv4' } : SIWC_POLICY }
+}
 
 // Only the OAuth helper is loaded, never the plugin entrypoint, SG encoder or transport.
 // Register on THIS pi-ai instance: the plugin's own dependency can be another instance.
@@ -61,14 +70,24 @@ const forbiddenFields = [
 ]
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-export function prepareSiwcChat(body: Record<string, any>, session: string) {
+export function prepareSiwcChat(body: Record<string, any>, session: string, headers: Headers, codeEvolutionLow: boolean): SiwcReasoningEffort {
+  let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
   if (body.reasoning_effort !== undefined && body.reasoning_effort !== SIWC_REASONING_EFFORT) {
-    throw new GatewayError(400, 'siwc_requires_high_effort')
+    // Native fork.ts supplies this identity; prompt/body role claims never qualify.
+    // A purpose is normally absent, but an explicit conflicting purpose fails closed.
+    const native = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(headers.get('x-dsh-session-id') ?? '')
+    const role = headers.get('x-pyrua-role')
+    if (!codeEvolutionLow || body.reasoning_effort !== 'low' || !native ||
+        (role !== null && role !== native[1]) || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {
+      throw new GatewayError(400, 'siwc_requires_high_effort')
+    }
+    effort = 'low'
   }
-  body.reasoning_effort = SIWC_REASONING_EFFORT
+  body.reasoning_effort = effort
   // Ignore caller cache keys. Retain all 256 hash bits, but omit the shared
   // helper's s1- prefix: native OMP normalizes keys longer than 64 characters.
   body.prompt_cache_key = sessionCacheKey(session).slice(3)
+  return effort
 }
 
 function imageCount(value: unknown): number {
@@ -87,6 +106,7 @@ const knownErrorCodes = new Set([
   'siwc_credential_namespace_mismatch', 'siwc_oauth_unavailable', 'siwc_request_scope_missing',
   'siwc_destination_blocked', 'siwc_requires_plain_json', 'siwc_invalid_wire_request',
   'siwc_stateful_request_blocked', 'siwc_unsupported_capability', 'siwc_cache_key_missing',
+  'siwc_invalid_reasoning_effort',
   'siwc_redirect_blocked', 'siwc_requires_responses_sse', 'siwc_invalid_sse',
   'siwc_sse_frame_too_large', 'siwc_incomplete_sse_frame', 'siwc_incomplete_sse_stream',
   'body_too_large', 'invalid_json', 'invalid_api_key', 'insufficient_quota', 'model_not_found',
@@ -185,7 +205,8 @@ function observeSiwcSse(receipt: SiwcWireReceipt) {
   })
 }
 
-export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init?: Parameters<FetchImpl>[1]) {
+export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init: Parameters<FetchImpl>[1] | undefined, effort: SiwcReasoningEffort) {
+  if (effort !== 'high' && effort !== 'low') throw new GatewayError(502, 'siwc_invalid_reasoning_effort')
   const request = new Request(input, init)
   if (request.url !== SIWC_RESPONSES_URL || request.method !== 'POST') throw new GatewayError(502, 'siwc_destination_blocked')
   if (request.headers.has('content-encoding') && request.headers.get('content-encoding') !== 'identity') {
@@ -203,7 +224,7 @@ export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init?: Pa
   for (const field of forbiddenFields) delete body[field]
   body.store = false
   body.stream = true
-  body.reasoning = { ...(object(body.reasoning) ? body.reasoning : {}), effort: SIWC_REASONING_EFFORT }
+  body.reasoning = { ...(object(body.reasoning) ? body.reasoning : {}), effort }
   // The SIWC-only 64-character SHA-256 hex key survives native normalization.
   if (typeof body.prompt_cache_key !== 'string' || !/^[a-f0-9]{64}$/.test(body.prompt_cache_key)) {
     throw new GatewayError(502, 'siwc_cache_key_missing')
@@ -228,7 +249,7 @@ export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init?: Pa
 // are retained in receipts. Decisions keeps the original, unwrapped storage.
 export interface SiwcTransport {
   storage: AuthStorage
-  run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, operation: () => T) => T
+  run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, effort: SiwcReasoningEffort, operation: () => T) => T
   fetch: FetchImpl
 }
 
@@ -238,7 +259,7 @@ export function createSiwcTransport(storage: AuthStorage, implementation: FetchI
   const accounts = storage.oauth.accounts(SIWC_PROVIDER)
   const credentialId = (accounts.find(account => account.active) ?? accounts[0])?.credentialId
   if (credentialId === undefined) throw new GatewayError(503, 'siwc_stored_oauth_required')
-  const scope = new AsyncLocalStorage<{ attempt: ChatAttempt; wire: SiwcWireReceipt; resolved: boolean }>()
+  const scope = new AsyncLocalStorage<{ attempt: ChatAttempt; wire: SiwcWireReceipt; effort: SiwcReasoningEffort; resolved: boolean }>()
   const current = () => {
     const state = scope.getStore()
     if (!state) throw new GatewayError(502, 'siwc_request_scope_missing')
@@ -285,15 +306,15 @@ export function createSiwcTransport(storage: AuthStorage, implementation: FetchI
   } })
   return {
     storage: routerStorage,
-    run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, operation: () => T): T =>
-      scope.run({ attempt, wire, resolved: false }, operation),
+    run: <T>(attempt: ChatAttempt, wire: SiwcWireReceipt, effort: SiwcReasoningEffort, operation: () => T): T =>
+      scope.run({ attempt, wire, effort, resolved: false }, operation),
     fetch: (async (input, init) => {
-      const { attempt, wire, resolved } = current()
+      const { attempt, wire, effort, resolved } = current()
       try {
         if (attempt.hasDispatched()) attempt.blockRetry()
         wire.stage = 'wire_prepare'
         if (!resolved) throw new GatewayError(503, 'siwc_oauth_unavailable')
-        const prepared = await prepareSiwcWire(input, init)
+        const prepared = await prepareSiwcWire(input, init, effort)
         Object.assign(wire, { method: 'POST', url: SIWC_RESPONSES_URL, model: prepared.body.model,
           reasoning_effort: prepared.body.reasoning.effort, images: imageCount(prepared.body.input) })
         // The gate counts actual HTTPS dispatches, not rejected URL/body attempts.

@@ -33,7 +33,7 @@ test('bounded reader rejects malformed and oversized JSON, including chunked bod
 })
 
 test('CLI probing and chat-only operation require explicit opt-in; origin is not a destination override', () => {
-  assert.deepEqual(gatewayOptions([], {}), { directory: undefined, mainModel: LEGACY_MAIN_SELECTOR, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false })
+  assert.deepEqual(gatewayOptions([], {}), { directory: undefined, mainModel: LEGACY_MAIN_SELECTOR, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false, codeEvolutionLow: false })
   const options = gatewayOptions(['--probe-decisions', '/tmp/private-fixture', '--allow-chat-only', '--decisions-auth-provider', 'platform-alias', '--decisions-auth-origin', 'https://api.openai.com'], {})
   assert.equal(options.probe, true)
   assert.equal(options.allowChatOnly, true)
@@ -59,6 +59,19 @@ test('main model selection is explicit, exact and independent of Decisions auth'
     ['--main-model', 'openai-siwc-sg/other'], ['--main-model', '--allow-chat-only']]) {
     assert.throws(() => gatewayOptions(args, {}), GatewayError)
   }
+})
+
+test('code-evolution low is an explicit SIWC-only CLI opt-in, never an ambient environment switch', () => {
+  assert.equal(gatewayOptions(['--main-model', SIWC_MAIN_SELECTOR], {}).codeEvolutionLow, false)
+  assert.equal(gatewayOptions(['--main-model', SIWC_MAIN_SELECTOR], { PYRUALEAN_CODE_EVOLUTION_LOW: '1' }).codeEvolutionLow, false)
+  const enabled = gatewayOptions(['--code-evolution-low', '--main-model', SIWC_MAIN_SELECTOR], {})
+  assert.equal(enabled.codeEvolutionLow, true)
+  assert.equal(enabled.probe, false)
+  assert.equal(enabled.allowChatOnly, false)
+  for (const args of [['--code-evolution-low'], ['--main-model', LEGACY_MAIN_SELECTOR, '--code-evolution-low']]) {
+    assert.throws(() => gatewayOptions(args, {}), { code: 'code_evolution_low_requires_siwc' })
+  }
+  assert.throws(() => gatewayOptions(['--main-model', SIWC_MAIN_SELECTOR, '--code-evolution-low=1'], {}), { code: 'invalid_gateway_option' })
 })
 
 test('attribution is allowlisted, cache identity stable and no secret headers are retained', () => {

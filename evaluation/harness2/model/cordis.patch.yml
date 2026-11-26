@@ -1,7 +1,8 @@
 # OMP supplies only the LLM transport. The official DSH parent/fork/tool loop is unchanged.
 # Set PYRUALEAN_MODEL_BASE_URL from the gateway's private ready.json.
 # Bind PYRUALEAN_MODEL_SELECTOR and optional PYRUALEAN_MODEL_REASONING_EFFORT from ready.json.
-# A ready-bound effort is the only offered level, including for child/prewriter requests.
+# A ready-bound effort is the only offered level unless the SIWC gateway explicitly opts in below.
+# Set PYRUALEAN_CODE_EVOLUTION_LOW=1 only when ready.code_evolution_low is true; root effort stays high.
 # Load PYRUALEAN_MODEL_API_KEY from ready.json's token_file; never log the local bearer.
 # Set PYRUALEAN_MODEL_EXTERNAL_CREDENTIALS=1 when the episode overlay supplies credentials-local.
 # Optional PYRUALEAN_MODEL_EPISODE labels the ledger; DSH fork session IDs are automatic.
@@ -41,6 +42,10 @@
                 input: [text, image]
                 contextWindow: 922000
                 reasoningEfforts: !!js >
-                  process.env.PYRUALEAN_MODEL_REASONING_EFFORT
-                  ? { [process.env.PYRUALEAN_MODEL_REASONING_EFFORT]: process.env.PYRUALEAN_MODEL_REASONING_EFFORT }
-                  : { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' }
+                  process.env.PYRUALEAN_CODE_EVOLUTION_LOW === '1'
+                  && process.env.PYRUALEAN_MODEL_SELECTOR === 'openai-siwc-sg/gpt-6-astra'
+                  && process.env.PYRUALEAN_MODEL_REASONING_EFFORT === 'high'
+                  ? { low: 'low', high: 'high' }
+                  : process.env.PYRUALEAN_MODEL_REASONING_EFFORT
+                    ? { [process.env.PYRUALEAN_MODEL_REASONING_EFFORT]: process.env.PYRUALEAN_MODEL_REASONING_EFFORT }
+                    : { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' }

@@ -1,4 +1,4 @@
-// Run with: bun gateway.ts [new-private-output-directory] [--main-model openai-siwc-sg/gpt-6-astra] [--probe-decisions] [--allow-chat-only]
+// Run with: bun gateway.ts [new-private-output-directory] [--main-model openai-siwc-sg/gpt-6-astra] [--code-evolution-low] [--probe-decisions] [--allow-chat-only]
 // OMP owns credential selection/refresh; DSH owns the agent/tool loop.
 import { appendFileSync, chmodSync, closeSync, mkdtempSync, openSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
 import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
-import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT } from './siwc'
+import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
 async function main() {
 const options = gatewayOptions(process.argv.slice(2), process.env)
@@ -51,8 +51,7 @@ const model = useSiwc ? siwcModel(registry.find('openai-codex', 'gpt-6-astra')) 
   registry.getAvailableForProviders(new Set(['openai-codex']))
     .find(candidate => `${candidate.provider}/${candidate.id}` === selector)
 if (!model || !model.input.includes('image')) throw new GatewayError(503, 'main_vision_route_unavailable')
-const mainEvidence = useSiwc ? { main_reasoning_effort: SIWC_REASONING_EFFORT,
-  main_auth_provider: SIWC_POLICY.credential_namespace, main_api: SIWC_POLICY.api, main_wire: SIWC_POLICY } : {}
+const mainEvidence = useSiwc ? siwcEvidence(options.codeEvolutionLow) : { code_evolution_low: false }
 // getAll() excludes judge models; resolve the pinned Decisions catalog row directly.
 const decisions = createDecisionsRoute({
   storage, model: registry.find('openai', 'gpt-6-luna-decisions'),
@@ -107,8 +106,10 @@ const server = Bun.serve({
     let body: any
     try { body = await readJsonBody(request) } catch (error) { return gatewayError(error) }
     if (body?.model !== selector || !Array.isArray(body.messages)) return gatewayError(new GatewayError(400, 'invalid_chat_request'))
+    let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
     if (useSiwc) {
-      try { prepareSiwcChat(body, `${gatewaySessionId}:${safeId(request.headers.get('x-dsh-session-id')) ?? gatewaySessionId}`) }
+      try { effort = prepareSiwcChat(body, `${gatewaySessionId}:${safeId(request.headers.get('x-dsh-session-id')) ?? gatewaySessionId}`,
+        request.headers, options.codeEvolutionLow) }
       catch (error) { return gatewayError(error) }
     }
     const id = randomUUID()
@@ -122,7 +123,8 @@ const server = Bun.serve({
     const images = (body.messages ?? []).flatMap((message: any) => Array.isArray(message?.content) ? message.content : [])
       .filter((block: any) => block?.type === 'image_url').length
     record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true,
-      ...(useSiwc ? { main_reasoning_effort: SIWC_REASONING_EFFORT, main_auth_provider: SIWC_POLICY.credential_namespace } : {}), attribution })
+      ...(useSiwc ? { main_reasoning_effort: effort, main_auth_provider: SIWC_POLICY.credential_namespace,
+        code_evolution_low: options.codeEvolutionLow } : {}), attribution })
     let usage: any = null
     let responseId: string | null = null
     let toolDeltas = 0
@@ -136,7 +138,7 @@ const server = Bun.serve({
       if (wire && status !== 'completed') recordSiwcFailure(wire)
       active.delete(controller)
       record({ type: 'result', id, response_id: responseId, status, http_status: httpStatus,
-        transport: attempt.snapshot(), ...(wire ? { wire } : {}),
+        transport: attempt.snapshot(), ...(wire ? { main_reasoning_effort: wire.reasoning_effort, wire } : {}),
         elapsed_ms: Date.now() - started, first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
         first_tool_delta_ms: firstToolDeltaAt === null ? null : firstToolDeltaAt - started,
         tool_argument_deltas: toolDeltas, usage, usage_source: usage === null ? null : 'omp-provider-response',
@@ -159,7 +161,7 @@ const server = Bun.serve({
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body), signal,
       }), 'local-dsh')
-      const upstream = siwcTransport && wire ? await siwcTransport.run(attempt, wire, routeChat) :
+      const upstream = siwcTransport && wire ? await siwcTransport.run(attempt, wire, effort, routeChat) :
         await chatTransport.run(attempt, routeChat)
       if (attempt.retryBlocked()) {
         await upstream.body?.cancel().catch(() => {})
