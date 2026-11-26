@@ -178,3 +178,52 @@ test('unfinished-turn fork context never reads private blocks or assistant strea
   assert.match(unfinishedTurnContext(session)[0].text, /Visible public intent only/)
   assert.equal(privateReads, 0)
 })
+
+test('TypeScript catalog surfaces compact referenced option/return contracts and direct-call guidance without bloating', async t => {
+  const { ctx, service, store } = await setup(t, 'typescript', { maxCatalogPromptChars: 4000 })
+  const source = [
+    'export interface GraspOptions { closeSteps?: number; openSteps?: number; }',
+    'export interface GraspResult { ok: boolean; stage: string; opening: number | null; }',
+    '/** Open, approach rim, descend, close, and lift. */',
+    'export async function graspRim(rimXYZ: number[], clearanceM: number): Promise<any> {',
+    '  return graspRimWithOptions(rimXYZ, clearanceM);',
+    '}',
+    '/** Configurable variant of graspRim. */',
+    'export async function graspRimWithOptions(rimXYZ: number[], clearanceM: number, options: GraspOptions = {}): Promise<GraspResult> {',
+    '  return { ok: true, stage: "lift", opening: 0.04 };',
+    '}',
+  ].join('\n')
+  await store.writeModule({ modulePath: 'skills/rim_grasp', source, expectedDigest: null, operation: 'implement', reason: 'catalog contract fixture' })
+  const catalog = await service.formatCatalogSummary()
+  assert.match(catalog, /skills\/rim_grasp\.graspRim:.*\[returns \{ ok: boolean; stage: string; opening: number \| null \}\]/)
+  assert.match(catalog, /skills\/rim_grasp\.graspRimWithOptions:.*GraspOptions=\{ closeSteps\?: number; openSteps\?: number \}/)
+  assert.match(catalog, /GraspResult=\{ ok: boolean; stage: string; opening: number \| null \}/)
+  const assembled = await ctx.systemPrompt.assemble()
+  const guidance = assembled.sections.find(section => section.name === 'code-evolution:authoring')
+  assert.match(guidance.text, /do NOT call code_repo_read just to inspect/)
+})
+
+test('code-evolution executor strips explicit null optional run_code control args without affecting valid or invalid non-null values', async t => {
+  const { service } = await setup(t, 'typescript')
+  const seen = []
+  const wrapped = service.wrapExecutor({
+    describe: tools => ({ schemas: tools, sections: [] }),
+    async execute(input) {
+      seen.push(input.calls.map(c => JSON.parse(c.arguments)))
+      return { results: [], concluded: false, additionalContexts: [] }
+    },
+  }, new Context())
+  await wrapped.execute({
+    agent: { id: 'a1' },
+    signal: new AbortController().signal,
+    calls: [{
+      type: 'tool-call', id: 'c1', name: 'run_code',
+      arguments: JSON.stringify({ code: 'return 1', description: 'test', timeoutMs: null, sandbox_permissions: null, justification: null }),
+    }, {
+      type: 'tool-call', id: 'c2', name: 'run_code',
+      arguments: JSON.stringify({ code: 'return 2', description: 'test2', timeoutMs: 5000, sandbox_permissions: 'workspace-write', justification: 'ok' }),
+    }],
+  })
+  assert.deepEqual(seen[0][0], { code: 'return 1', description: 'test' })
+  assert.deepEqual(seen[0][1], { code: 'return 2', description: 'test2', timeoutMs: 5000, sandbox_permissions: 'workspace-write', justification: 'ok' })
+})

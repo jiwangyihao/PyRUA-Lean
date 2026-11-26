@@ -63,3 +63,31 @@ test('launcher passes mode and capabilities and retains the host workspace', asy
   assert.doesNotMatch(policy.match(/export const inject = .+/)[0], /ptcRuntime/)
   assert.match(policy, /ready.mode === 'ptc' \? \['ptcRuntime'\] : \[\]/)
 })
+
+test('stripNullRunCodeControls removes explicit null optional control keys without changing schema or non-null args', async () => {
+  const { stripNullRunCodeControls } = await import('../lib/index.js')
+  const forwarded = []
+  const inner = {
+    sections: [{ name: 's', text: 't' }],
+    describe: tools => ({ schemas: tools }),
+    async execute(input) {
+      forwarded.push(input.calls.map(c => JSON.parse(c.arguments)))
+      return { results: [], concluded: false, additionalContexts: [] }
+    },
+  }
+  const wrapped = stripNullRunCodeControls(inner)
+  assert.deepEqual(wrapped.sections, inner.sections)
+  assert.deepEqual(wrapped.describe(['x']), { schemas: ['x'] })
+  await wrapped.execute({
+    calls: [
+      { type: 'tool-call', id: '1', name: 'run_code', arguments: JSON.stringify({ code: '1', description: 'd', timeoutMs: null, sandbox_permissions: null, justification: null }) },
+      { type: 'tool-call', id: '2', name: 'run_code', arguments: JSON.stringify({ code: '2', description: 'd', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: 'needed' }) },
+      { type: 'tool-call', id: '3', name: 'other', arguments: JSON.stringify({ timeoutMs: null }) },
+    ],
+  })
+  assert.deepEqual(forwarded[0], [
+    { code: '1', description: 'd' },
+    { code: '2', description: 'd', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: 'needed' },
+    { timeoutMs: null },
+  ])
+})

@@ -44,7 +44,9 @@ function renderPrimitiveSection(contract: PrimitiveContract | null): string {
 function buildImplementPrompt(input: ImplementTaskInput): string {
   return [
     `You are a Code Evolution Implementer sub-agent writing ${input.language} module ${input.modulePath} (layer: ${input.layer}).`,
-    'Design clean, parameterized, general-purpose engineering code — avoid hardcoded one-off task constants when parameters with sensible defaults are cleaner.',
+    'Write concise, direct, idiomatic code (typically ~20–60 lines). Implement ONLY the requested exported function(s) matching the exact declared name, async modifier, parameter list, and return type—do NOT invent unrequested secondary *WithOptions wrapper functions, sprawling option interfaces, or redundant defensive boilerplate beyond essential input sanity checks.',
+    'Preserve native primitive efficiency: invoke host motion/control primitives directly using their native parameters (such as step_clip, tol, max_steps) rather than splitting ordinary motions into slow micro-segmented loops or polling state inside tight loops, unless the declaration explicitly requires chunking.',
+    'Give each exported function a concise 1-line JSDoc/docstring summarizing parameter semantics and exact return fields/shape so callers can invoke it directly from the catalog without reading the file.',
     'Reuse lower-layer or same-layer functions from the repository catalog whenever appropriate; NEVER import from higher layers or create circular imports.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE module file source (preserving any existing functions if the module already exists).',
     renderPrimitiveSection(input.primitiveContract),
@@ -58,7 +60,8 @@ function buildImplementPrompt(input: ImplementTaskInput): string {
 function buildImprovePrompt(input: ImproveTaskInput): string {
   return [
     `You are a Code Evolution Improver sub-agent refactoring ${input.language} function ${input.targetSymbol.id} in module ${input.record.modulePath} (layer: ${input.record.layer}).`,
-    'Apply the Main Agent improvement guidance while keeping the function parameterized, general-purpose, well-documented, and cleanly layered.',
+    'Apply the Main Agent improvement guidance with concise, direct, idiomatic code (avoid bloated wrapper classes, unrequested secondary *WithOptions exports, or slow micro-segmented motion loops).',
+    'Preserve native primitive efficiency and give the exported function a crisp 1-line JSDoc/docstring stating parameters and exact return fields/shape.',
     'Preserve all other unrelated functions in the module unchanged. NEVER import from higher layers or create circular dependencies.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE updated module file source.',
     renderPrimitiveSection(input.primitiveContract),

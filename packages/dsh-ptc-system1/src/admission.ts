@@ -284,7 +284,7 @@ export class System1AdmissionCoordinator {
       }
       const evaluator = this.service.getEvaluator()
       if (!evaluator.evaluateAdmission) return reject('Configured System 1 evaluator does not implement admission')
-      const scope = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 5000))
+      const scope = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 12_000))
       let verdict: System1AdmissionVerdict
       try {
         verdict = await withAbort(evaluator.evaluateAdmission({ candidateCode: candidate.candidateCode,

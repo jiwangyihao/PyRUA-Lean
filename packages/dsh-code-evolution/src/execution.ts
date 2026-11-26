@@ -69,12 +69,13 @@ function authoring(language: RepoLanguage): string {
       : 'For a missing TypeScript helper, use declare function, or declare async function for an async helper. A Promise return type alone does not declare the helper async; the implementation and @improve target must match the declared async modifier.',
     'Reuse a semantically matching function from the current catalog directly. If its interface needs expansion, use @improve with an explicit generalize or parameterize direction, a target signature, and guidance rather than implementing a duplicate.',
     'The resolver supplies referenced repository functions to each new program. Call an unambiguous catalog function by its bare function name without redeclaring or copying its body; it is not a tools.<name> robot binding.',
+    'Call existing catalog functions directly using the signature and contract shown in the catalog; do NOT call code_repo_read just to inspect a helper whose catalog entry is already sufficient. Use code_repo_read/code_repo_search only when debugging a failure or inspecting details before an @improve.',
     language === 'python'
       ? 'If function names collide, use a static from package.module import function as alias with the repository module path translated to dots.'
       : 'If function names collide, use a static named import from the repository module path. Dynamic import() does not load repository helpers.',
     `True helper dependencies must be explicit: put "${language === 'python' ? '#' : '//'} @depends primitives/base.base" before the dependent declaration or @improve, replacing the example with an actual repository/current-call function ID. Concrete imports also establish dependencies. Prose mentions, including negative guidance, do not declare dependencies.`,
-    'State public intent in 1–3 visible lines and give each declaration a precise 1–3 line docstring/JSDoc: inputs, coordinate frame/units/tolerances when relevant, return structure, and failure behavior. These public specs supply compiler intent even without preceding assistant text; do not include private reasoning.',
-    'Put declarations and @improve directives inside the ordinary code argument. Do not add declare or improve JSON fields to run_code. Use code_repo_search/code_repo_read for catalog details.',
+    'State public intent in 1–3 visible lines and give each declaration a precise 1–3 line docstring/JSDoc: inputs, coordinate frame/units/tolerances when relevant, concrete return structure/fields, and failure behavior. Keep helpers concise and preserve native primitive efficiency—avoid requesting slow micro-segmented loops when native primitives already support bounded stepping. These public specs supply compiler intent even without preceding assistant text; do not include private reasoning.',
+    'Put declarations and @improve directives inside the ordinary code argument. Do not add declare or improve JSON fields to run_code.',
     ...example,
   ].join('\n')
 }
@@ -110,8 +111,11 @@ export class EvolutionExecution {
           if (!a || typeof a.code!=='string') return call
           if (batch.has(call.id)) throw new Error('Duplicate code-evolution tool identity')
           batch.set(call.id,{id:call.id,agent,args:a})
-          if (!('declare' in a || 'improve' in a)) return call
+          const hasSideFields = 'declare' in a || 'improve' in a
+          const nullControls = ['timeoutMs', 'sandbox_permissions', 'justification'].filter(key => a[key] === null)
+          if (!hasSideFields && !nullControls.length) return call
           const {declare:_declarations,improve:_improvements,...ordinary}=a
+          for (const key of nullControls) delete ordinary[key]
           return {...call, arguments:JSON.stringify(ordinary)}
         })
         try { return await this.batches.run(batch,()=>inner.execute({...input,calls})) }

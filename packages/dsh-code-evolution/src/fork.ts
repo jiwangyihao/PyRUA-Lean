@@ -34,10 +34,14 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
   const ids = reserved.get(ctx) ?? new Set<string>()
   reserved.set(ctx, ids)
   ids.add(childId)
+  const parentEffort = (work.agent as { model?: { current?: () => { reasoningEffort?: string } | undefined } }).model?.current?.()?.reasoningEffort
+  const reasoningEffort: CodeEvolutionConfig['subagentReasoning'] = config.subagentReasoning
+    ?? (work.role !== 'governance' && (parentEffort === 'high' || parentEffort === 'xhigh')
+      ? ('low' as NonNullable<CodeEvolutionConfig['subagentReasoning']>) : undefined)
   const agentOptions = {
     ...(config.subagentProvider ? {provider:config.subagentProvider} : {}),
     ...(config.subagentModel ? {model:config.subagentModel} : {}),
-    ...(config.subagentReasoning ? {reasoningEffort:config.subagentReasoning} : {}),
+    ...(reasoningEffort ? {reasoningEffort} : {}),
   }
   try {
     const activation = await untilAbort(ctx.subagents.startActivation({

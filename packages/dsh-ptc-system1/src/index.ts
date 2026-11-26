@@ -65,7 +65,7 @@ export const Config: z<System1Config> = z.object({
     enabled: z.boolean().default(false),
     prewriteTimeoutMs: z.number().default(15_000),
     candidateWaitMs: z.number().default(2000),
-    evaluateTimeoutMs: z.number().default(5000),
+    evaluateTimeoutMs: z.number().default(12_000),
     maxCandidateChars: z.number().default(16_384),
     maxContextChars: z.number().default(32_768),
     maxChainedPrograms: z.number().default(1),
