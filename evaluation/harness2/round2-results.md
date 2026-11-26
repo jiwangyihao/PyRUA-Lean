@@ -43,8 +43,30 @@ On the frozen **controlled** TS pair, cold exposed child wait was **22,694 ms fu
 
 On the frozen controlled Python pair, full/cold executed one motion; streaming/cold, streaming/warm and full/warm ended in planner errors before motion. There is no measured Python wait reduction or controlled warm completion for those cells. The runtime regressions distinguish an unawaited coroutine, an exceptional await and a normal return. Planner regressions distinguish negative prose about a dependency from an actual dependency/import change. A typed new repair event is evidence for that attempt only, not proof of a historic unlogged cancellation cause.
 
+For the original `mechanism-py-streaming-cold-s0` fifth fork, the child logs do identify the cause: the gripper specification explicitly said not to call `bounded_steps`, but a prose name match treated that negation as a dependency. When the limits improvement arrived, the planner invalidated the already-dispatched gripper child (parent catalog seq 24/25/28). The original child ended `aborted` at seq 13; its replacement recorded the dependency change at seq 6 and ended `completed` at seq 15. This was not an actual helper import, a signature mismatch, or an abort of the fifth child. The new planner distinguishes public instructions from declared/observed dependencies.
+
 **Ten-call stream check.** The frozen run issued five TS and five Python requests in alternating order. Calls 1–5 were complete and valid; calls 6–10 ended in `transport_or_stream_error`. No measured malformed argument and no generated code executed. That is **5/10 valid, not 10/10**. The client requested no retries; this old wire does not establish provider-internal retry counts or a specific cause for the five failures. Schema equality alone cannot pass this gate. See [protocol and CLI](README.md#round-two-t2-stage-b-protocol).
+
+## Independent admission and transport follow-up
+
+[Follow-up receipts and hashes](round2-followup.json) bind two source revisions and the original fifth-fork logs. No natural episode or started admission attempt was replayed. TS full/cold's failure, and the subsequent independently preregistered warm attempt, are both in the denominator.
+
+**Admission and gateway interruption.** In the admission-only pair, TS reached an actual model verdict: `admit_candidate=0.50` is below `0.75`, so no candidate was dispatched. The independent bridge recorded two preceding TS actions, not two speculative executions. The local Bun gateway then exited with status 1 when cancellation of a different request errored an already-served HTTP response body. The Python attempt had no physical action. The 1,217 ms startup probe was an HTTP success but not a subsecond result or a live camera judgment. Neither the denial nor the interrupted attempt was retried.
+
+**Gateway repair.** A cancelled or failed reader now emits a bounded SSE error if a consumer remains, closes that response without `[DONE]`, and preserves the single-dispatch receipt. Loopback Bun regressions cover an upstream read failure, a cancelled request and an actual client disconnect followed by a healthy request. The corrected release passed 371 product, 31 gateway and 5 observer tests; project-root pytest reported 644 passed, 2 skipped, 27 subtests passed. Its startup probe returned HTTP 200 in 452 ms and the same gateway was healthy after the physical cohort.
+
+**Fresh stream batch:** 10/10 complete schema- and syntax-valid calls, five per language. Ten independent ledger joins, one upstream POST each, zero driver or native dispatch retries, zero blocked replay attempts in this batch, zero malformed arguments; no generated code executed. This is new evidence, not a revision of the frozen 5/10.
+
+| Corrected release, controlled | TS | Python |
+|---|---:|---:|
+| Cold child wait, full / streaming | unavailable / 13,592 ms | 19,099 / 12,721 ms |
+| Cold streaming children: completed / aborted | 5 / 0 | 4 / 4 |
+| Full / streaming warm unchanged-version completions | 0 / 4 | 4 / 4 |
+
+For Python the measured reduction was **6,378 ms (33.4%)** in this one pair. All four Python cells executed a motion; no malformed response or tool-call error was observed. In streaming/cold, the host recorded no handoff of the speculative flight: four child requests were cancelled, four completed, and no typed repair was recorded. The exact cancellation cause was not recorded; do not attribute it to the historic negated dependency, a changed final call ID or provider replay. The zero-excess-fork gate still failed.
+
+For TS, the gateway recorded one model POST and blocked an attempted replay on full/cold (`58bfdc32-a2b4-46e7-95f3-dd6d4424ca40`). The planner returned `PI_AI_ERROR`; that cell had no motion. Its warm counterpart then had to build rather than reuse its cold repository. Both TS streaming cells executed a motion, but this release has no valid TS cold wait comparison. Seven of eight host processes completed; zero of eight satisfied the simulator task. These are distinct endpoints.
 
 ## Decision for the benchmark
 
-The frozen and recovered results independently leave Stage B open: a real dispatched speculative candidate, complete per-role evidence, the controlled Python comparison, and a fully valid ten-call stream were not jointly demonstrated. Do not run the T3 formal ablation or infer efficacy from the old 0/18 set. Any new verification belongs to a new release and preregistration; retain every failure, never use a rejected response to move the robot, and keep the simulator verdict separate from mechanism success.
+Stage B remains incomplete. A live denial is not a dispatched speculative program; the newest controlled matrix still has excess forks and an incomplete TS full/stream pair. The ten-call wire check and Python warm-reuse gates did pass. Keep the T3 formal ablation closed: do not pool releases, rerun a denied action to obtain a favorable result, or infer task efficacy from these mechanism diagnostics.
