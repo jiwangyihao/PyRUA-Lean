@@ -1,0 +1,395 @@
+{
+  "schema": "pyrualean-direct-stereo-postrun-audit-v1",
+  "kind": "read-only retrospective, no model calls or simulator actions",
+  "cohort_report": {
+    "file": "direct-stereo-admission.json",
+    "sha256": "4900b1b1da62127755d3a65bf33ac91decbcb6e4bced853208cd5a78bf9cc974"
+  },
+  "target_root": "/var/tmp/pyrua-harness2-stereo.i2S5Tv2B",
+  "join": "episode + prewrite runId -> precedingCallId == native root_call_id; completed root tool result -> actual admission snapshot -> same recorded step; inferenceId -> verified outbound input",
+  "threshold_unchanged": 0.75,
+  "episodes": [
+    {
+      "seed": 14,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s14-ad9ea9e5-01-admission-reg-ts-s14",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s14/01-admission-reg-ts/episode/control/host-result.json",
+        "sha256": "040b5bd7e77d59bb1f7693fac8c9587b663e8f7e7354e05f23e934aad474508a"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 4,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-ae4fd7ca-5037-4da8-b48b-b91d6ab5a41b",
+          "candidate_sha256": "eb5c402aa8a104b2a8d5d12b83cf544e095545f2577d6dd16c24f76272947f18",
+          "previous_call_id": "call_8a339c12d27d4d76be4c4efbabdf2987|fc_0589b08c4bd976af016b07c96ec44087d0bfbb7371b9fc8086",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-21616212-39b7-4f40-bf43-bb3c592b8263",
+          "judge_input_sha256": "e2e62f7c5eed939ce2d0ef3eb4e2ff6c410062a2f758101e32662ffc358a59bd",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "success"
+          ],
+          "opening_m": 0.07988125216921643,
+          "eef_displacement_m": 5.030645204985255e-06,
+          "base_displacement_m": 1.4036231665807224e-07,
+          "native_action_end": "ops/adjudicated/admission-s14/bridge.jsonl:12"
+        }
+      ]
+    },
+    {
+      "seed": 14,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s14-ad9ea9e5-02-admission-reg-py-json-s14",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s14/02-admission-reg-py-json/episode/control/host-result.json",
+        "sha256": "a9002c213b9287acb0d7e5ec770f3e0e5212453b1a43b2362971bb8ddfcfe8d6"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 4,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-f41f6ffe-1365-44cc-8e6b-306ac26220fd",
+          "candidate_sha256": "228ddea79a7c8ebfc51a95aaddb3abc2f4e6fe1592b61ca12f462626551705f7",
+          "previous_call_id": "call_c0306f15a05f4095a6ba31d1cc259dd0|fc_03b949028bad696e016b07c9d1bb0887d0b4d11bed3b235607",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-591f6190-ac0d-47c2-a359-439c9d079bc5",
+          "judge_input_sha256": "91963c632fae5f065ad8f6910b84181b66b2c9fe8dde6ed26f6a98e561804a70",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "terminated"
+          ],
+          "opening_m": 0.07988125216921643,
+          "eef_displacement_m": 5.030645204985255e-06,
+          "base_displacement_m": 1.4036231665807224e-07,
+          "native_action_end": "ops/adjudicated/admission-s14/bridge.jsonl:39"
+        }
+      ]
+    },
+    {
+      "seed": 15,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s15-2f42ba4d-01-admission-reg-ts-s15",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s15/01-admission-reg-ts/episode/control/host-result.json",
+        "sha256": "124b507d5abb0a4e50bfa0620829f0b9d2b0e7269b55b69e521311e7f3fc4f1a"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 2,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-18992604-6ce5-4187-93d1-9be28ee21190",
+          "candidate_sha256": "d0ff4cd1ab9e8e8ea9a75d093cb2d12972651685a892248f4cd063c309ec226b",
+          "previous_call_id": "call_f038d3a1fc3d40cb935d374fc208d417|fc_02c18e99ed835a44016b07ca3eb1e887d0aafd58b7172afdd8",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-6f2d2ccf-4f85-4931-8e92-a1c243654dfe",
+          "judge_input_sha256": "cdd49f1f1b11373990863f5e0d3e2c4cef5b4514381a06b48764885d6a63aa2b",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "terminated",
+            "truncated"
+          ],
+          "opening_m": 0.0798890381957032,
+          "eef_displacement_m": 4.797776674045929e-06,
+          "base_displacement_m": 1.3990295101617067e-07,
+          "native_action_end": "ops/adjudicated/admission-s15/bridge.jsonl:12"
+        }
+      ]
+    },
+    {
+      "seed": 15,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s15-2f42ba4d-02-admission-reg-py-json-s15",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s15/02-admission-reg-py-json/episode/control/host-result.json",
+        "sha256": "6705f718a4079c2ef95e872abb636e94e4a0af87f1a1623023a62fec28f8918e"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 3,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 2,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-42504eed-87d2-411b-ad97-6525852f8b82",
+          "candidate_sha256": "49395c7cbfefa6951da6fdddb765c9e698f8227141c693155ba54de27f948f2c",
+          "previous_call_id": "call_75b460ff9cc64962abc0493e113ea02b|fc_02e36e827b4a5a44016b07ca88459087d09bcffba78cb15384",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-6125734c-1ad2-4d5f-b2fc-6871fff2af78",
+          "judge_input_sha256": "b42791f13a645ebf8ddeea0005ffc9e8bc335f22704d982401df3ac9a3efed22",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "step",
+            "terminated",
+            "truncated"
+          ],
+          "opening_m": 0.0798890381957032,
+          "eef_displacement_m": 4.797776674045929e-06,
+          "base_displacement_m": 1.3990295101617067e-07,
+          "native_action_end": "ops/adjudicated/admission-s15/bridge.jsonl:29"
+        },
+        {
+          "run_id": "s1-prefetch-c81f2b58-c7a5-45b8-b2ea-af6ad3afe703",
+          "candidate_sha256": "1fd7e6a16a7f3e88ce1a7b43e852b00d7eb4196dec7fcdc4cb8a3f25a4d9ff4a",
+          "previous_call_id": "call_60097871947c4379b66423d13da56015|fc_0f36d5ac1a3b8c00016b07caa0e6b487d0a2d2432c1ddc550c",
+          "predecessor_result_seq": 62,
+          "judge_request_seq": 66,
+          "admission_record_index": 68,
+          "inference_id": "s1-inference-2a982847-398f-4906-b1dc-0000dc838241",
+          "judge_input_sha256": "e50b9daa8b4119eb0440379b964497933219076709a31be211a5e21b22a4cf7f",
+          "step": 2,
+          "snapshot_program": 3,
+          "snapshot_sequence": 3,
+          "next_gripper": -1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "step",
+            "terminated",
+            "truncated"
+          ],
+          "opening_m": 0.000999547759526068,
+          "eef_displacement_m": 5.207545976559249e-06,
+          "base_displacement_m": 1.3990005707834276e-07,
+          "native_action_end": "ops/adjudicated/admission-s15/bridge.jsonl:34"
+        }
+      ]
+    },
+    {
+      "seed": 16,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s16-f79293b5-01-admission-reg-ts-s16",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s16/01-admission-reg-ts/episode/control/host-result.json",
+        "sha256": "21c65349d55a8b00e6291769bdbdbf0881386c39939692bd489f7a94c91db6bc"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 5,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "timeout": 2,
+        "no-candidate": 1
+      },
+      "candidates": []
+    },
+    {
+      "seed": 16,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s16-f79293b5-02-admission-reg-py-json-s16",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s16/02-admission-reg-py-json/episode/control/host-result.json",
+        "sha256": "43f0aa3ea05156587f11f280900307f85f83da27d0f3588c9037ca42a1ff53a7"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 4,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-f1ab0434-f2d2-4979-afe9-52ded0257a9f",
+          "candidate_sha256": "45df2ce9b9d0091263f53366944546deb36d3fb3ae983646bcd07236af0a9f1b",
+          "previous_call_id": "call_54671f07cba5462cb3fad3f028b7807c|fc_0bbebaeaf2a5d12e016b07cb61f60087d0b0b3336bcc11cfef",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-8134cd02-1e7b-4799-8e17-c21a6853d579",
+          "judge_input_sha256": "df944442276ddc46f7dea4c5e05082238d4c2e952b9d48cc0ea2b30779c251b7",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "step",
+            "terminated"
+          ],
+          "opening_m": 0.07988903817884752,
+          "eef_displacement_m": 6.172809121545819e-06,
+          "base_displacement_m": 1.3651148188770866e-07,
+          "native_action_end": "ops/adjudicated/admission-s16/bridge.jsonl:39"
+        }
+      ]
+    },
+    {
+      "seed": 17,
+      "variant": "reg-ts",
+      "episode": "stereo-admit-s17-4b46f408-01-admission-reg-ts-s17",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s17/01-admission-reg-ts/episode/control/host-result.json",
+        "sha256": "5575c5f3c209df84f7736478e2c20d1a445179cad490245cb7840bafaf950a34"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 3,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 2,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-93536854-c20a-4a6d-828d-a6fce2b06555",
+          "candidate_sha256": "376a9a455f4f0e86d76f1ec382a1880a4dc690368b94f4b944b2da483e38a105",
+          "previous_call_id": "call_5c0d92b25c0c4482b2fbf14341ffff29|fc_0c34b31f89d8c59d016b07cc02360887d080f3e3f880659fb1",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-1061d3f9-9af4-4c60-afac-b56b9b1def5a",
+          "judge_input_sha256": "6a0bba1b2798420811ceba7fe3bb607b24d3c697006b9d3220b39bdf715f5e5b",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "terminated",
+            "truncated"
+          ],
+          "opening_m": 0.07988903821676296,
+          "eef_displacement_m": 5.180735662916286e-06,
+          "base_displacement_m": 1.471778316057933e-07,
+          "native_action_end": "ops/adjudicated/admission-s17/bridge.jsonl:12"
+        },
+        {
+          "run_id": "s1-prefetch-2d62c0f0-f9f6-44e3-a047-8d01ab6d8a9d",
+          "candidate_sha256": "49c976623a1e2ca3bead492e15d30cc30217cc978bc1bb965a76f3ba2992db0f",
+          "previous_call_id": "call_47522b473bc9425f990da05dd3fd62f0|fc_013826d175042414016b07cc19749887d0b7dea4effcf3a685",
+          "predecessor_result_seq": 62,
+          "judge_request_seq": 66,
+          "admission_record_index": 68,
+          "inference_id": "s1-inference-6a9bea21-ad23-416b-9cbd-4c5331c3d8d1",
+          "judge_input_sha256": "a5a6fab0867348ebc55a4d6e955f5ed6f4750a3ecff4e2b8982a3ad97902733d",
+          "step": 2,
+          "snapshot_program": 3,
+          "snapshot_sequence": 3,
+          "next_gripper": -1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "step",
+            "success",
+            "terminated"
+          ],
+          "opening_m": 0.0009995629948568007,
+          "eef_displacement_m": 5.689289254266319e-06,
+          "base_displacement_m": 1.471743050789351e-07,
+          "native_action_end": "ops/adjudicated/admission-s17/bridge.jsonl:17"
+        }
+      ]
+    },
+    {
+      "seed": 17,
+      "variant": "reg-py-json",
+      "episode": "stereo-admit-s17-4b46f408-02-admission-reg-py-json-s17",
+      "host_result": {
+        "path": "payload/study/episodes/stereo-admit-s17/02-admission-reg-py-json/episode/control/host-result.json",
+        "sha256": "9b64b6ed72f1233b5977864724dc89480b3711770a35faf4acafa37d22caba75"
+      },
+      "read_only_programs_without_prewrite": 1,
+      "host_skip_decisions": 4,
+      "unexpected_host_skip_notices": 0,
+      "wait_outcomes": {
+        "candidate": 1,
+        "timeout": 1,
+        "no-candidate": 1
+      },
+      "candidates": [
+        {
+          "run_id": "s1-prefetch-b869eefa-d96f-42d3-96d6-5b2136751c7a",
+          "candidate_sha256": "9d114651f3008944c90455cea33d8a6fe4d7743590a599551623e53ffa48efdc",
+          "previous_call_id": "call_bcfc89d04415498da24fa6456d0da82d|fc_0e940e320492a9d1016b07cc7395c087d0891e916de44898f0",
+          "predecessor_result_seq": 36,
+          "judge_request_seq": 40,
+          "admission_record_index": 42,
+          "inference_id": "s1-inference-4b1b882d-43f1-4552-9418-94c76642c578",
+          "judge_input_sha256": "18470fbf3e4c8e29ffadc77327cc0a26d244500dd233ba9d9a9a29d358012bea",
+          "step": 1,
+          "snapshot_program": 2,
+          "snapshot_sequence": 2,
+          "next_gripper": 1.0,
+          "next_steps": 80,
+          "guard_fields_matching_native_result": [
+            "base_pos",
+            "eef_pos",
+            "gripper_opening",
+            "terminated",
+            "truncated"
+          ],
+          "opening_m": 0.07988903821676296,
+          "eef_displacement_m": 5.180735662916286e-06,
+          "base_displacement_m": 1.471778316057933e-07,
+          "native_action_end": "ops/adjudicated/admission-s17/bridge.jsonl:39"
+        }
+      ]
+    }
+  ],
+  "limits": "Checks the literal next set_gripper arguments, state fields read by the written guards, predecessor timing and measured opening/pose only. Does not execute code, certify clearance, explain the judge or predict a grant."
+}
