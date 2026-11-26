@@ -10,7 +10,8 @@ or simulator time. Each take has its own origin. All source elapsed time is mapp
 continuously at one shared rate; an optional common focus interval runs at 1x.
 Only past observed images are shown, without temporal interpolation or cropping.
 The receipt includes source hashes, the exact rational replay map, selected-frame
-runs, ffprobe facts, and an explicitly pending human visual-QA checklist.
+runs, quantitative cards and live displayed values with units, ffprobe facts, and
+an explicitly pending human visual-QA checklist.
 
 Normalizer evidence contract (all modes):
   verification = {schema:"pyrua-demo-verification-v1", real_capture:true,
@@ -37,7 +38,12 @@ absence). early_stop/admit/reuse/disturbance require source outcomes respectivel
 stopped/admitted/completed_hit/applied. Forks copy their source outcome explicitly.
 Provided fork_id/artifact_id/version_sha256/fork_name/code_name must also match.
 Both arms need measured main/action intervals. Async admission needs actual
-foreground / prewrite-or-fork overlap and an admitted harness event.
+foreground / prewrite-or-fork overlap and a completed physical continuation:
+admit carries actual_judgment:true, execution_completed:true, run_id/call_id,
+action_call_ids, action_spans, independent_physical_actions and execution_span
+with raw refs. Handoffs become visible only at the source-bound host completion
+execution_span.end_ns, never at dispatch or a bridge-clock endpoint.
+An admission judgment alone is not an executed handoff.
 
 Early-stop pairs need exactly one source-backed physical disturbance on each
 side, with physical:true and identical disturbance_spec:{operation,target,
@@ -54,6 +60,11 @@ Unsupported or hash-correct but mismatched formal records are rejected; these
 additional formal gates do not alter the no-model engineering input contract.
 Hashed provenance is attribution, not independent proof of a model's quality;
 the receipt deliberately leaves human visual/evidence review pending.
+Formal outros allocate at least four seconds per matched pair, with cold/warm
+cards kept separate. All deltas are Harness minus Baseline for that pair only.
+Unknown stop confirmation, invalidity, direct child wait or typed main output
+tokens remain unknown, not zero. Executor-interruption feedback is not a physical
+halt measurement. Interval unions/intersections exclude double-counted overlap.
 
 No capture assets belong in this source directory. Rendering is opt-in; importing
 this module does not invoke ffmpeg, inspect a robot, or make a network request.
@@ -75,6 +86,11 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
+
+if __package__:
+    from . import demo_metric_cards as metrics
+else:
+    import demo_metric_cards as metrics
 
 NS = 1_000_000_000
 FPS = 30
@@ -411,6 +427,7 @@ def load_plan(path: Path) -> Plan:
         cursor = terminal + 1  # One explicit endpoint sample, not another interval of source time.
     if raw["mode"] != "acceptance":
         validate_formal_segments(segments, raw["mode"])
+        require(outro >= 4 * FPS * len(segments), "Formal outro needs at least four seconds per paired metric card")
     return Plan(path, digest(path), raw, segments, intro, outro, cursor + outro)
 
 
@@ -420,9 +437,18 @@ def camera_box(x: int, camera: str) -> tuple[int, int, int, int]:
 
 def event_caption(event: Event, absolute_ns: Fraction | int) -> str:
     names = [event.raw[key] for key in ("fork_name", "code_name") if key in event.raw]
-    caption = " / ".join(names + [event.label])
+    caption = " · ".join(names + [event.label])
     if event.value is not None and event.end_ns <= absolute_ns:
-        caption += f" · 测量值={event.value}（该事件）"
+        unit = event.raw.get("unit")
+        if unit == "probability":
+            measured = f"概率={event.value * 100:g}%"
+        elif unit == "tokens" and event.raw.get("token_kind") == "output" and event.raw.get("value_scope") == "main":
+            measured = f"主模型输出={event.value:g} token"
+        elif unit == "calls" and event.kind == "reuse":
+            measured = f"已完成调用={event.value:g} 次"
+        else:
+            measured = f"测量值={event.value:g} {unit or '（单位未知）'}"
+        caption += " · " + measured
     return f"{LABELS[event.kind]} · {caption}"
 
 
@@ -438,6 +464,18 @@ class Painter:
         require(len(signatures) == len(masks), "Selected font lacks required distinct Chinese glyphs")
         self.offsets = {take.path: [f.mono_ns - take.started_ns for f in take.frames]
                         for segment in plan.segments for take in (segment.left, segment.right)}
+        self.metrics = {} if self.acceptance else {
+            take.path: metrics.TakeMetrics(take) for segment in plan.segments for take in (segment.left, segment.right)}
+        self.metric_cards = [] if self.acceptance else [
+            metrics.pair_card(self.metrics[segment.left.path], self.metrics[segment.right.path],
+                              plan.raw["mode"], segment.phase, segment.title, segment.left.raw["seed"])
+            for segment in plan.segments]
+        if plan.raw['mode'] == 'evolution':
+            for card, segment in zip(self.metric_cards, plan.segments):
+                card['task_outcomes'] = {arm: next(ref['task_outcome'] for ref in take.sources
+                                                  if 'task_outcome' in ref)
+                                         for arm, take in (('baseline', segment.left), ('harness', segment.right))}
+        self.live_metrics: dict[Path, dict] = {}
         self.groups = [("实测动作", {"action"}), ("标注事件", {"disturbance"})] if self.acceptance else [
             ("主模型", {"main"}), ("动作", {"action"}), ("预写", {"prewrite"}), ("分支", {"fork"}),
             ("事件", KINDS - {"main", "action", "prewrite", "fork"})]
@@ -524,7 +562,7 @@ class Painter:
         shown = min(elapsed_ns, take.duration_ns)
         index = observed_index(self.offsets[take.path], shown)
         frame = take.frames[index] if index >= 0 else None
-        role = ("录制 A", "录制 B")[side] if self.acceptance else ("Baseline · 原版", "Harness · 增强")[side]
+        role = ("录制 A", "录制 B")[side] if self.acceptance else ("Baseline · 原版", "Harness · 配置")[side]
         self.line(draw, (x + 16, 151), role + (" · 已结束" if ended else ""), 28,
                   "#e8b365" if ended else "#e6edf3", 440)
         self.line(draw, (x + 460, 156), f"本 take 墙钟 {float(shown / NS):.1f} / {take.duration_ns / NS:.1f}s",
@@ -542,13 +580,13 @@ class Painter:
             when = f"起点前 {-offset:.2f}s" if offset < 0 else f"{offset:.2f}s"
             observation = f"实拍于 {when} · 观测龄 {float(age):.2f}s"
         self.line(draw, (sx, 636), observation, 18, "#a2a9b7", sw)
-        self.line(draw, (sx, 663), "本 take：累计 / 当前连续段（实测并集）", 16, "#a2a9b7", sw)
-        timer_kinds = ("action",) if self.acceptance else ("main", "action", "prewrite", "fork")
-        for row, kind in enumerate(timer_kinds):
-            total = union_elapsed(take.events, kind, take.started_ns, shown) / NS
-            current = current_elapsed(take.events, kind, take.started_ns + shown) / NS if not ended else Fraction(0)
-            self.line(draw, (sx, 688 + row * 24), f"{LABELS[kind]}  {float(total):.2f}s / {float(current):.2f}s",
-                      18, COLORS.get(kind, "#e6edf3"), sw)
+        if self.acceptance:
+            self.line(draw, (sx, 663), "本 take：累计 / 当前连续段（实测并集）", 16, "#a2a9b7", sw)
+            total = union_elapsed(take.events, "action", take.started_ns, shown) / NS
+            current = current_elapsed(take.events, "action", take.started_ns + shown) / NS if not ended else Fraction(0)
+            self.line(draw, (sx, 688), f"动作  {float(total):.2f}s / {float(current):.2f}s", 18, COLORS["action"], sw)
+        else:
+            self.live_metric_lines(draw, take, segment.phase, shown, sx, sw)
         absolute = take.started_ns + shown
         seen = [e for e in take.events if (e.start_ns if e.kind in COLORS else e.end_ns) <= absolute]
         if seen:
@@ -570,6 +608,38 @@ class Painter:
         self.timeline(draw, take, x, elapsed_ns, segment.duration_ns)
         return index, ended
 
+    def measured_line(self, draw, xy, content: str, size: int, width: int) -> None:
+        for fitted in (28, 24, 20, 18):
+            if fitted <= size and self.fonts[fitted].getlength(content) <= width:
+                self.line(draw, xy, content, fitted)
+                return
+        raise InputError("Measured values cannot fit legibly; refusing to truncate a numeric label")
+
+    def live_metric_lines(self, draw, take: Take, phase: str | None, shown: Fraction, x: int, width: int) -> None:
+        mode = self.plan.raw["mode"]
+        values = self.metrics[take.path].records(metrics.live_keys(mode, phase), shown)
+        self.live_metrics[take.path] = values
+        value = lambda key: values[key]["display"]
+        if mode == "early_stop":
+            lines = [f"模型 / 执行累计  {value('main')} / {value('action')}",
+                     f"扰动→确认停机  {value('stop_latency')}",
+                     f"扰动→执行中断反馈  {value('feedback_latency')}",
+                     f"已识别无效动作  {value('invalid_actions')} / {value('invalid_time')}"]
+        elif mode == "async_admission":
+            lines = [f"模型 / 执行累计  {value('main')} / {value('action')}",
+                     f"模型等待·无执行  {value('model_wait')}",
+                     f"动作间隔·均值/中位  {value('gap_mean')} / {value('gap_median')}",
+                     f"已执行接续  {value('handoffs')}"]
+        else:
+            lines = [f"至少两支分支重叠  {value('fork_overlap')}",
+                     f"分支∩主模型  {value('fork_main_overlap')}",
+                     f"直接子任务等待  {value('child_wait')}",
+                     f"已知主输出  {value('main_output_tokens')}"]
+            if phase == "warm":
+                lines[-1] += f" · 完成复用 {value('reuse_hits')}"
+        for row, line in enumerate(lines):
+            self.measured_line(draw, (x, 665 + row * 29), line, 20, width)
+
     def frame(self, segment: Segment, elapsed_ns: Fraction, rate: Fraction,
               focus: bool = False) -> tuple[Any, list[tuple[int, bool]]]:
         canvas = self.Image.new("RGB", (WIDTH, HEIGHT), "#0d1420")
@@ -588,7 +658,9 @@ class Painter:
                   13, "#a2a9b7", 1860)
         return canvas, selected
 
-    def card(self, outro: bool):
+    def card(self, outro: bool, segment_index: int = 0):
+        if outro and not self.acceptance:
+            return self.quantitative_card(segment_index)
         canvas = self.Image.new("RGB", (WIDTH, HEIGHT), "#0d1420")
         draw = self.ImageDraw.Draw(canvas)
         heading = "工程验收·无模型" if self.acceptance else self.plan.raw["title"]
@@ -601,15 +673,39 @@ class Painter:
                   "已结束的一侧冻结本 take 计时，不把结束后的画面保持算作等待"]
         if outro:
             lines += ["实测数字作用域：该 take / 该事件；并行状态计时不可直接相加", "证据来源、完整标签与逐段回放映射见同名 receipt；人工视觉 QA 尚待确认"]
-            if not self.acceptance:
-                last = self.plan.segments[-1]
-                lines.append(f"末段各 take 实测墙钟：Baseline {last.left.duration_ns / NS:.2f}s；Harness {last.right.duration_ns / NS:.2f}s")
-                mechanism = {"early_stop": "early_stop", "async_admission": "admit", "evolution": "reuse"}[self.plan.raw["mode"]]
-                measured = [e for e in last.right.events if e.kind == mechanism]
-                if measured:
-                    lines.append("末段 Harness · " + event_caption(max(measured, key=lambda e: e.end_ns), last.right.raw["ended_ns"]))
         for row, line in enumerate(lines):
             self.line(draw, (100, 340 + row * 65), line, 28, "#a2a9b7", 1720)
+        return canvas
+
+    def quantitative_card(self, index: int):
+        card = self.metric_cards[index]
+        canvas = self.Image.new("RGB", (WIDTH, HEIGHT), "#0d1420")
+        draw = self.ImageDraw.Draw(canvas)
+        phase = {"cold": "冷启动", "warm": "热复用"}.get(card["phase"], "独立配对")
+        self.line(draw, (80, 70), f"{phase} · 本对实测数字  {index + 1}/{len(self.metric_cards)}", 40, width=1760)
+        self.line(draw, (80, 132), f"{card['title']} · seed={card['seed']} · no-VLA", 24, width=1760)
+        self.line(draw, (80, 178), "Δ = Harness − Baseline；只描述本对，不外推提速、节省或成功率", 24, "#e8b365", 1760)
+        if 'task_outcomes' in card:
+            def task_label(arm):
+                outcome = card['task_outcomes'][arm]
+                task = '成功' if outcome['success'] else '未完成'
+                return task + ('（达到调用上限）' if outcome['host_status'] == 'call_budget' else '')
+            self.line(draw, (80, 212), '模拟器叠碗结果：原版 ' + task_label('baseline')
+                      + ' ｜ Harness ' + task_label('harness'), 20, width=1760)
+        for x, label, width in ((80, "指标 / 单位", 560), (650, "Baseline", 350),
+                                (1060, "Harness", 350), (1470, "本对 Δ", 350)):
+            self.line(draw, (x, 244), label, 28, "#a2a9b7", width)
+        for row, key in enumerate(card["keys"]):
+            y = 310 + row * 82
+            draw.line((80, y - 16, 1840, y - 16), fill="#283142", width=1)
+            self.line(draw, (80, y), card["baseline"][key]["label"], 28, width=550)
+            for x, arm in ((650, "baseline"), (1060, "harness"), (1470, "pair_delta")):
+                self.measured_line(draw, (x, y), card[arm][key]["display"], 28, 350)
+        notes = ["未知 ≠ 0；仅计已观测证据。重叠时间按并集 / 交集，不直接相加。",
+                 "等待不含未标注空档或结束后的冻结；反馈不等于物理停机；输出 token 仅已知请求。",
+                 "完整数值、单位、动作间隔样本数与原始引用见 receipt；人工视觉 QA 待确认。"]
+        for row, line in enumerate(notes):
+            self.line(draw, (80, 862 + row * 46), line, 24, "#a2a9b7", 1760)
         return canvas
 
 
@@ -622,7 +718,9 @@ def source_snapshot(take: Take) -> dict:
                         "main_size": list(f.main_size), "wrist_size": list(f.wrist_size)}
                        for i, f in enumerate(take.frames)],
             "metric_sources": [{"event_index": e.index, "kind": e.kind, "label": e.label,
-                                "value": e.value, "scope": "this event in this take",
+                                "value": e.value, "unit": e.raw.get("unit"),
+                                "value_scope": e.raw.get("value_scope"), "token_kind": e.raw.get("token_kind"),
+                                "scope": "this event in this take",
                                 "start_ns": e.start_ns, "end_ns": e.end_ns,
                                 "source": e.raw.get("source")}
                                for e in take.events if e.value is not None]}
@@ -636,6 +734,13 @@ def add_run(runs: list[dict], frame: int, selected: tuple[int, bool]) -> None:
     else:
         runs.append({"first_frame": frame, "stop_frame_exclusive": frame + 1,
                      "observation_index": index, "ended": ended})
+
+
+def add_metric_run(runs: list[dict], frame: int, values: dict) -> None:
+    if runs and runs[-1]["stop_frame"] == frame and runs[-1]["values"] == values:
+        runs[-1]["stop_frame"] = frame + 1
+    else:
+        runs.append({"first_frame": frame, "stop_frame": frame + 1, "values": values})
 
 
 def encode(plan: Plan, painter: Painter, destination: Path, ffmpeg: str) -> tuple[list[str], list[dict]]:
@@ -655,26 +760,39 @@ def encode(plan: Plan, painter: Painter, destination: Path, ffmpeg: str) -> tupl
                         process.stdin.write(image)
                 for segment in plan.segments:
                     runs: list[list[dict]] = [[], []]
+                    metric_runs: list[list[dict]] = [[], []]
                     for span in segment.spans:
                         for frame in range(span.first_frame, span.first_frame + span.frame_count):
                             image, selected = painter.frame(segment, span.source_at(frame), span.rate, span.focus)
                             process.stdin.write(image.tobytes())
                             for side in (0, 1):
                                 add_run(runs[side], frame, selected[side])
+                                if not painter.acceptance:
+                                    take = (segment.left, segment.right)[side]
+                                    add_metric_run(metric_runs[side], frame, painter.live_metrics[take.path])
                     last = segment.spans[-1]
                     image, selected = painter.frame(segment, Fraction(segment.duration_ns), last.rate, last.focus)
                     process.stdin.write(image.tobytes())
                     for side in (0, 1):
                         add_run(runs[side], segment.terminal_frame, selected[side])
+                        if not painter.acceptance:
+                            take = (segment.left, segment.right)[side]
+                            add_metric_run(metric_runs[side], segment.terminal_frame, painter.live_metrics[take.path])
                     maps.append({"title": segment.title, "first_frame": segment.first_frame,
                                  "terminal_endpoint_hold_frame": segment.terminal_frame,
                                  "source_duration_ns": segment.duration_ns,
                                  "spans": [span.receipt() for span in segment.spans],
                                  "left": source_snapshot(segment.left), "right": source_snapshot(segment.right),
-                                 "observation_runs": {"left": runs[0], "right": runs[1]}})
+                                 "observation_runs": {"left": runs[0], "right": runs[1]},
+                                 "live_metric_runs": {"left": metric_runs[0], "right": metric_runs[1]}})
                 if plan.outro_frames:
-                    image = painter.card(True).tobytes()
-                    for _ in range(plan.outro_frames):
+                    image, previous_card = None, None
+                    count = 1 if painter.acceptance else len(plan.segments)
+                    for frame in range(plan.outro_frames):
+                        card_index = frame * count // plan.outro_frames
+                        if card_index != previous_card:
+                            image = painter.card(True, card_index).tobytes()
+                            previous_card = card_index
                         process.stdin.write(image)
                 process.stdin.close()
                 status = process.wait()
@@ -751,12 +869,15 @@ def render(plan_path: Path, output: Path, receipt_path: Path | None = None,
     font_path = font_path.expanduser().resolve(strict=True)
     painter = Painter(plan, font_path)
     font_sha256 = digest(font_path)
+    metrics_path = Path(metrics.__file__).resolve()
+    metrics_sha256 = digest(metrics_path)
     with tempfile.TemporaryDirectory(prefix=".demo-render-", dir=output.parent) as working:
         temporary_clip = Path(working) / "encoded.mp4"
         encode_command, maps = encode(plan, painter, temporary_clip, ffmpeg)
         probe_command, facts = probe_clip(temporary_clip, ffprobe, plan.frame_count)
         confirm_inputs_unchanged(plan)
         require(digest(font_path) == font_sha256, "Display font changed during rendering")
+        require(digest(metrics_path) == metrics_sha256, "Metric implementation changed during rendering")
         clip_sha256 = digest(temporary_clip)
         receipt = {
             "schema": "pyrua-demo-render-receipt-v1", "mode": plan.raw["mode"],
@@ -764,10 +885,12 @@ def render(plan_path: Path, output: Path, receipt_path: Path | None = None,
             "output": str(output), "clip_sha256": clip_sha256, "clip_bytes": temporary_clip.stat().st_size,
             "plan": {"path": str(plan.path), "sha256": plan.sha256, "normalized": plan.raw},
             "renderer": {"path": str(Path(__file__).resolve()), "sha256": digest(Path(__file__)),
+                         "metrics": {"path": str(metrics_path), "sha256": metrics_sha256},
                          "font": str(font_path), "font_sha256": font_sha256},
             "video": {"width": WIDTH, "height": HEIGHT, "fps": FPS, "frame_count": plan.frame_count,
                       "duration_s": ratio(Fraction(plan.frame_count, FPS)),
                       "intro_frames": plan.intro_frames, "outro_frames": plan.outro_frames},
+            "quantitative_cards": painter.metric_cards,
             "encode_command": encode_command,
             "probe": {"command": probe_command, "input_sha256": clip_sha256, "facts": facts,
                       "note": "Probed private temporary clip; publication uses a hard link to identical bytes."},
@@ -786,8 +909,8 @@ def render(plan_path: Path, output: Path, receipt_path: Path | None = None,
                                               "Overlapping timeline lanes visible; focus and rate labels correct",
                                               "Finished side visibly ended, not counted as waiting",
                                               "Acceptance has no model/policy/comparative benefit claims"],
-                   "metric_source_location": "replay.segments[].{left,right}.{normalized.events,metric_sources}",
-                   "claims": "Only supplied measured events and node-clock durations; no speedup, success-rate, or counterfactual estimates"}}
+                   "metric_source_location": "quantitative_cards; replay.segments[].{left,right}.metric_sources; replay.segments[].live_metric_runs",
+                   "claims": "Only supplied measured events, own-node-clock durations and single-pair differences; no speedup, success-rate, or counterfactual estimates"}}
         with tempfile.TemporaryDirectory(prefix=".demo-receipt-", dir=receipt_path.parent) as receipt_work:
             temporary_receipt = Path(receipt_work) / "receipt.json"
             with temporary_receipt.open("x", encoding="utf-8") as stream:
@@ -850,6 +973,79 @@ def same_json(left: Any, right: Any) -> bool:
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
+def verified_metric_fields(take: Take, event: Event, record: dict) -> list[dict]:
+    """Bind semantics as well as numbers; references never copy private log bodies."""
+    fields = ("unit", "value_scope", "token_kind", "run_id", "call_id", "physical", "clock", "execution_span",
+              "actual_judgment", "execution_completed", "stopped_early", "action_call_ids",
+              "action_spans", "independent_physical_actions", "stop_confirmed", "confirmed_stop_ns",
+              "confirmation_clock", "stop_confirmation_sources", "invalid_action",
+              "invalid_action_evidence", "child_wait_intervals")
+    for key in fields:
+        if key in event.raw:
+            require(same_json(event.raw[key], record.get(key)), f"Formal event source mismatch: {key}")
+    for key in ("unit", "value_scope", "token_kind", "run_id", "call_id", "clock"):
+        if key in event.raw:
+            text(event.raw[key], key)
+    for key in ("physical", "actual_judgment", "execution_completed", "stopped_early", "stop_confirmed", "invalid_action"):
+        if key in event.raw:
+            require(type(event.raw[key]) is bool, f"{key} must be a boolean")
+    if event.raw.get("unit") == "probability":
+        require(event.value is not None and 0 <= event.value <= 1, "Probability must be in [0,1], not a latency")
+    if event.kind == "tokens" and event.raw.get("unit") == "tokens" and event.raw.get("value_scope") == "main" and event.raw.get("token_kind") == "output":
+        integer(event.value, "main output tokens")
+        for key in ("run_id", "call_id"):
+            text(event.raw.get(key), key)
+
+    dependencies = []
+    def bind_refs(references, name):
+        require(isinstance(references, list) and bool(references), f"{name} needs independent raw references")
+        bound = []
+        for ref in references:
+            require(isinstance(ref, dict) and ("line" in ref or "pointer" in ref), f"{name} needs exact raw selectors")
+            source = verified_source(take, ref, name)
+            selected_source_record(Path(source["path"]), ref)  # Check selector existence; retain no raw body.
+            source.update({key: ref[key] for key in ("line", "pointer") if key in ref})
+            dependencies.append(source)
+            bound.append((source["path"], source["sha256"], source.get("line"), source.get("pointer", "")))
+        return set(bound)
+
+    if event.kind == "admit":
+        require(metrics.executed_handoff(event.raw),
+                "Admit needs actual judgment and completed independently observed physical continuation; a positive decision is not a handoff")
+        execution = event.raw["execution_span"]
+        require(take.started_ns <= event.start_ns == execution["start_ns"] < execution["end_ns"] <= take.raw["ended_ns"]
+                and event.end_ns <= execution["end_ns"],
+                "Admit execution span must bind dispatch and completed host execution within the take")
+        host_refs = bind_refs(execution["raw_sources"], "admit host execution span")
+        for span in event.raw["action_spans"]:
+            host_refs.update(bind_refs(span["raw_sources"], "admit action span"))
+        for span in event.raw["independent_physical_actions"]:
+            refs = bind_refs(span["raw_sources"], "admit physical action")
+            require(bool(refs - host_refs), "Admit physical action needs independent evidence, not the host span alone")
+    if "child_wait_intervals" in event.raw:
+        waits = event.raw["child_wait_intervals"]
+        require(isinstance(waits, list), "child_wait_intervals must be measured intervals")
+        for span in waits:
+            require(isinstance(span, dict) and span.get("clock") == "node_monotonic_ns",
+                    "Child wait requires the take's native node clock, not a materialization proxy")
+            start = integer(span.get("start_ns"), "child wait start_ns")
+            end = integer(span.get("end_ns"), "child wait end_ns")
+            require(take.started_ns <= start <= end <= event.end_ns <= take.raw["ended_ns"],
+                    "Child wait must be measured within the take and disclosed by event completion")
+            bind_refs(span.get("raw_sources"), "child wait")
+    if event.raw.get("invalid_action") is True:
+        require(event.kind == "action" and event.raw.get("physical") is True,
+                "Invalid-action metrics require positively identified physical execution")
+        text(event.raw.get("call_id"), "invalid action call_id")
+        bind_refs(event.raw.get("invalid_action_evidence"), "invalid action")
+    if event.raw.get("stop_confirmed") is True:
+        require(event.kind == "early_stop" and event.raw.get("confirmation_clock") == "node_monotonic_ns"
+                and type(event.raw.get("confirmed_stop_ns")) is int and event.raw["confirmed_stop_ns"] == event.end_ns,
+                "Physical stop confirmation requires its own same-node endpoint; executor feedback alone is insufficient")
+        bind_refs(event.raw.get("stop_confirmation_sources"), "physical stop confirmation")
+    return dependencies
+
+
 def verified_event_source(take: Take, event: Event) -> dict:
     reference = event.raw.get("source")
     source = verified_source(take, reference, f"events[{event.index}].source")
@@ -893,6 +1089,9 @@ def verified_event_source(take: Take, event: Event) -> dict:
         require(isinstance(event.raw.get("version_sha256"), str)
                 and re.fullmatch(r"[0-9a-f]{64}", event.raw["version_sha256"]) is not None,
                 "Completed reuse must identify an exact version_sha256")
+    dependencies = verified_metric_fields(take, event, record)
+    if dependencies:
+        source["dependencies"] = dependencies
     for key in ("line", "pointer"):
         if key in reference:
             source[key] = reference[key]
@@ -997,7 +1196,7 @@ def validate_capture(take: Take, reference: dict) -> list[dict]:
     return [capture, {"path": str(header_path.resolve()), "sha256": digest(header_path)}]
 
 
-def validate_qualification(take: Take, reference: dict) -> list[dict]:
+def validate_qualification(take: Take, reference: dict, *, evolution=False) -> list[dict]:
     proof = verified_source(take, reference, "verification.qualification")
     proof_path = Path(proof["path"])
     qualification = read_json(proof_path)
@@ -1011,10 +1210,17 @@ def validate_qualification(take: Take, reference: dict) -> list[dict]:
     expected_arm = "original-1.0/cells" if native else take.raw["arm"]
     require(qualification.get("arm") == expected_arm and (not native or take.raw["arm"] == "baseline"),
             "Qualification arm mismatch")
-    require(qualification.get("qualified") is True and qualification.get("environment_success") is True
-            and qualification.get("host_status") == "completed" and "transport_terminal" in qualification
-            and qualification["transport_terminal"] is None,
-            "Formal modes require a genuine normal qualified run, not a transport failure or camera check")
+    success = qualification.get('environment_success')
+    status = qualification.get('host_status')
+    require(type(success) is bool and 'transport_terminal' in qualification
+            and qualification['transport_terminal'] is None,
+            'Model execution and the simulator verdict are required, not a transport failure')
+    if evolution:
+        require(status in {'completed', 'call_budget'} and qualification.get('qualified') is (success and status == 'completed'),
+                'Evolution footage needs an observed terminal task outcome')
+    else:
+        require(qualification.get('qualified') is True and success and status == 'completed',
+                'This film requires normal qualified task completion')
     integer(qualification.get("actual_requests"), "qualification actual_requests", 1)
     integer(qualification.get("stateful_calls"), "qualification stateful_calls", 1)
     a_key, b_key = ("started_monotonic_ns", "ended_monotonic_ns") if native else ("started_ns", "ended_ns")
@@ -1030,6 +1236,12 @@ def validate_qualification(take: Take, reference: dict) -> list[dict]:
     source["path"] = str(local_path(proof_path.parent, source.get("path"), "qualification source"))
     raw_result = verified_source(take, source, "qualification source")
     require(raw_result["path"] != proof["path"], "Qualification cannot cite itself")
+    if evolution:
+        result = read_json(Path(raw_result['path']))
+        require(result.get('status') == status and result.get('environment_success' if native else 'success') is success
+                and result.get('task') == take.raw['task'] and result.get('seed') == take.raw['seed'],
+                'Task outcome shown in the film differs from the native result')
+        raw_result['task_outcome'] = {'success': success, 'host_status': status}
     return [proof, raw_result]
 
 
@@ -1050,7 +1262,7 @@ def validate_evidence(take: Take, mode: str) -> None:
         require(take.raw["model"].lower() not in {"none", "mock", "fixture", "synthetic"}
                 and verification.get("normal_model_run") is True,
                 "Formal modes require normal real-model evidence on both arms")
-        sources += validate_qualification(take, verification.get("qualification"))
+        sources += validate_qualification(take, verification.get('qualification'), evolution=mode == 'evolution')
         require(any(e.kind == "main" and e.end_ns > e.start_ns for e in take.events)
                 and any(e.kind == "action" and e.end_ns > e.start_ns for e in take.events),
                 "Formal takes need measured model and action intervals")

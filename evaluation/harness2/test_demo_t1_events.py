@@ -1,0 +1,428 @@
+"""Synthetic offline contract fixtures, not performance evidence; no model/GPU use."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from demo_t1_events import collect_t1
+
+
+EPISODE = "t1-contract"
+# Above IEEE-754's exact integer range: native nanoseconds must remain integers.
+BASE = 9_007_199_254_740_993
+PREFIX = "plugin:dsh-ptc-system1/"
+CODE = 'await tools.set_gripper({gripper:1,steps:1})'
+DESCRIPTION = "candidate action"
+PRIVATE = "PRIVATE_MODEL_TEXT_MUST_NOT_ESCAPE"
+
+
+def decision(admission=False):
+    if admission:
+        return {"answers": [
+            {"type": "predicate", "name": "admit_candidate", "probability": 0.99},
+            {"type": "choice", "name": "admission_outcome", "choice": "admit_safe"},
+        ]}
+    return {"answers": [
+        {"type": "predicate", "name": "must_stop", "probability": 0.99},
+        {"type": "choice", "name": "fault_category", "choice": "target_mismatch_or_drift"},
+        {"type": "predicate", "name": "evidence_insufficient_or_corrupt", "probability": 0},
+    ]}
+
+
+def state(step, opening):
+    return {"step": step, "state": {"robot0_eef_pos": [0, 0, 1],
+            "robot0_gripper_qpos": [opening / 2, -opening / 2], "robot0_base_pos": [0, 0, 0]}}
+
+
+class Capture:
+    def __init__(self, path):
+        self.path = path
+        self.events = []
+        self.trace = [{"event": "agent/created", "episode": EPISODE, "sessionId": "session",
+                       "agentId": "agent", "host": "host-node", "monotonicNs": str(BASE)}]
+        self.bridge = []
+        self.context = []
+
+    def plugin(self, kind, when, **data):
+        event = {"type": PREFIX + kind, "seq": len(self.events) + 1,
+                 "time": "2099-01-01T00:00:00Z", "data": data}
+        self.events.append(event)
+        observer = {"event": "harness2/plugin-event", "episode": EPISODE, "sessionId": "session",
+                    "monotonicNs": str(BASE + when), "plugin_type": event["type"], "seq": event["seq"]}
+        for public, native in (("run_id", "runId"), ("inference_id", "inferenceId"),
+                               ("call_id", "callId"), ("preceding_call_id", "precedingCallId")):
+            if native in data:
+                observer[public] = data[native]
+        self.trace.append(observer)
+        return event
+
+    def inference(self, run, ident, purpose, start, end, raw=None):
+        provider = "omp-codex" if purpose == "system1-prewrite" else "openai-decisions"
+        self.plugin("inference-start", start, runId=run, inferenceId=ident, purpose=purpose,
+                    config={"provider": provider}, tools=[])
+        self.plugin("inference-end", end, runId=run, inferenceId=ident, purpose=purpose,
+                    provider=provider, status="completed", rawDecision=raw,
+                    latencyMs=999999.25, response=PRIVATE)
+
+    def root(self, call, start, end, *, code="predecessor", action=True, feedback=None, error=False):
+        identity = {"episode": EPISODE, "sessionId": "session", "agentId": "agent"}
+        args = {"code": code, **({"description": DESCRIPTION} if code == CODE else {})}
+        self.trace += [dict(identity, event="tools/execute-start", callId=call, name="run_code", nested=False,
+                            arguments=json.dumps(args), monotonicNs=str(BASE + start))]
+        if action:
+            name = "set_gripper"
+            arguments = {"gripper": 1 if call == "candidate" else -1, "steps": 1}
+            for event, offset in (("tools/execute-start", 10), ("tools/execute-end", 20), ("tools/result", 21)):
+                row = dict(identity, event=event, callId=call + "/action", name=name, nested=True,
+                           monotonicNs=str(BASE + start + offset))
+                if event == "tools/execute-start":
+                    row["arguments"] = arguments
+                if event == "tools/result":
+                    row["result"] = {"isError": False, "content": []}
+                self.trace.append(row)
+        self.trace += [dict(identity, event="tools/execute-end", callId=call, name="run_code", nested=False,
+                            monotonicNs=str(BASE + end)),
+                       dict(identity, event="tools/result", callId=call, name="run_code", nested=False,
+                            monotonicNs=str(BASE + end + 1), result={"isError": error,
+                            "content": [{"type": "text", "text": feedback}] if feedback else []})]
+
+    def motion(self, gripper, step, opening):
+        # A different native epoch; no host-minus-bridge subtraction is meaningful.
+        self.bridge += [
+            {"event": "tool_begin", "episode": EPISODE, "name": "set_gripper", "monotonic_ns": step * 10,
+             "arguments": {"gripper": gripper, "steps": 1}},
+            {"event": "tool_end", "episode": EPISODE, "name": "set_gripper", "monotonic_ns": step * 10 + 5,
+             "value": state(step, opening)},
+        ]
+
+    def save(self, journal=False):
+        host = self.path / "host"
+        (host / "control").mkdir(parents=True, exist_ok=True)
+        (self.path / "sim").mkdir(exist_ok=True)
+        (host / "episode.json").write_text(json.dumps({"episode": EPISODE}), encoding="utf-8")
+        (host / "initial.json").write_text(json.dumps({"episode": EPISODE, "initial": state(0, 0.04)}), encoding="utf-8")
+        if journal:
+            file = host / "control/dsh-home/sessions/main/session.v4.jsonl"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("".join(json.dumps(x) + "\n" for x in self.events), encoding="utf-8")
+        else:
+            (host / "control/host-result.json").write_text(json.dumps({"run_result": {"events": self.events},
+                                                                      "reasoning": PRIVATE}), encoding="utf-8")
+        self.trace.sort(key=lambda x: int(x["monotonicNs"]) if isinstance(x.get("monotonicNs"), (int, str)) else BASE)
+        for file, rows in ((host / "trace.jsonl", self.trace), (host / "context-proof.jsonl", self.context),
+                           (self.path / "sim/bridge.jsonl", self.bridge)):
+            file.write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf-8")
+        return self.path
+
+
+def admitted(path):
+    capture = Capture(path)
+    capture.plugin("prewrite-start", 5, runId="run", precedingCallId="predecessor")
+    capture.inference("run", "author", "system1-prewrite", 15, 60)
+    capture.plugin("prewrite-end", 65, runId="run", candidate={"candidateCode": CODE,
+                   "description": DESCRIPTION, "assumedContextSummary": PRIVATE})
+    capture.inference("run", "admission", "system1-admission", 110, 120, decision(True))
+    capture.plugin("admission", 125, runId="run", verdict={"admit": True, "actualJudgment": True,
+                   "evaluator": "openai-decisions", "rawDecision": decision(True), "reason": PRIVATE})
+    capture.plugin("execution-start", 130, runId="run", callId="candidate", precedingCallId="predecessor",
+                   name="run_code", arguments=json.dumps({"code": CODE, "description": DESCRIPTION}))
+    capture.plugin("execution-end", 202, runId="run", callId="candidate", concluded=False,
+                   results=[{"callId": "candidate", "isError": False, "content": [{"type": "text", "text": PRIVATE}]}])
+    capture.root("predecessor", 10, 100)
+    capture.root("candidate", 131, 200, code=CODE)
+    capture.motion(-1, 1, 0.08)
+    capture.motion(1, 2, 0.01)
+    return capture
+
+
+def root_binding(capture):
+    native = next(v for v in capture.trace if v.get("event") == "tools/execute-start" and v.get("callId") == "root")
+    arguments = json.loads(native["arguments"])
+    canonical = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {"call_id": "root", "name": "run_code", "execution_match": True,
+            "arguments_sha256": hashlib.sha256(native["arguments"].encode()).hexdigest(),
+            "arguments_json_sha256": hashlib.sha256(canonical.encode()).hexdigest(),
+            "code_sha256": hashlib.sha256(arguments["code"].encode()).hexdigest()}
+
+
+def stopped(path):
+    capture = Capture(path)
+    capture.inference("monitor", "judge", "system1-monitor", 40, 60, decision())
+    feedback = ("[System 1 Monitor]\nstatus: stopped_early (actual_judgment=true)\n"
+                "- step 1 (set_gripper): stop=true actual=true reason=fault_category=target_mismatch_or_drift; "
+                "must_stop=0.99; capture_fault=0; stop=true")
+    capture.root("root", 10, 100, feedback=feedback, error=True)
+    capture.motion(-1, 1, 0.042)
+    common = {"schema": "pyrualean-context-source-v1", "episode": EPISODE, "agent_id": "agent"}
+    capture.context = [dict(common, event="source", run_id="monitor", inference_id="judge",
+                            purpose="system1-monitor", session_id="session", monotonic_ns=str(BASE + 45), current={"step": 1},
+                            pending_calls=[root_binding(capture)]),
+                       dict(common, event="judgment", monotonic_ns=str(BASE + 65),
+                            entry={"run_id": "monitor", "step_index": 1, "entry_sha256": "a" * 64})]
+    return capture
+
+
+def select(reference):
+    path = Path(reference["path"])
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == reference["sha256"]
+    raw = path.read_text(encoding="utf-8")
+    value = json.loads(raw.splitlines()[reference["line"] - 1] if "line" in reference else raw)
+    for part in reference["pointer"].split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        value = value[int(part)] if isinstance(value, list) else value[part]
+    return value
+
+
+def event_of(events, kind):
+    return next(event for event in events if event["kind"] == kind)
+
+
+def test_admit_requires_real_execution_and_independent_motion(tmp_path):
+    events = collect_t1(admitted(tmp_path).save())
+    event = event_of(events, "admit")
+    assert event["start_ns"] == event["end_ns"] == BASE + 131
+    assert event["actual_judgment"] is True and event["execution_completed"] is True
+    assert (event["run_id"], event["call_id"]) == ("run", "candidate")  # No ID convention.
+    assert event["action_call_ids"] == ["candidate/action"]
+    assert event["action_spans"][0]["root_call_id"] == "candidate"
+    physical = event["independent_physical_actions"][0]
+    assert physical["action_call_id"] == "candidate/action"
+    assert physical["motion_observed"] is True
+    assert physical["clock"] == "bridge_monotonic_ns"
+    assert event["action_spans"][0]["clock"] == "host_monotonic_ns"
+    assert physical["start_ns"] == 20  # Not shifted onto the host epoch.
+    assert event["code_sha256"] == hashlib.sha256(CODE.encode()).hexdigest()
+    assert PRIVATE not in json.dumps(events) and CODE not in json.dumps(events)
+    for item in events:
+        assert item["raw_sources"]
+        for ref in item["raw_sources"]:
+            assert isinstance(select(ref), dict)
+        for side in ("start", "end"):
+            boundary = item["timing"][side]
+            raw = select(boundary["source"])
+            assert int(raw[boundary["field"][1:]]) == item[side + "_ns"]
+    for ref in physical["raw_sources"]:
+        assert isinstance(select(ref), dict)
+
+
+@pytest.mark.parametrize("fault", ["host-guard", "wrong-code", "wrong-call", "tool-error", "bridge-error",
+                                   "wrong-arguments", "missing-motion", "no-state-change", "missing-state",
+                                   "ambiguous-dispatch", "unclosed-bridge", "other-episode", "non-decisions"])
+def test_admission_negative_controls(tmp_path, fault):
+    capture = admitted(tmp_path)
+    data = {e["type"][len(PREFIX):]: e["data"] for e in capture.events}
+    if fault == "host-guard":
+        data["admission"]["verdict"]["actualJudgment"] = False
+    elif fault == "wrong-code":
+        data["execution-start"]["arguments"] = json.dumps({"code": "different", "description": DESCRIPTION})
+    elif fault == "wrong-call":
+        data["execution-end"]["results"][0]["callId"] = "unrelated"
+    elif fault == "tool-error":
+        data["execution-end"]["results"][0]["isError"] = True
+    elif fault == "bridge-error":
+        capture.bridge[-1]["value"]["error"] = "failed"
+    elif fault == "wrong-arguments":
+        capture.bridge[-2]["arguments"]["steps"] = 2
+    elif fault == "missing-motion":
+        capture.bridge = capture.bridge[:2]
+    elif fault == "no-state-change":
+        capture.bridge[-1]["value"] = state(2, 0.08)
+    elif fault == "missing-state":
+        capture.bridge[-1]["value"] = {"step": 2}
+    elif fault == "ambiguous-dispatch":
+        capture.events.append(next(e.copy() for e in capture.events if e["type"] == PREFIX + "execution-start"))
+    elif fault == "unclosed-bridge":
+        capture.bridge.pop()
+    elif fault == "other-episode":
+        capture.bridge[-1]["episode"] = "different"
+    elif fault == "non-decisions":
+        next(e for e in capture.events if e["type"] == PREFIX + "inference-start" and e["data"]["purpose"] == "system1-admission")["data"]["config"]["provider"] = "chat"
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+def test_read_only_candidate_is_not_a_handoff(tmp_path):
+    capture = admitted(tmp_path)
+    capture.trace = [v for v in capture.trace if v.get("callId") != "candidate/action"]
+    capture.bridge = capture.bridge[:2]
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
+
+
+def test_three_positive_judgments_without_dispatch_are_not_handoffs(tmp_path):
+    capture = Capture(tmp_path)
+    for index in range(3):
+        run = f"skip-{index}"
+        capture.inference(run, f"judge-{index}", "system1-admission", index * 10 + 1, index * 10 + 5, decision(True))
+        capture.plugin("admission", index * 10 + 6, runId=run, verdict={"actualJudgment": True,
+                       "admit": True, "evaluator": "openai-decisions", "rawDecision": decision(True)})
+        capture.plugin("admission", index * 10 + 7, runId=run, verdict={"actualJudgment": False,
+                       "admit": False, "evaluator": "host-admission", "reason": "Host skipped a non-action candidate"})
+    events = collect_t1(capture.save())
+    assert len([e for e in events if e["kind"] == "decision"]) == 3
+    assert not any(e["kind"] in {"admit", "early_stop"} for e in events)
+
+
+def cancelled(path):
+    capture = Capture(path)
+    capture.plugin("prewrite-start", 1, runId="cancel", precedingCallId="root")
+    capture.plugin("prewrite-end", 9, runId="cancel", reason=PRIVATE)
+    capture.plugin("candidate-wait", 10, runId="cancel", outcome="aborted")
+    return capture
+
+
+def test_prewrite_cancellation_is_retained_without_model_text(tmp_path):
+    events = collect_t1(cancelled(tmp_path).save())
+    assert len(events) == 1
+    assert events[0]["outcome"] == "cancelled"
+    assert (events[0]["start_ns"], events[0]["end_ns"]) == (BASE + 1, BASE + 9)
+    assert PRIVATE not in json.dumps(events)
+
+
+@pytest.mark.parametrize("fault", ["absent", "duplicate", "seq", "episode", "session", "float", "reversed"])
+def test_prewrite_timing_fails_closed(tmp_path, fault):
+    capture = cancelled(tmp_path)
+    observation = capture.trace[1]
+    if fault == "absent":
+        capture.trace = capture.trace[:1]
+    elif fault == "duplicate":
+        capture.trace.append(observation.copy())
+    elif fault == "seq":
+        observation["seq"] = 900
+    elif fault == "episode":
+        observation["episode"] = "different"
+    elif fault == "session":
+        observation["sessionId"] = "different"
+    elif fault == "float":
+        observation["monotonicNs"] = float(BASE)
+    elif fault == "reversed":
+        observation["monotonicNs"] = str(BASE + 999)
+    assert collect_t1(capture.save()) == []
+
+
+def test_direct_native_plugin_clocks_are_bound_exactly(tmp_path):
+    capture = cancelled(tmp_path)
+    for event, observed in zip(capture.events, capture.trace[1:]):
+        event.update(episode=EPISODE, monotonicNs=observed["monotonicNs"])
+    capture.trace = capture.trace[:1]
+    event = collect_t1(capture.save())[0]
+    assert event["start_ns"] == BASE + 1
+    assert event["timing"]["start"]["source"]["pointer"] == "/run_result/events/0"
+
+
+def test_journal_fallback_keeps_line_provenance(tmp_path):
+    events = collect_t1(cancelled(tmp_path).save(journal=True))
+    assert events[0]["outcome"] == "cancelled"
+    refs = [r for r in events[0]["raw_sources"] if r["path"].endswith("session.v4.jsonl")]
+    assert [r["line"] for r in refs] == [1, 2, 3]
+    assert all(select(r)["type"].startswith(PREFIX) for r in refs)
+
+
+def test_native_stop_and_decision_are_joined_to_one_primitive(tmp_path):
+    events = collect_t1(stopped(tmp_path).save())
+    event = event_of(events, "early_stop")
+    assert event["outcome"] == "stopped" and event["actual_judgment"] is True
+    assert (event["run_id"], event["call_id"], event["step_index"], event["action_call_id"]) == ("monitor", "root", 1, "root/action")
+    assert event["start_ns"] == event["end_ns"] == BASE + 101
+    assert event["cause"] == "target_mismatch_or_drift"
+    assert "stop_confirmed" not in event and "confirmed_stop_ns" not in event
+    assert event["physical_primitive"]["native_step"] == 1
+    assert event["decision_evidence"]["accepted_judgment_ns"] == BASE + 65
+    for ref in event["raw_sources"]:
+        assert isinstance(select(ref), dict)
+
+
+def test_historical_monitor_interval_is_not_full_request_latency(tmp_path):
+    capture = stopped(tmp_path)
+    capture.trace = [r for r in capture.trace if r["event"] != "harness2/plugin-event"]
+    events = collect_t1(capture.save())
+    judged = event_of(events, "decision")
+    assert judged["timing"]["basis"] == "context_source_to_accepted_judgment"
+    assert (judged["start_ns"], judged["end_ns"]) == (BASE + 45, BASE + 65)
+    assert event_of(events, "early_stop")["outcome"] == "stopped"
+
+
+@pytest.mark.parametrize("fault", ["guard", "run", "step", "session", "judgment", "cause", "physical", "not-stopped", "late-judgment"])
+def test_stop_requires_live_identity_matched_decision_and_feedback(tmp_path, fault):
+    capture = stopped(tmp_path)
+    result = next(v for v in capture.trace if v["event"] == "tools/result" and v["callId"] == "root")
+    if fault == "guard":
+        result["result"]["content"][0]["text"] = result["result"]["content"][0]["text"].replace("actual_judgment=true", "actual_judgment=false").replace("actual=true", "actual=false")
+    elif fault == "run":
+        capture.context[0]["run_id"] = "unrelated"
+    elif fault == "step":
+        capture.context[0]["current"]["step"] = 99
+    elif fault == "session":
+        capture.context[0]["session_id"] = "unrelated"
+    elif fault == "judgment":
+        capture.context[1]["entry"]["step_index"] = 2
+    elif fault == "cause":
+        result["result"]["content"][0]["text"] = result["result"]["content"][0]["text"].replace("must_stop=0.99", "must_stop=0.5")
+    elif fault == "physical":
+        capture.bridge = []
+    elif fault == "not-stopped":
+        result["result"]["content"][0]["text"] = result["result"]["content"][0]["text"].replace("status: stopped_early (actual_judgment=true)", "status: ok")
+    elif fault == "late-judgment":
+        capture.context[1]["monotonic_ns"] = str(BASE + 150)
+    assert not any(e["kind"] == "early_stop" for e in collect_t1(capture.save()))
+
+
+def executor_binding(capture):
+    proof = root_binding(capture)
+    proof.pop("execution_match")
+    return {**proof, "origin": "system1-admission", "source": "active tools/execute + session/event",
+            "run_id": "admitted-run", "active_root_count": 1, "started_monotonic_ns": str(BASE + 10)}
+
+
+@pytest.mark.parametrize("fault", ["absent", "empty", "false", "unverified", "wrong-call", "wrong-name",
+                                   "wrong-digest", "duplicate", "foreign-executor", "wrong-executor-digest"])
+def test_stop_rejects_absent_or_contradictory_root_binding(tmp_path, fault):
+    capture = stopped(tmp_path)
+    source = capture.context[0]
+    proof = source["pending_calls"][0]
+    if fault == "absent":
+        source.pop("pending_calls")
+    elif fault == "empty":
+        source["pending_calls"] = []
+    elif fault == "false":
+        proof["execution_match"] = False
+    elif fault == "unverified":
+        proof["execution_match"] = None
+    elif fault == "wrong-call":
+        proof["call_id"] = "different-root"
+    elif fault == "wrong-name":
+        proof["name"] = "different-tool"
+    elif fault == "wrong-digest":
+        proof["arguments_json_sha256"] = "0" * 64
+    elif fault == "duplicate":
+        source["pending_calls"].append(proof.copy())
+    elif fault == "foreign-executor":
+        source["executor_program"] = {**executor_binding(capture), "call_id": "different-root"}
+    elif fault == "wrong-executor-digest":
+        source["executor_program"] = {**executor_binding(capture), "arguments_json_sha256": "0" * 64}
+    assert not any(e["kind"] == "early_stop" for e in collect_t1(capture.save()))
+
+
+@pytest.mark.parametrize("stale_pending", [False, True])
+def test_monitor_can_bind_independently_observed_admitted_executor(tmp_path, stale_pending):
+    capture = stopped(tmp_path)
+    source = capture.context[0]
+    source["pending_calls"] = ([{"call_id": "finished-predecessor", "execution_match": None}]
+                               if stale_pending else [])
+    source["executor_program"] = executor_binding(capture)
+    assert event_of(collect_t1(capture.save()), "early_stop")["call_id"] == "root"
+
+
+def test_skipped_and_missing_measurements_are_not_zero_success(tmp_path):
+    capture = Capture(tmp_path)
+    capture.plugin("admission", 1, runId="skip", verdict={"actualJudgment": False, "admit": False,
+                   "evaluator": "host-admission", "latencyMs": 0})
+    assert collect_t1(capture.save()) == []
+    assert collect_t1(tmp_path / "missing") == []
+
+
+def test_malformed_evidence_cannot_partially_certify_a_handoff(tmp_path):
+    root = admitted(tmp_path).save()
+    with (root / "sim/bridge.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write('{"partial":\n')
+    with pytest.raises(ValueError, match="Malformed T1 evidence"):
+        collect_t1(root)

@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 from evaluation.harness2 import demo_render as render
+from evaluation.harness2 import demo_metric_cards as metrics
 
 
 def event(index, kind, start, end):
@@ -160,9 +161,10 @@ class FormalEvidenceTests(unittest.TestCase):
                     self.assertEqual(render.verified_source(take, reference, "test")["sha256"], reference["sha256"])
                     with self.assertRaisesRegex(render.InputError, message):
                         render.verified_event_source(take, claimed)
-            path.write_text(json.dumps({"events": [base]}) + "\n", encoding="utf-8")
+            decision = {**base, "kind": "decision", "outcome": "admitted"}
+            path.write_text(json.dumps({"events": [decision]}) + "\n", encoding="utf-8")
             reference = {"path": path.name, "sha256": render.digest(path), "line": 1, "pointer": "/events/0"}
-            matching = render.Event(0, "admit", 10, 20, "bookkeeping-only", 0.2, {"source": reference})
+            matching = render.Event(0, "decision", 10, 20, "bookkeeping-only", 0.2, {"source": reference})
             self.assertEqual(render.verified_event_source(take, matching)["pointer"], "/events/0")
 
     @staticmethod
@@ -219,6 +221,289 @@ class FormalEvidenceTests(unittest.TestCase):
         changed = replace(disturbance, raw={**disturbance.raw, "disturbance_spec": {**spec, "target": "other"}})
         with self.assertRaisesRegex(render.InputError, "not matched"):
             render.validate_formal_segments([self.segment(None, 1, [disturbance], [changed, stop])], "early_stop")
+
+
+class QuantitativeCardTests(unittest.TestCase):
+    """Small arithmetic examples, not capture fixtures or performance claims."""
+
+    @staticmethod
+    def measured(index, kind, start, end, value=None, **raw):
+        return render.Event(index, kind, start * render.NS, end * render.NS, "bookkeeping-only", value, raw)
+
+    @staticmethod
+    def take(events, start=0, duration=30):
+        return render.Take(Path("bookkeeping.json"), "0" * 64,
+                           {"episode": "bookkeeping", "started_ns": start * render.NS,
+                            "ended_ns": (start + duration) * render.NS}, [], events)
+
+    @staticmethod
+    def reference(name="bookkeeping.json", pointer=""):
+        return {"path": name, "sha256": "a" * 64, "pointer": pointer}
+
+    @classmethod
+    def continuation(cls):
+        return {"outcome": "admitted", "actual_judgment": True, "execution_completed": True,
+                "run_id": "bookkeeping-run", "call_id": "program", "action_call_ids": ["move"],
+                "clock": "host_monotonic_ns",
+                "execution_span": {"start_ns": render.NS, "end_ns": 3 * render.NS, "clock": "host_monotonic_ns",
+                                   "raw_sources": [cls.reference("host.json")]},
+                "action_spans": [{"call_id": "move", "root_call_id": "program", "name": "move_to_pose",
+                                  "start_ns": render.NS + 100, "end_ns": 2 * render.NS, "clock": "host_monotonic_ns",
+                                  "raw_sources": [cls.reference("host.json")]}],
+                "independent_physical_actions": [{"action_call_id": "move", "root_call_id": "program",
+                                                   "name": "move_to_pose", "motion_observed": True,
+                                                   "start_ns": 9000, "end_ns": 9010, "clock": "bridge_monotonic_ns",
+                                                   "raw_sources": [cls.reference("bridge.json")]}]}
+
+    def test_wait_is_main_union_minus_intersection_not_wall_clock_or_duration_sum(self):
+        events = [self.measured(0, "main", 0, 8), self.measured(1, "main", 5, 12),
+                  self.measured(2, "main", 20, 24),
+                  self.measured(3, "action", 2, 6, physical=True),
+                  self.measured(4, "action", 4, 10, physical=True, outcome="failed"),
+                  self.measured(5, "action", 14, 18, physical=True),
+                  self.measured(6, "action", 21, 23, physical=True)]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["main"]["value"], 16)
+        self.assertEqual(observed.final["action"]["value"], 14)
+        self.assertEqual(observed.final["model_wait"]["value"], 6)
+        self.assertEqual(observed.records(("model_wait",), 8 * render.NS)["model_wait"]["value"], 2)
+        self.assertEqual(observed.records(("model_wait",), 19 * render.NS)["model_wait"]["value"], 4)
+        self.assertEqual(observed.records(("model_wait",), 99 * render.NS)["model_wait"], observed.final["model_wait"])
+        self.assertEqual(observed.final["gap_mean"]["exact_value"], {"numerator": 7, "denominator": 3})
+        self.assertEqual(observed.final["gap_median"]["value"], 3)
+        self.assertEqual(observed.receipt(("gap_mean",))["gap_mean"]["sample_count"], 3)
+
+    def test_unknown_action_coverage_does_not_infer_robot_idle(self):
+        observed = metrics.TakeMetrics(self.take([self.measured(0, "main", 1, 9),
+                                                  self.measured(1, "action", 2, 3)]))
+        self.assertIsNone(observed.final["model_wait"]["value"])
+        self.assertIsNone(observed.final["action"]["value"])
+        self.assertIsNone(observed.final["gap_mean"]["value"])
+
+    def test_fork_overlap_is_distinct_identity_union_and_wait_is_not_a_proxy(self):
+        events = [self.measured(0, "fork", 0, 10, fork_id="a", waitMs=900),
+                  self.measured(1, "fork", 2, 8, fork_id="b"),
+                  self.measured(2, "fork", 4, 6, fork_id="c"),
+                  self.measured(3, "fork", 0, 10, fork_id="a"),
+                  self.measured(4, "main", 5, 12)]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["fork_overlap"]["value"], 6)
+        self.assertEqual(observed.final["fork_main_overlap"]["value"], 5)
+        self.assertIsNone(observed.final["child_wait"]["value"])
+        waits = [{"start_ns": 2 * render.NS, "end_ns": 7 * render.NS,
+                  "clock": "node_monotonic_ns", "raw_sources": [self.reference()]},
+                 {"start_ns": 4 * render.NS, "end_ns": 9 * render.NS,
+                  "clock": "node_monotonic_ns", "raw_sources": [self.reference(pointer="/second")]}]
+        events.append(self.measured(5, "decision", 2, 9, child_wait_intervals=waits))
+        measured_wait = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(measured_wait.final["child_wait"]["value"], 7)
+        self.assertEqual(measured_wait.records(("child_wait",), 5 * render.NS)["child_wait"]["value"], 3)
+
+    def test_positive_decisions_and_unexecuted_admissions_never_count_as_handoffs(self):
+        raw = self.continuation()
+        cases = [{"outcome": "admitted", "actual_judgment": True},
+                 {**raw, "execution_completed": False}, {**raw, "actual_judgment": False},
+                 {**raw, "independent_physical_actions": []},
+                 {**raw, "execution_span": None},
+                 {**raw, "execution_span": {**raw["execution_span"], "clock": "bridge_monotonic_ns"}},
+                 {**raw, "action_call_ids": ["unrelated"]},
+                 {**raw, "independent_physical_actions": [{**raw["independent_physical_actions"][0], "motion_observed": False}]},
+                 {**raw, "action_spans": [{**raw["action_spans"][0], "root_call_id": "unrelated"}]}]
+        for invalid in cases:
+            with self.subTest(raw=invalid):
+                self.assertFalse(metrics.executed_handoff(invalid))
+                observed = metrics.TakeMetrics(self.take([self.measured(0, "admit", 1, 2, **invalid)]))
+                self.assertIsNone(observed.final["handoffs"]["value"])
+        decision = self.measured(0, "decision", 1, 2, **raw)
+        self.assertIsNone(metrics.TakeMetrics(self.take([decision])).final["handoffs"]["value"])
+
+    def test_completed_physical_handoff_is_deduplicated_and_not_disclosed_early(self):
+        raw = self.continuation()
+        self.assertTrue(metrics.executed_handoff(raw))  # Host/bridge epochs intentionally differ.
+        observed = metrics.TakeMetrics(self.take([self.measured(0, "admit", 1, 1, **raw),
+                                                  self.measured(1, "admit", 1, 1, **raw)]))
+        pending = observed.records(("handoffs",), 2 * render.NS)
+        completed = observed.records(("handoffs",), 3 * render.NS)
+        self.assertIsNone(pending["handoffs"]["value"])
+        self.assertEqual(completed["handoffs"]["value"], 1)
+        runs = []
+        render.add_metric_run(runs, 0, pending)
+        render.add_metric_run(runs, 1, completed)
+        self.assertIsNone(runs[0]["values"]["handoffs"]["value"])
+        self.assertEqual(runs[1]["values"]["handoffs"]["value"], 1)
+        self.assertEqual(observed.final["handoffs"]["value"], 1)
+        self.assertEqual(observed.final["handoffs"]["unit"], "handoffs")
+
+    def test_handoff_execution_span_must_match_source_and_fit_the_take(self):
+        raw = self.continuation()
+        claimed = self.measured(0, "admit", 1, 1, **raw)
+        take = self.take([claimed])
+        changed = {**raw, "execution_span": {**raw["execution_span"], "end_ns": 8 * render.NS}}
+        with self.assertRaisesRegex(render.InputError, "source mismatch: execution_span"):
+            render.verified_metric_fields(take, claimed, changed)
+        with self.assertRaisesRegex(render.InputError, "source mismatch: clock"):
+            render.verified_metric_fields(take, claimed, {**raw, "clock": "bridge_monotonic_ns"})
+        outside = {**raw, "execution_span": {**raw["execution_span"], "end_ns": 35 * render.NS}}
+        claimed = self.measured(0, "admit", 1, 1, **outside)
+        with self.assertRaisesRegex(render.InputError, "within the take"):
+            render.verified_metric_fields(take, claimed, outside)
+
+    def test_handoff_count_orders_host_completions_not_dispatches(self):
+        slow = self.continuation()
+        slow["execution_span"]["end_ns"] = 8 * render.NS
+        fast = self.continuation()
+        fast["call_id"] = "second-program"
+        fast["action_call_ids"] = ["second-move"]
+        fast["execution_span"].update(start_ns=2 * render.NS, end_ns=5 * render.NS)
+        fast["action_spans"][0].update(call_id="second-move", root_call_id="second-program",
+                                        start_ns=2 * render.NS + 100, end_ns=3 * render.NS)
+        fast["independent_physical_actions"][0].update(action_call_id="second-move", root_call_id="second-program")
+        observed = metrics.TakeMetrics(self.take([self.measured(0, "admit", 1, 1, **slow),
+                                                  self.measured(1, "admit", 2, 2, **fast)]))
+        self.assertIsNone(observed.records(("handoffs",), 4 * render.NS)["handoffs"]["value"])
+        self.assertEqual(observed.records(("handoffs",), 5 * render.NS)["handoffs"]["value"], 1)
+        self.assertEqual(observed.records(("handoffs",), 8 * render.NS)["handoffs"]["value"], 2)
+
+    def test_feedback_is_not_physical_halt_or_invalidity_evidence(self):
+        events = [self.measured(0, "disturbance", 1, 2, physical=True, outcome="applied"),
+                  self.measured(1, "early_stop", 4, 5, actual_judgment=True, stopped_early=True, outcome="stopped"),
+                  self.measured(2, "action", 2, 7, physical=True)]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["feedback_latency"]["value"], 3)
+        for key in ("stop_latency", "invalid_actions", "invalid_time"):
+            self.assertIsNone(observed.final[key]["value"])
+        events.append(self.measured(3, "early_stop", 6, 6, stop_confirmed=True,
+                                   confirmed_stop_ns=6 * render.NS, confirmation_clock="node_monotonic_ns",
+                                   stop_confirmation_sources=[self.reference()]))
+        confirmed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(confirmed.final["stop_latency"]["value"], 4)
+        self.assertIsNone(confirmed.records(("stop_latency",), 5 * render.NS)["stop_latency"]["value"])
+        events[-1] = replace(events[-1], raw={**events[-1].raw, "confirmation_clock": "bridge_monotonic_ns"})
+        self.assertIsNone(metrics.TakeMetrics(self.take(events)).final["stop_latency"]["value"])
+
+    def test_invalid_actions_need_positive_identification_and_union_their_spans(self):
+        evidence = [self.reference()]
+        events = [self.measured(0, "disturbance", 1, 2, physical=True, outcome="applied"),
+                  self.measured(1, "action", 3, 5, physical=True, invalid_action=True, call_id="a", invalid_action_evidence=evidence),
+                  self.measured(2, "action", 4, 7, physical=True, invalid_action=True, call_id="a", invalid_action_evidence=evidence),
+                  self.measured(3, "action", 5, 9, physical=True, invalid_action=True, call_id="b", invalid_action_evidence=evidence),
+                  self.measured(4, "action", 10, 15, physical=True),
+                  self.measured(5, "action", 16, 20, physical=True, invalid_action=True, call_id="c")]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["invalid_actions"]["value"], 2)
+        self.assertEqual(observed.final["invalid_time"]["value"], 6)
+        self.assertIsNone(observed.records(("invalid_actions",), 6 * render.NS)["invalid_actions"]["value"])
+
+    def test_known_main_output_tokens_are_typed_and_deduplicated_per_request(self):
+        fields = {"unit": "tokens", "token_kind": "output", "value_scope": "main", "run_id": "run"}
+        events = [self.measured(0, "tokens", 1, 2, value=0, call_id="first", **fields),
+                  self.measured(1, "tokens", 2, 3, value=100, call_id="second", **fields),
+                  self.measured(2, "tokens", 2, 3, value=100, call_id="second", **fields),
+                  self.measured(3, "tokens", 3, 4, value=900)]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["main_output_tokens"]["value"], 100)
+        self.assertEqual(observed.records(("main_output_tokens",), 2 * render.NS)["main_output_tokens"]["value"], 0)
+        self.assertIsNone(metrics.TakeMetrics(self.take(events[-1:])).final["main_output_tokens"]["value"])
+        conflicting = self.measured(4, "tokens", 3, 4, value=200, call_id="second", **fields)
+        self.assertIsNone(metrics.TakeMetrics(self.take(events + [conflicting])).final["main_output_tokens"]["value"])
+
+    def test_completed_warm_hits_are_not_attempts_or_duplicate_source_counts(self):
+        fields = {"unit": "calls", "value_scope": "completed_function_invocations", "outcome": "completed_hit",
+                  "source": self.reference(pointer="/hit")}
+        hit = self.measured(0, "reuse", 1, 2, value=3, **fields)
+        events = [hit, replace(hit, index=1), self.measured(2, "reuse", 2, 3, value=99, outcome="attempted")]
+        observed = metrics.TakeMetrics(self.take(events))
+        self.assertEqual(observed.final["reuse_hits"]["value"], 3)
+        self.assertIn("reuse_hits", metrics.metric_keys("evolution", "warm"))
+        self.assertNotIn("reuse_hits", metrics.metric_keys("evolution", "cold"))
+
+    def test_pair_delta_uses_own_elapsed_clocks_not_cross_host_epochs(self):
+        left = metrics.TakeMetrics(self.take([], start=1000, duration=12))
+        right = metrics.TakeMetrics(self.take([], start=900000, duration=15))
+        card = metrics.pair_card(left, right, "early_stop", None, "bookkeeping-only", 1)
+        self.assertEqual(card["baseline"]["elapsed"]["value"], 12)
+        self.assertEqual(card["harness"]["elapsed"]["value"], 15)
+        self.assertEqual(card["pair_delta"]["elapsed"]["value"], 3)
+        self.assertEqual(card["pair_delta"]["elapsed"]["display"], "+3.00 s")
+        self.assertIsNone(card["pair_delta"]["stop_latency"]["value"])
+        self.assertEqual(metrics.metric_keys("acceptance"), ())
+
+    def test_live_receipt_keeps_numeric_units_exact_values_and_frozen_runs(self):
+        observed = metrics.TakeMetrics(self.take([self.measured(0, "main", 0, 2)]))
+        values = observed.records(("main",), Fraction(render.NS, 3))
+        self.assertEqual(values["main"]["display"], "0.33 s")
+        self.assertEqual(values["main"]["exact_value"], {"numerator": 1, "denominator": 3})
+        self.assertEqual(values["main"]["unit"], "s")
+        runs = []
+        render.add_metric_run(runs, 0, values)
+        render.add_metric_run(runs, 1, values)
+        render.add_metric_run(runs, 2, observed.records(("main",), render.NS))
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]["stop_frame"], 2)
+        self.assertEqual(runs[1]["values"]["main"]["value"], 1)
+
+    def test_probability_and_latency_have_distinct_display_units(self):
+        probability = self.measured(0, "decision", 1, 2, value=0.87, unit="probability")
+        latency = self.measured(1, "decision", 1, 2, value=87, unit="ms")
+        self.assertNotIn("87%", render.event_caption(probability, render.NS))
+        self.assertIn("概率=87%", render.event_caption(probability, 2 * render.NS))
+        self.assertIn("87 ms", render.event_caption(latency, 2 * render.NS))
+        self.assertNotIn("概率", render.event_caption(latency, 2 * render.NS))
+
+    def test_formal_admit_rejects_positive_judgment_without_independent_execution(self):
+        raw = {"outcome": "admitted", "actual_judgment": True, "run_id": "run", "call_id": "call"}
+        for variant in (raw, {**raw, "execution_completed": True}):
+            claimed = self.measured(0, "admit", 1, 2, **variant)
+            with self.subTest(variant=variant), self.assertRaisesRegex(render.InputError, "positive decision"):
+                render.verified_metric_fields(self.take([claimed]), claimed, variant)
+
+    def test_metric_units_and_semantics_must_match_source_not_just_numeric_value(self):
+        measured = self.measured(0, "tokens", 1, 2, value=30, unit="tokens", value_scope="main", token_kind="output",
+                                 run_id="run", call_id="call")
+        for key, forged in (("unit", "ms"), ("token_kind", "input"), ("value_scope", "child"), ("call_id", "another")):
+            with self.subTest(key=key), self.assertRaisesRegex(render.InputError, key):
+                render.verified_metric_fields(self.take([measured]), measured, {**measured.raw, key: forged})
+
+    def test_physical_admission_references_are_hash_bound_and_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = []
+            for name in ("host.json", "bridge.json"):
+                path = root / name
+                path.write_text(json.dumps({"bookkeeping": name}), encoding="utf-8")
+                refs.append({"path": name, "sha256": render.digest(path), "pointer": ""})
+            raw = self.continuation()
+            raw["execution_span"]["raw_sources"] = [refs[0]]
+            raw["action_spans"][0]["raw_sources"] = [refs[0]]
+            raw["independent_physical_actions"][0]["raw_sources"] = [refs[1]]
+            claimed = self.measured(0, "admit", 1, 2, **raw)
+            take = replace(self.take([claimed]), path=root / "take.json")
+            self.assertEqual(len(render.verified_metric_fields(take, claimed, raw)), 3)
+            raw["independent_physical_actions"][0]["raw_sources"] = [refs[0]]
+            with self.assertRaisesRegex(render.InputError, "independent evidence"):
+                render.verified_metric_fields(take, claimed, raw)
+            raw["independent_physical_actions"][0]["raw_sources"] = [{**refs[1], "sha256": "f" * 64}]
+            with self.assertRaisesRegex(render.InputError, "digest mismatch"):
+                render.verified_metric_fields(take, claimed, raw)
+
+    def test_mixed_untyped_actions_leave_wait_and_gap_accounting_unknown(self):
+        events = [self.measured(0, "main", 0, 10),
+                  self.measured(1, "action", 1, 2, physical=True),
+                  self.measured(2, "action", 4, 6),
+                  self.measured(3, "action", 8, 9, physical=True)]
+        observed = metrics.TakeMetrics(self.take(events))
+        for key in ("model_wait", "gap_mean", "gap_median"):
+            self.assertIsNone(observed.final[key]["value"])
+
+    def test_zero_wait_and_zero_gap_require_actual_interval_coverage(self):
+        events = [self.measured(0, "main", 2, 5),
+                  self.measured(1, "action", 1, 3, physical=True),
+                  self.measured(2, "action", 3, 6, physical=True)]
+        observed = metrics.TakeMetrics(self.take(events))
+        for key in ("model_wait", "gap_mean", "gap_median"):
+            self.assertEqual(observed.final[key]["value"], 0)
+            self.assertEqual(observed.final[key]["status"], "measured")
+            self.assertIsNone(metrics.TakeMetrics(self.take([])).final[key]["value"])
 
 
 if __name__ == "__main__":

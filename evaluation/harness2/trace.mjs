@@ -5,6 +5,12 @@ import { dirname } from 'node:path'
 export const name = 'harness2-trace'
 export const inject = ['agents', 'tools']
 
+const clockedPluginTypes = new Set([
+  ...['prewrite-start', 'prewrite-end', 'candidate-wait', 'admission', 'execution-start',
+    'execution-end', 'inference-start', 'inference-end'].map(kind => 'plugin:dsh-ptc-system1/' + kind),
+  'plugin:dsh-code-evolution/materialized',
+])
+
 // Observer-only audit: never modifies provider requests, tool decisions, or state.
 export function apply(ctx) {
   const path = process.env.PYRUALEAN_BENCH_TRACE
@@ -19,6 +25,18 @@ export function apply(ctx) {
     record('agent/created', { ...identity(agent), source, host: hostname(), pid: process.pid })
   })
   ctx.on('agent/disposed', ({ agent }) => { record('agent/disposed', identity(agent)) })
+  // Timestamp the native commit notification, never project its payload into this trace.
+  ctx.on('session/event', (session, entry) => {
+    if (!clockedPluginTypes.has(entry.type)) return
+    const data = entry.data
+    record('harness2/plugin-event', { sessionId: session.id, plugin_type: entry.type,
+      seq: Number.isSafeInteger(entry.seq) ? entry.seq : undefined,
+      run_id: typeof data?.runId === 'string' ? data.runId : undefined,
+      inference_id: typeof data?.inferenceId === 'string' ? data.inferenceId : undefined,
+      call_id: typeof data?.callId === 'string' ? data.callId : undefined,
+      preceding_call_id: typeof data?.precedingCallId === 'string' ? data.precedingCallId : undefined,
+    })
+  })
   const schemaSessions = new Set()
   ctx.on('llm/stream', (request, next) => {
     // Observe the actual, fully assembled provider-neutral request. Never create
