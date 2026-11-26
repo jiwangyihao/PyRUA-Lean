@@ -143,7 +143,10 @@ export function validateReady(value: unknown, now = Date.now()): RobotReady {
   } else {
     required(value.host_control_socket === null && value.host_control_token_env === null, 'direct mode cannot have host control')
   }
-  required(value.max_turns === 40 && value.max_executions === 40, 'both episode budgets must be 40')
+  required(Number.isSafeInteger(value.max_turns) && Number.isSafeInteger(value.max_executions)
+    && (value.max_turns as number) > 0 && (value.max_turns as number) <= 100
+    && (value.max_executions as number) > 0 && (value.max_executions as number) <= 100,
+  'episode budgets must be safe integers from 1 to 100')
   required(value.vla_enabled === undefined || typeof value.vla_enabled === 'boolean', 'invalid VLA mode')
   required(nonempty(value.workspace) && isAbsolute(value.workspace) && !value.workspace.includes('\0'), 'workspace must be absolute')
   required(nonempty(value.out_dir) && isAbsolute(value.out_dir) && !value.out_dir.includes('\0'), 'out_dir must be absolute')

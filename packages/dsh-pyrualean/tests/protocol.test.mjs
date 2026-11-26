@@ -36,7 +36,7 @@ test('ready v2 accepts exactly the two mode surfaces', () => {
 test('ready rejects unsafe endpoints, control modes, paths, budgets, deadlines and digest drift', () => {
   for (const override of [
     { schema: 'pyrualean-robot-service-v1' }, { mode: 'pyrua' }, { deadline_ms: 0 },
-    { absolute_deadline_ms: 1 }, { max_turns: 41 }, { max_executions: 0 },
+    { absolute_deadline_ms: 1 }, { max_turns: 101 }, { max_executions: 0 },
     { capability_env: 'PATH' }, { host_control_token_env: null }, { host_control_socket: null },
     { host_control_socket: '@other' }, { surface_digest: '0'.repeat(64) },
     { workspace: 'relative' }, { workspace: '/' }, { out_dir: 'relative' },
@@ -51,6 +51,14 @@ test('ready rejects unsafe endpoints, control modes, paths, budgets, deadlines a
     assert.throws(() => validateReady({ ...ready('direct'), [key]: ready()[key] }))
     const missing = ready('direct'); delete missing[key]
     assert.throws(() => validateReady(missing))
+  }
+})
+
+test('ready rejects non-integer and out-of-range generation or execution budgets', () => {
+  for (const key of ['max_turns', 'max_executions']) {
+    for (const value of [0, -1, 101, 1.5, '40', true, null, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => validateReady({ ...ready(), [key]: value }))
+    }
   }
 })
 
@@ -101,14 +109,21 @@ test('ready reader enforces physical control separation and owner-private files'
   await assert.rejects(readReady(path), /integer literals/)
 })
 
-test('generation budget counts admitted steps only and admits forty, not forty-one', () => {
+test('generation admission honors the configured budget, including one hundred calls', () => {
   for (const mode of ['ptc', 'direct']) {
-    const gate = new EpisodeGate(ready(mode))
-    for (let n = 0; n !== 40; n++) assert.equal(gate.admitStep(), true)
-    assert.equal(gate.admitStep(), false)
-    assert.equal(gate.stopReason, 'generation_limit')
-    assert.deepEqual(gate.snapshot().counts, { admitted_generations: 40, executions: 0, admitted_speculative_executions: 0, run_code_calls: 0, robot_calls: 0 })
-    assert.equal(gate.beginProviderAttempt, undefined)
+    for (const limit of [1, 40, 100]) {
+      const configured = validateReady({ ...ready(mode), max_turns: limit, max_executions: limit })
+      const gate = new EpisodeGate(configured)
+      for (let n = 0; n !== limit; n++) assert.equal(gate.admitStep(), true)
+      assert.equal(gate.admitStep(), false)
+      assert.equal(gate.stopReason, 'generation_limit')
+      assert.deepEqual(gate.snapshot().counts, { admitted_generations: limit, executions: 0, admitted_speculative_executions: 0, run_code_calls: 0, robot_calls: 0 })
+      const executionGate = new EpisodeGate(configured)
+      executionGate.executions = limit - 1
+      assert.equal(executionGate.canExecuteSpeculative(), true)
+      executionGate.executions = limit
+      assert.equal(executionGate.canExecuteSpeculative(), false)
+    }
   }
 })
 

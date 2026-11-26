@@ -28,12 +28,13 @@ def source_files(repo: Path = REPO) -> list[Path]:
         files.update(root.glob('*lock.yaml'))
         for folder in ('src', 'tests'):
             files.update(f for f in (root / folder).rglob('*') if f.is_file())
-    for folder in ('src/pyrualean', 'tests', 'integrations/dsh-sdk-coordinator'):
+    for folder in ('src/pyrualean', 'tests', 'integrations/dsh-sdk-coordinator',
+                   'integrations/xpolicylab/PyRUA_Lean'):
         files.update(p for p in (repo / folder).rglob('*') if p.is_file() and
                      '__pycache__' not in p.parts and p.suffix not in ('.pyc', '.pyo'))
     for folder in (repo / 'evaluation/harness2', repo / 'evaluation/harness2/model'):
         files.update(p for p in folder.iterdir() if p.is_file() and
-                     (p.suffix in ('.py', '.ts', '.mjs', '.yml', '.lock') or p.name == 'package.json'))
+                     (p.suffix in ('.py', '.ts', '.mjs', '.yml', '.lock') or p.name in ('package.json', 'adjudication.md')))
     return sorted(files)
 
 
