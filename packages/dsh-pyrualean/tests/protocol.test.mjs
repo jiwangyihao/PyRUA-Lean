@@ -425,4 +425,78 @@ test('containsPhysicalAction resolves workspace and code-evolution skill modules
   assert.equal(tsHost.isActionProgram('const label = `step:${1 + 2}`; await tools.move_to({ xyz: [1, 2, 3] });'), true)
   assert.equal(tsHost.isActionProgram('const s = `tools.move_to({}) ${1 + 2}`;'), false)
   assert.equal(tsHost.isActionProgram('const s = `${await tools.finish({})}`; await routedSkill([1, 2, 3]);'), false)
+
+  // Brand-new Code Evolution `declare` (@module) and `@improve` directives invoked in composition
+  // pass isActionProgram even before the module exists on disk, while uninvoked/finish/non-stub helpers fail closed.
+  const freshRepoDir = join(root, 'uncreated-evo-repo')
+  const freshTsHost = admissionHost(gate, { refreshFresh: async () => assert.fail('unused') }, () => {}, () => {}, 'typescript', { repoDir: freshRepoDir })
+  const freshPyHost = admissionHost(gate, { refreshFresh: async () => assert.fail('unused') }, () => {}, () => {}, 'python', { repoDir: freshRepoDir })
+
+  const tsDeclareAndCall = [
+    '// @module skills/pick_and_lift',
+    '/** Grasp object at xyz and perform guarded verification lift. */',
+    'declare async function pickAndLift(xyz: number[]): Promise<{ ok: boolean }>;',
+    '// === COMPOSITION ===',
+    'await pickAndLift([0.3, 0.1, 0.2]);',
+  ].join('\n')
+  assert.equal(freshTsHost.isActionProgram(tsDeclareAndCall), true)
+  assert.equal(freshTsHost.shouldPrewrite({}, tsDeclareAndCall), true)
+
+  const tsDeclareUnused = [
+    '// @module skills/pick_and_lift',
+    'declare async function pickAndLift(xyz: number[]): Promise<{ ok: boolean }>;',
+    '// === COMPOSITION ===',
+    'await tools.state({});',
+  ].join('\n')
+  assert.equal(freshTsHost.isActionProgram(tsDeclareUnused), false)
+
+  const tsDeclareWithFinish = `${tsDeclareAndCall}\nawait tools.finish({ status: "success", summary: "done" });`
+  assert.equal(freshTsHost.isActionProgram(tsDeclareWithFinish), false)
+
+  const tsImproveAndCall = [
+    '// @improve skills/evo_pick.evoPick [parameterize] -> async function evoPick(x: number, clearanceZ?: number): Promise<void> -- Add clearanceZ.',
+    '// === COMPOSITION ===',
+    'await evoPick(0.25, 0.12);',
+  ].join('\n')
+  assert.equal(tsHost.isActionProgram(tsImproveAndCall), true)
+  assert.equal(tsHost.shouldPrewrite({}, tsImproveAndCall), true)
+  assert.equal(tsHost.isActionProgram(`${tsImproveAndCall}\nawait tools.finish({});`), false)
+  assert.equal(tsHost.isActionProgram('// @improve skills/evo_pick.evoPick [parameterize] -> async function evoPick(x: number): Promise<void> -- Unused\nawait tools.state({});'), false)
+
+  const pyDeclareAndCall = [
+    '# @module skills/pick_and_lift',
+    'async def pick_and_lift(xyz: list[float]) -> dict:',
+    '    """Grasp and verify lift."""',
+    '    ...',
+    '# === COMPOSITION ===',
+    'await pick_and_lift([0.3, 0.1, 0.2])',
+  ].join('\n')
+  assert.equal(freshPyHost.isActionProgram(pyDeclareAndCall), true)
+  assert.equal(freshPyHost.shouldPrewrite({}, pyDeclareAndCall), true)
+  assert.equal(freshPyHost.isActionProgram(`${pyDeclareAndCall}\nawait robo.finish("success", "done")`), false)
+
+  const pyDeclareUnused = [
+    '# @module skills/pick_and_lift',
+    'async def pick_and_lift(xyz: list[float]) -> dict:',
+    '    ...',
+    '# === COMPOSITION ===',
+    'await robo.state()',
+  ].join('\n')
+  assert.equal(freshPyHost.isActionProgram(pyDeclareUnused), false)
+
+  // Ordinary inline non-stub Python helper calling only state() must NOT be misclassified as an evolution stub.
+  const pyInlineReadOnly = [
+    'async def local_inspect():',
+    '    return await robo.state()',
+    'await local_inspect()',
+  ].join('\n')
+  assert.equal(freshPyHost.isActionProgram(pyInlineReadOnly), false)
+
+  const pyImproveAndCall = [
+    '# @improve skills/evo_pick.evo_pick [parameterize] -> async def evo_pick(x: float, clearance: float = 0.1) -> None: Add clearance.',
+    '# === COMPOSITION ===',
+    'await evo_pick(0.25, clearance=0.12)',
+  ].join('\n')
+  assert.equal(pyHost.isActionProgram(pyImproveAndCall), true)
+  assert.equal(pyHost.isActionProgram(`${pyImproveAndCall}\nawait robo.finish("success", "done")`), false)
 })

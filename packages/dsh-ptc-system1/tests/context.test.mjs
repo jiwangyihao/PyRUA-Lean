@@ -86,30 +86,34 @@ test('chat appends quoted executor program only to current evidence, preserving 
   assert.doesNotMatch(audit, /PRIVATE_|executorProgram|host-admitted-root|data:image|base64/)
 })
 
-test('prewriter freezes the complete public prefix before async metadata lookup, without future observations', async () => {
-  const f = contextFixture(), requests = [], metadata = Promise.withResolvers()
+test('prewriter freezes the complete public prefix before async prepareCall and preserves route reasoningEffort without future observations', async () => {
+  const f = contextFixture(), requests = [], preparing = Promise.withResolvers()
   const prefix = mainVisibleMessages(f.agent)
+  f.agent.options = { provider: 'main-chat', model: 'main-model', reasoningEffort: 'high' }
+  f.agent.model = { current: () => ({ provider: 'main-chat', model: 'main-model', reasoningEffort: 'high' }) }
   f.ctx.llm = {
-    resolveModelInfo: () => metadata.promise,
-    async prepareCall(config) { return { config, async *stream(request) {
-      requests.push(request)
-      yield { type: 'text-delta', index: 0, text: JSON.stringify({ candidateCode: '', assumedContextSummary: 'No next program proposed.', description: 'Decline' }) }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    } } },
+    async prepareCall(config) {
+      await preparing.promise
+      return { config, async *stream(request) {
+        requests.push(request)
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ candidateCode: '', assumedContextSummary: 'No next program proposed.', description: 'Decline' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
   }
   const author = new ReadOnlySystem1Prewriter(f.ctx)
   const work = author.prewrite({ agent: f.agent, runId: 'prewrite-run', currentCode: JSON.parse(currentArguments).code,
     context: 'Host supplement: use only the registered named-object calls.', signal: signal() })
   f.session.append('tool/result', { turn: 1, step: 2, message: createToolResultMessage({ callId: 'open-call', isError: false,
     content: [{ type: 'text', text: 'LATE_PENDING_RESULT' }, { type: 'image', attachment: f.ref('late-front') }] }) }, { surfaceOp: 'append' })
-  metadata.resolve({ reasoning: { efforts: [{ id: 'low', name: 'Low' }] } })
+  preparing.resolve()
   assert.equal(await work, undefined)
   const request = requests[0]
   assert.deepEqual(request.messages.slice(0, prefix.length), prefix)
   assert.equal(request.messages.length, prefix.length + 1)
   assert.equal(request.system, '')
   assert.deepEqual(request.tools, [])
-  assert.equal(request.reasoningEffort, 'low')
+  assert.equal(request.reasoningEffort, 'high')
   assert.deepEqual(request.messages.slice(0, 2).map(message => message.role), ['system', 'developer'])
   assert.equal(request.messages.filter(message => message.role === 'tool').length, 1)
   assert.deepEqual(request.messages.flatMap(message => message.content).filter(block => block.type === 'image')

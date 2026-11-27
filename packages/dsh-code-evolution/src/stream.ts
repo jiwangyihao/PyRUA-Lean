@@ -7,7 +7,7 @@ import { parseDeclarativeCodeBlock } from './parser.js'
 import { original } from './identity.js'
 import { StreamingArgumentDecoder } from './stream-json.js'
 import { StreamingDeclarationParser } from './stream-parser.js'
-import type { DeclareFunctionRequest, ImproveFunctionRequest, RepoLanguage } from './types.js'
+import type { DeclareFunctionRequest, ImproveFunctionRequest, RepoLanguage, SpeculativeEvolutionStream } from './types.js'
 
 export type StreamingEvolutionFlight = Pick<EvolutionFlight,
   'addDeclarations' | 'addImprovements' | 'updateContext' | 'abort' | 'drain' | 'finalize'>
@@ -64,14 +64,27 @@ interface Attempt<Flight extends StreamingEvolutionFlight> {
   commit?: { seq: number; calls: readonly ToolCallBlock[]; interrupted: boolean }
 }
 
+interface SpeculativeEntry<Flight extends StreamingEvolutionFlight> {
+  readonly agent: Agent
+  readonly callId: string
+  readonly attempt: Attempt<Flight>
+  boundBlock?: StreamBlock<Flight>
+  completed: boolean
+  taken: boolean
+  aborted: boolean
+}
+
 /**
  * Speculation is read/generate-only. A flight becomes available to the executor
  * only after a matching durable assistant message, committed end frame, exact
  * agent-object identity, final call id and complete evolution-argument binding.
+ * Speculative prewrite flights live in a separate table keyed by callId so they
+ * never collide with or cancel the main agent's own streaming attempt.
  * No tools/execute hook, mutable tool arguments, or simulation calls live here.
  */
 export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlight = EvolutionFlight> {
   private readonly attempts = new Map<Agent, Attempt<Flight>>()
+  private readonly speculative = new Map<string, SpeculativeEntry<Flight>>()
   private readonly latestRevision = new WeakMap<Agent, number>()
   private readonly disposedAgents = new WeakSet<Agent>()
   private stopped = false
@@ -104,14 +117,127 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
       scope.on('agent/disposed', ({ agent }) => {
         this.disposedAgents.add(original(agent))
         this.abortAgent(agent, new Error('Agent disposed'))
+        this.abortSpeculativeForAgent(agent, new Error('Agent disposed'))
         agents.delete(original(agent))
       }),
     ]
     return () => {
       for (const dispose of disposers) dispose()
-      for (const agent of agents) this.abortAgent(agent, new Error('Streaming scope disposed'))
+      for (const agent of agents) {
+        this.abortAgent(agent, new Error('Streaming scope disposed'))
+        this.abortSpeculativeForAgent(agent, new Error('Streaming scope disposed'))
+      }
       agents.clear()
     }
+  }
+
+  /**
+   * Open an isolated speculative pre-compilation stream for a prewriter callId.
+   * Never touches the main agent's live attempt table; aborts cleanly on denial or loss.
+   */
+  beginSpeculative(agent: Agent, callId: string): SpeculativeEvolutionStream {
+    const identity = original(agent)
+    if (this.stopped || !callId || this.disposedAgents.has(identity)) {
+      return { push() {}, complete() {}, abort() {} }
+    }
+    if (this.speculative.has(callId)) this.abortSpeculative(callId, new Error('Speculative stream superseded'))
+    const attempt: Attempt<Flight> = {
+      agent,
+      start: { type: 'start', attemptId: callId as StartFrame['attemptId'], revision: 0, turn: 0, step: 0 },
+      nextIndex: 0,
+      ended: false,
+      visibleText: '',
+      blocks: new Map(),
+      calls: new Map(),
+    }
+    const entry: SpeculativeEntry<Flight> = {
+      agent: identity,
+      callId,
+      attempt,
+      completed: false,
+      taken: false,
+      aborted: false,
+    }
+    this.speculative.set(callId, entry)
+    return {
+      push: chunk => {
+        if (entry.aborted || entry.completed || this.stopped || this.disposedAgents.has(identity)) return
+        try {
+          if (chunk.type === 'finish') {
+            if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+              this.abortSpeculative(callId, new Error(`Speculative stream finished: ${chunk.reason.kind}`))
+            }
+            return
+          }
+          this.chunk(entry.attempt, chunk, true)
+        } catch (error) {
+          this.abortSpeculative(callId, error)
+        }
+      },
+      complete: args => {
+        if (entry.aborted || entry.completed) return
+        const expectedBinding = evolutionArgumentsBinding(args)
+        if (!expectedBinding) {
+          this.abortSpeculative(callId, new Error('Invalid speculative arguments'))
+          return
+        }
+        const candidates = [...entry.attempt.blocks.values()].filter(block =>
+          !block.disabled && block.kind === 'tool' && block.name === this.rootToolName)
+        if (candidates.length !== 1) {
+          this.abortSpeculative(callId, new Error('Speculative stream has no unique root tool block'))
+          return
+        }
+        const block = candidates[0]!
+        if (!block.flight) {
+          this.abortSpeculative(callId, new Error('Speculative stream declared no evolution tasks'))
+          return
+        }
+        if (!block.binding) {
+          this.completeBlock(entry.attempt, block, {
+            type: 'tool-call',
+            id: callId as ToolCallBlock['id'],
+            name: this.rootToolName,
+            arguments: JSON.stringify(args),
+          })
+        }
+        if (block.disabled || !block.flight || block.binding !== expectedBinding) {
+          this.abortSpeculative(callId, new Error('Speculative arguments binding mismatch'))
+          return
+        }
+        entry.completed = true
+        entry.boundBlock = block
+        for (const other of entry.attempt.blocks.values()) {
+          if (other !== block) this.cancelBlock(other, new Error('Unused speculative block'))
+        }
+      },
+      abort: reason => {
+        this.abortSpeculative(callId, reason ?? new Error('Speculative stream aborted'))
+      },
+    }
+  }
+
+  abortSpeculative(callId: string, reason: unknown = new Error('Speculative stream aborted')): void {
+    const entry = this.speculative.get(callId)
+    if (!entry) return
+    this.speculative.delete(callId)
+    entry.aborted = true
+    for (const block of entry.attempt.blocks.values()) {
+      if (!block.taken) this.cancelBlock(block, reason)
+    }
+    entry.attempt.blocks.clear()
+    entry.attempt.calls.clear()
+  }
+
+  private abortSpeculativeForAgent(agent: Agent, reason: unknown): void {
+    const identity = original(agent)
+    for (const [callId, entry] of [...this.speculative.entries()]) {
+      if (entry.agent === identity) this.abortSpeculative(callId, reason)
+    }
+  }
+
+  private hasReadySpeculative(agent: Agent, callId: string): boolean {
+    const entry = this.speculative.get(callId)
+    return !!entry && entry.completed && !entry.aborted && !entry.taken && entry.agent === original(agent) && !!entry.boundBlock?.flight
   }
 
   handleFrame(agent: Agent, frame: AssistantStreamFrame): void {
@@ -177,27 +303,52 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
     if (!callId) return undefined
     const identity = original(agent)
     const attempt = this.attempts.get(identity)
-    const block = attempt?.ended ? attempt.calls.get(callId) : undefined
-    if (!block || block.taken || block.disabled || !block.flight) return undefined
-    attempt!.calls.delete(callId)
-    if (block.binding !== evolutionArgumentsBinding(args) || signal.aborted) {
-      this.cancelBlock(block, signal.aborted ? signal.reason : new Error('Committed tool arguments changed before execution'))
+    const attemptBlock = attempt?.ended ? attempt.calls.get(callId) : undefined
+    if (attemptBlock && !attemptBlock.taken && !attemptBlock.disabled && attemptBlock.flight) {
+      attempt!.calls.delete(callId)
+      if (attemptBlock.binding !== evolutionArgumentsBinding(args) || signal.aborted) {
+        this.cancelBlock(attemptBlock, signal.aborted ? signal.reason : new Error('Committed tool arguments changed before execution'))
+        return undefined
+      }
+      attemptBlock.taken = true
+      const abort = () => this.cancelBlock(attemptBlock, signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+      attemptBlock.releaseSignal = () => signal.removeEventListener('abort', abort)
+      let released = false
+      return {
+        flight: attemptBlock.flight,
+        release: () => {
+          if (released) return
+          released = true
+          attemptBlock.releaseSignal?.()
+          attemptBlock.releaseSignal = undefined
+          attempt!.blocks.delete(attemptBlock.index)
+          if (!attempt!.blocks.size && this.attempts.get(identity) === attempt) this.attempts.delete(identity)
+        },
+      }
+    }
+    const spec = this.speculative.get(callId)
+    const specBlock = spec?.completed && !spec.aborted && !spec.taken && spec.agent === identity ? spec.boundBlock : undefined
+    if (!spec || !specBlock || specBlock.taken || specBlock.disabled || !specBlock.flight) return undefined
+    this.speculative.delete(callId)
+    if (specBlock.binding !== evolutionArgumentsBinding(args) || signal.aborted) {
+      this.cancelBlock(specBlock, signal.aborted ? signal.reason : new Error('Speculative tool arguments changed before execution'))
       return undefined
     }
-    block.taken = true
-    const abort = () => this.cancelBlock(block, signal.reason)
+    spec.taken = true
+    specBlock.taken = true
+    const abort = () => this.cancelBlock(specBlock, signal.reason)
     signal.addEventListener('abort', abort, { once: true })
-    block.releaseSignal = () => signal.removeEventListener('abort', abort)
+    specBlock.releaseSignal = () => signal.removeEventListener('abort', abort)
     let released = false
     return {
-      flight: block.flight,
+      flight: specBlock.flight,
       release: () => {
         if (released) return
         released = true
-        block.releaseSignal?.()
-        block.releaseSignal = undefined
-        attempt!.blocks.delete(block.index)
-        if (!attempt!.blocks.size && this.attempts.get(identity) === attempt) this.attempts.delete(identity)
+        specBlock.releaseSignal?.()
+        specBlock.releaseSignal = undefined
+        spec.attempt.blocks.delete(specBlock.index)
       },
     }
   }
@@ -215,6 +366,7 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
   dispose(): void {
     this.stopped = true
     for (const agent of this.attempts.keys()) this.abortAgent(agent, new Error('Streaming evolution disposed'))
+    for (const callId of [...this.speculative.keys()]) this.abortSpeculative(callId, new Error('Streaming evolution disposed'))
   }
 
   /** Wait for cancellation/drain work; this method never publishes modules. */
@@ -234,9 +386,9 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
     return block
   }
 
-  private chunk(attempt: Attempt<Flight>, chunk: StreamChunk): void {
+  private chunk(attempt: Attempt<Flight>, chunk: StreamChunk, speculative = false): void {
     if (chunk.type === 'finish') {
-      if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+      if (!speculative && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
         this.abortAgent(attempt.agent, new Error(`Assistant stream finished: ${chunk.reason.kind}`))
       }
       return
@@ -257,6 +409,11 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
     if (chunk.type === 'tool-call-delta') {
       const block = this.block(attempt, chunk.index, 'tool')
       if (block.closed || block.disabled || block.kind !== 'tool') return
+      if (!speculative && chunk.id && this.hasReadySpeculative(attempt.agent, chunk.id)) {
+        // Race-won speculative calls already have a pre-warmed flight under this callId.
+        block.disabled = true
+        return
+      }
       block.id = chunk.id
       if (chunk.name) {
         if (block.name && block.name !== chunk.name) {
@@ -290,6 +447,10 @@ export class StreamingCodeEvolutionSession<Flight extends StreamingEvolutionFlig
       block.closed = true
       if (chunk.block.type === 'text' && !block.pendingSize && this.maxContextChars) {
         attempt.visibleText = (attempt.visibleText + chunk.block.text).slice(-this.maxContextChars)
+      }
+      if (!speculative && chunk.block.type === 'tool-call' && this.hasReadySpeculative(attempt.agent, chunk.block.id)) {
+        block.disabled = true
+        return
       }
       if (chunk.block.type !== 'tool-call' || chunk.block.name !== this.rootToolName) {
         this.cancelBlock(block, new Error('Stream block is not the root tool'))

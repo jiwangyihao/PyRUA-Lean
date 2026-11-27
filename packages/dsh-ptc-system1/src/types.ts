@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ToolBatchInput, ToolExecutionResult, ToolExecutor, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 export const MAX_REASON_CHARS = 4000
@@ -145,6 +146,16 @@ export interface System1Candidate {
   readonly description: string
 }
 
+export interface MainRequestTemplate {
+  readonly sessionId: string
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: AgentOptions['reasoningEffort']
+  readonly system?: string
+  readonly tools: readonly ToolSchema[]
+  readonly maxTokens?: number
+}
+
 export interface System1PrewriteInput {
   readonly runId: string
   readonly currentCode: string
@@ -152,6 +163,8 @@ export interface System1PrewriteInput {
   readonly context: string
   readonly agent: Agent
   readonly signal: AbortSignal
+  /** Live Main-Agent llm/stream envelope captured for isomorphic prewriting, when available. */
+  readonly mainRequest?: MainRequestTemplate
   /** Internal progress only: non-whitespace public text character counts, never text or reasoning. */
   readonly onVisibleText?: (characters: number) => void
 }
@@ -180,6 +193,8 @@ export interface System1AdmissionConfig {
   readonly maxContextChars?: number
   readonly maxChainedPrograms?: number
   readonly maxTokens?: number
+  /** Race in-flight prewrites against the next Main Agent llm/stream turn instead of aborting on program end. */
+  readonly raceWithMainAgent?: boolean
   readonly pricing?: System1TokenPricing
 }
 

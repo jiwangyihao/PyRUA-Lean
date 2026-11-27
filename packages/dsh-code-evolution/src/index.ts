@@ -141,6 +141,8 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
       })
       return () => { detach?.(); detachCatalog() }
     },
+    beginSpeculativeStream: (agent, callId) => streams?.beginSpeculative(agent, callId),
+    abortSpeculativeStream: (callId, reason) => streams?.abortSpeculative(callId, reason),
   }
   return service
 }
@@ -208,5 +210,6 @@ export type {
   PrimitiveContract,
   RepoLanguage,
   ResolveResult,
+  SpeculativeEvolutionStream,
   SubagentWorkResult,
 } from './types.js'

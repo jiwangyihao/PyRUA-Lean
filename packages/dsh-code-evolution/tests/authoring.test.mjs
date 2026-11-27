@@ -246,6 +246,8 @@ for (const language of ['python', 'typescript']) {
     assert.match(guidance.text, /proactively evolve it with @improve in that same turn before calling it/)
     assert.match(guidance.text, /Use @improve with an explicit generalize or parameterize direction/)
     assert.match(guidance.text, /abandoning skills for repeated raw primitive turns/)
+    assert.match(guidance.text, /cohesive multi-stage, rule-guarded action phases/)
+    assert.match(guidance.text, /maximize continuous physical execution time per turn/)
     assert.doesNotMatch(guidance.text, /@improve\s+\[error-handling\]/)
   })
 }

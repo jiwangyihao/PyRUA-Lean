@@ -9,7 +9,7 @@ import { ToolBatchExecutionError, ToolsService, defineTool } from '@deepseek-ai/
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
-import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, markAgentLoopRequest, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Config, createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
 import { buildAdmissionPrompt } from '../lib/evaluator.js'
 import { deadlineScope, ReadOnlySystem1Prewriter } from '../lib/prewriter.js'
@@ -73,8 +73,8 @@ async function fixture(options = {}) {
   const toolsFiber = await ctx.plugin(ToolsService)
   const session = Session.create(SessionId(`admission-${Math.random()}`))
   session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: options.task ?? 'Complete the ordered task using act; do not repeat completed actions.' }] }), { surfaceOp: 'append' })
-  const agent = { id: session.id, session, ctx, options: { provider: 'main-route', model: 'main-model' },
-    model: { current: () => ({ provider: 'main-route', model: 'main-model' }) } }
+  const agent = { id: session.id, session, ctx, options: { provider: 'main-route', model: 'main-model', ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}) },
+    model: { current: () => ({ provider: 'main-route', model: 'main-model', ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}) }) } }
   const service = createPtcSystem1Service(ctx, {
     provider: 'judge-route', model: 'judge-model',
     failClosed: options.failClosed ?? true,
@@ -215,19 +215,13 @@ test('an oversized host-only contract is declined silently, never reduced to a m
   } finally { await f.dispose() }
 })
 
-for (const [efforts, expected] of [
-  [['low', 'high', 'minimal'], 'minimal'],
-  [['off', 'high', 'low'], 'low'],
-  [['low', 'medium', 'high', 'xhigh'], 'low'],
-  [['provider-small', 'provider-large'], 'provider-small'],
-  [undefined, undefined],
-]) test(`prewriter selects ${expected ?? 'no reasoning override'} from ${efforts?.join(',') ?? 'no reasoning capability'}`, async () => {
-  const modelInfo = efforts ? { reasoning: { efforts: efforts.map(id => ({ id, name: id })) } } : {}
-  const f = await fixture({ modelInfo })
+for (const routeEffort of ['high', 'medium', undefined]) test(`prewriter preserves Main Agent route reasoningEffort=${routeEffort ?? 'default'} without downgrading to minimal/low`, async () => {
+  const modelInfo = { reasoning: { efforts: [{ id: 'minimal', name: 'Minimal' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }
+  const f = await fixture({ modelInfo, reasoningEffort: routeEffort })
   try {
     const prefix = mainVisibleMessages(f.agent)
     const pending = new ReadOnlySystem1Prewriter(f.ctx).prewrite({
-      agent: f.agent, runId: 'effort-selection', currentCode: primaryCode,
+      agent: f.agent, runId: 'effort-preservation', currentCode: primaryCode,
       context: 'TypeScript function body; tools.act({id:number}) is the only action.',
       signal: new AbortController().signal,
     })
@@ -236,16 +230,19 @@ for (const [efforts, expected] of [
     assert.equal(f.requests.length, 1)
     const request = f.requests[0]
     assert.equal(request.purpose, 'system1-prewrite')
-    assert.equal(request.reasoningEffort, expected)
-    assert.equal(Object.hasOwn(request, 'reasoningEffort'), expected !== undefined)
+    assert.equal(request.reasoningEffort, routeEffort)
+    assert.equal(Object.hasOwn(request, 'reasoningEffort'), routeEffort !== undefined)
     assert.deepEqual(request.tools, [])
-    assert.deepEqual(request.messages.slice(0, -1), prefix, 'metadata lookup cannot advance the captured main prefix')
+    assert.deepEqual(request.messages.slice(0, -1), prefix, 'async preparation cannot advance the captured main prefix')
     const prompt = request.messages.at(-1).content[0].text
     assert.match(prompt, /minimal 1-line factual guard note/)
     assert.match(prompt, /Do NOT summarize prior context/)
     assert.match(prompt, /do NOT demand unprovable negative visual guarantees/)
     assert.match(prompt, /brief action label/)
     assert.match(prompt, /idiomatic executable code/)
+    assert.match(prompt, /cohesive, multi-step, guard-checked physical continuation/)
+    assert.doesNotMatch(prompt, /~5-15 lines/)
+    assert.doesNotMatch(prompt, /execute one bounded physical step/)
     assert.match(prompt, /fresh admission evidence or checked in code before the dependent action/)
     assert.match(prompt, /concrete physical action primitive/)
     assert.match(prompt, /Do not mask errors, fabricate progress or add artificial waits/)
@@ -275,6 +272,7 @@ test('prewriter accepts a compact decline without executing or publishing it', a
 test('prewrite overlaps actual PTC actions; admit executes once through the canonical serial pipeline and genuine ledger', async () => {
   const actionStarted = Promise.withResolvers(), authorReady = Promise.withResolvers(), releaseAction = Promise.withResolvers()
   const f = await fixture({
+    reasoningEffort: 'high',
     async infer(request) {
       if (request.purpose === 'system1-prewrite') {
         await actionStarted.promise
@@ -314,7 +312,7 @@ test('prewrite overlaps actual PTC actions; admit executes once through the cano
     assert.ok(time('program2:start') >= time('system1-admission:end'))
     assert.match(contextText(result), /Executed the following admitted program/)
     assert.equal(f.requests.find(request => request.purpose === 'system1-prewrite').provider, 'main-route')
-    assert.equal(f.requests.find(request => request.purpose === 'system1-prewrite').reasoningEffort, 'low')
+    assert.equal(f.requests.find(request => request.purpose === 'system1-prewrite').reasoningEffort, 'high')
     const judgment = f.requests.find(request => request.purpose === 'system1-admission')
     assert.equal(judgment.provider, 'judge-route')
     assert.ok(judgment.messages.some(message => message.content.some(block => block.type === 'image')))
@@ -1417,4 +1415,522 @@ test('admission prompt judges candidate directly from shared context without fee
   assert.match(stoppedPrompt, /OPERATOR POLICY:\nKeep upright\./)
   assert.match(stoppedPrompt, /"stoppedEarly":true/)
   assert.match(stoppedPrompt, /"stopActualJudgment":true/)
+})
+
+test('default admission.prewriteTimeoutMs is 45000 in Config and cordis.patch.yml', async () => {
+  assert.equal(Config({}).admission.prewriteTimeoutMs, 45_000)
+  const overlay = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(overlay, /DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS \?\? 45000/)
+})
+
+// Real LlmRuntime + ToolsService + PtcExecutor race fixture for isomorphic prewriting and llm/stream races.
+async function raceFixture(options = {}) {
+  const ctx = new Context()
+  const calls = [], roots = [], adapterRequests = [], reservedCallIds = [], evoEvents = []
+  let program = 0, sequence = 0, open = true
+  ctx.provide('systemPrompt', { tools() {}, getSectionOrder() { return 0 } })
+  ctx.provide('workingDirectory', { async ensure() { return process.cwd() } })
+  ctx.provide('attachments', { async admitPromptContent(parts) {
+    return parts.map(part => part.type === 'image' ? { type: 'image', attachment } : part)
+  } })
+  const llmFiber = await ctx.plugin(LlmRuntime)
+  class TestAdapter extends LlmAdapter {
+    async resolveModel(provider, model) {
+      return { provider, id: model, name: model, reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' } }
+    }
+    async *stream(request) {
+      adapterRequests.push(request)
+      for await (const chunk of options.onStream(request)) yield chunk
+    }
+  }
+  const disposeAdapter = ctx.llm.registerAdapter(['main-route', 'judge-route'], new TestAdapter())
+  ctx.provide('ptcRuntime', {
+    language: 'typescript', programFormat: 'function-body', retainsState: false,
+    resolve(request) { return request }, release() {},
+    async run(request) {
+      try {
+        request.signal.throwIfAborted()
+        const value = await new AsyncFunction('tools', request.program)(request.bindings[0].functions)
+        return { logs: [], ...(value === undefined ? {} : { value }) }
+      } catch (error) { return { logs: [], error: { kind: request.signal.aborted ? 'abort' : 'runtime', message: error.message } } }
+    },
+  })
+  if (options.mockCodeEvolution) {
+    ctx.provide('codeEvolution', {
+      beginSpeculativeStream(_agent, callId) {
+        evoEvents.push({ type: 'begin', callId })
+        return {
+          push(chunk) { evoEvents.push({ type: 'push', callId, chunkType: chunk.type }) },
+          complete(args) { evoEvents.push({ type: 'complete', callId, args }) },
+          abort(reason) { evoEvents.push({ type: 'abort', callId, reason: reason instanceof Error ? reason.message : String(reason) }) },
+        }
+      },
+      abortSpeculativeStream(callId, reason) {
+        evoEvents.push({ type: 'abort-service', callId, reason: reason instanceof Error ? reason.message : String(reason) })
+      },
+    })
+  }
+  const toolsFiber = await ctx.plugin(ToolsService)
+  const session = Session.create(SessionId(`race-${Math.random()}`))
+  session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Complete multi-step action task.' }] }), { surfaceOp: 'append' })
+  const agent = {
+    id: session.id,
+    session,
+    ctx,
+    options: { provider: 'main-route', model: 'gpt-6-astra', reasoningEffort: 'high' },
+    model: { current: () => ({ provider: 'main-route', model: 'gpt-6-astra', reasoningEffort: 'high' }) },
+  }
+  const service = createPtcSystem1Service(ctx, {
+    provider: 'judge-route',
+    model: 'gpt-6-luna',
+    admission: {
+      enabled: true,
+      candidateWaitMs: 5000,
+      prewriteTimeoutMs: 45_000,
+      evaluateTimeoutMs: 5000,
+      maxChainedPrograms: 2,
+      ...options.admission,
+    },
+  })
+  if (options.evaluator) service.setEvaluator(options.evaluator)
+  ctx.tools.register(defineTool({
+    name: 'act', description: 'Perform action', parameters: { id: { type: 'number', required: true } },
+    output: { schema: { type: 'object', properties: { id: { type: 'number', required: true } }, additionalProperties: false }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    async execute(args, exec) {
+      calls.push(args.id)
+      if (options.action) await options.action(args.id, exec)
+      else await delay(5, undefined, { signal: exec.signal })
+      sequence++
+      return { id: args.id }
+    },
+  }))
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== 'run_code' || exec.parent !== undefined) return next()
+    program++
+    roots.push({ callId: exec.callId, code: exec.arguments.code })
+    return next()
+  })
+  service.registerMonitoredAction({ owner: 'race-fixture', toolName: 'act', captureObservation: async () => ({ state: { sequence }, program, sequence }) })
+  const detach = service.attachScope(ctx)
+  service.registerObservationProvider('race-fixture', async signal => {
+    signal.throwIfAborted()
+    return { state: { sequence }, program, sequence, images: [image] }
+  })
+  const mainTools = [
+    { name: 'run_code', description: 'Run TS code', parameters: { type: 'object', properties: { code: { type: 'string' }, description: { type: 'string' } }, required: ['code'] } },
+    { name: 'code_repo_search', description: 'Search repo', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+  ]
+  const canonical = new PtcExecutor(ctx, { maxParallelSubCalls: 1 }, () => 1)
+  const executor = service.wrapExecutor(canonical, {
+    canExecute: () => open,
+    isActionProgram: code => code.includes('tools.act(') && !code.includes('tools.finish('),
+    beforeSpeculativeExecute: async (_signal, callId) => { reservedCallIds.push(callId); return true },
+  })
+  async function runMainStream(signal = new AbortController().signal) {
+    const req = markAgentLoopRequest(Object.freeze({
+      provider: 'main-route',
+      model: 'gpt-6-astra',
+      reasoningEffort: 'high',
+      system: 'Exact Main Agent system prompt with Code Evolution catalog.',
+      tools: mainTools,
+      messages: session.deriveMessages(),
+      sessionId: session.id,
+      signal,
+    }))
+    const chunks = []
+    const assembler = new BlockAssembler()
+    for await (const chunk of ctx.llm.stream(req)) {
+      chunks.push(chunk)
+      assembler.push(chunk)
+    }
+    return { chunks, assembler, blocks: assembler.blocks(), finish: assembler.finish }
+  }
+  return {
+    ctx, service, session, agent, calls, roots, adapterRequests, reservedCallIds, evoEvents, mainTools, executor,
+    events: type => session.snapshotEvents().filter(e => e.type === type),
+    runMainStream,
+    execute(code, callId = ToolCallId(`main-call-${Math.random()}`), signal = new AbortController().signal) {
+      return executor.execute({
+        agent, signal, log: { turn: 1, step: 1 },
+        calls: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: JSON.stringify({ code, description: 'Main turn program' }) }],
+      })
+    },
+    async dispose() {
+      service.disposeAdmissions()
+      detach()
+      disposeAdapter()
+      await toolsFiber.dispose()
+      await llmFiber.dispose()
+    },
+  }
+}
+
+test('isomorphic Main-Agent prewriter mirrors exact system, tools, high reasoningEffort, captures read-only run_code, declines non-root tools/text, and drives speculative evolution stream', async () => {
+  let prewriteMode = 'run_code'
+  const f = await raceFixture({
+    mockCodeEvolution: true,
+    admission: { maxChainedPrograms: 1 },
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        if (prewriteMode === 'run_code') {
+          const args = JSON.stringify({ code: 'await tools.act({ id: 3 }); await tools.act({ id: 4 });', description: 'Multi-step continuation' })
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: ToolCallId('pw-call-1'), name: 'run_code', argumentsDelta: args }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('pw-call-1'), name: 'run_code', arguments: args } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        if (prewriteMode === 'non_root_tool') {
+          const args = JSON.stringify({ query: 'grasp' })
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: ToolCallId('pw-call-2'), name: 'code_repo_search', argumentsDelta: args }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('pw-call-2'), name: 'code_repo_search', arguments: args } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: 'Need fresh camera view first.' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-admission') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ admit: true, reason: 'Fresh post-state matches.' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      // Initial Main Agent turn so admission coordinator captures exact Main-Agent llm/stream envelope.
+      const mainArgs = JSON.stringify({ code: 'await tools.act({ id: 1 })', description: 'Turn 1' })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId('main-turn-1'), name: 'run_code', argumentsDelta: mainArgs }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('main-turn-1'), name: 'run_code', arguments: mainArgs } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    async action(id) {
+      // Let fast prewrite finish BEFORE act(1) ends -> triggers Fast Path with isomorphic prewriter!
+      if (id === 1) await delay(40)
+    },
+  })
+  try {
+    const turn1 = await f.runMainStream()
+    assert.equal(turn1.blocks[0].name, 'run_code')
+    // Execute Turn 1 -> Fast Path chains the multi-step prewritten program [3, 4]!
+    const res1 = await f.execute('await tools.act({ id: 1 })', ToolCallId('main-turn-1'))
+    assert.equal(res1.results[0].result.isError, false)
+    assert.deepEqual(f.calls, [1, 3, 4])
+
+    const prewriteReq = f.adapterRequests.find(r => r.purpose === 'system1-prewrite')
+    assert.ok(prewriteReq)
+    assert.equal(prewriteReq.provider, 'main-route')
+    assert.equal(prewriteReq.model, 'gpt-6-astra')
+    assert.equal(prewriteReq.reasoningEffort, 'high')
+    assert.equal(prewriteReq.system, 'Exact Main Agent system prompt with Code Evolution catalog.')
+    assert.deepEqual(prewriteReq.tools, f.mainTools)
+    assert.equal(prewriteReq.sessionId, f.session.id)
+    const promptText = prewriteReq.messages.at(-1).content[0].text
+    assert.match(promptText, /cohesive, multi-step, guard-checked physical continuation/)
+    assert.match(promptText, /@improve/)
+    assert.match(promptText, /@module/)
+    assert.doesNotMatch(promptText, /~5-15 lines/)
+    assert.ok(f.evoEvents.some(e => e.type === 'begin'))
+    assert.ok(f.evoEvents.some(e => e.type === 'complete'))
+
+    // Verify non-run_code tool call and text-only response are clean read-only declines.
+    const author = new ReadOnlySystem1Prewriter(f.ctx, f.service.config)
+    const template = {
+      sessionId: f.session.id, provider: 'main-route', model: 'gpt-6-astra',
+      reasoningEffort: 'high', system: 'Exact Main Agent system prompt with Code Evolution catalog.', tools: f.mainTools,
+    }
+    prewriteMode = 'non_root_tool'
+    const declinedTool = await author.prewrite({ agent: f.agent, runId: 'decline-tool', currentCode: 'await tools.act({ id: 1 })', context: '', signal: new AbortController().signal, mainRequest: template })
+    assert.equal(declinedTool, undefined)
+    assert.ok(f.evoEvents.some(e => e.type === 'abort' && e.callId === 'decline-tool'))
+
+    prewriteMode = 'text_only'
+    const declinedText = await author.prewrite({ agent: f.agent, runId: 'decline-text', currentCode: 'await tools.act({ id: 1 })', context: '', signal: new AbortController().signal, mainRequest: template })
+    assert.equal(declinedText, undefined)
+    assert.ok(f.evoEvents.some(e => e.type === 'abort' && e.callId === 'decline-text'))
+  } finally { await f.dispose() }
+})
+
+test('speculative race Case 1: in-flight prewriter is NOT aborted at action end, wins race against slower Main Agent, aborts Main Agent, yields valid run_code chunks, and executes cleanly', async () => {
+  const prewriteRelease = Promise.withResolvers()
+  const prewriteStarted = Promise.withResolvers()
+  const mainTurn2Started = Promise.withResolvers()
+  const mainTurn2Aborted = Promise.withResolvers()
+  let prewriteAborted = false
+  let mainStreamCount = 0
+  let prewriteCount = 0
+
+  const f = await raceFixture({
+    mockCodeEvolution: true,
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteCount++
+        if (prewriteCount > 1) {
+          yield { type: 'text-delta', index: 0, text: 'Task phase complete; inspect next view.' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+        prewriteStarted.resolve()
+        request.signal?.addEventListener('abort', () => { prewriteAborted = true }, { once: true })
+        await prewriteRelease.promise
+        request.signal?.throwIfAborted()
+        const args = JSON.stringify({ code: 'await tools.act({ id: 20 });', description: 'Speculative race winner' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('pw-race-win'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('pw-race-win'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (request.purpose === 'system1-admission') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ admit: true, reason: 'Fresh post-state approves race candidate.' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      if (mainStreamCount === 1) {
+        const args = JSON.stringify({ code: 'await tools.act({ id: 10 });', description: 'Turn 1' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('main-1'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('main-1'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      // Turn 2 fresh Main Agent (Racer A): emits a partial chunk then hangs until aborted by Racer B!
+      mainTurn2Started.resolve()
+      request.signal?.addEventListener('abort', () => mainTurn2Aborted.resolve(request.signal.reason), { once: true })
+      yield { type: 'text-delta', index: 0, text: 'FRESH_MAIN_BUFFERED_TEXT_MUST_BE_DISCARDED' }
+      await new Promise((_resolve, reject) => {
+        if (request.signal?.aborted) reject(request.signal.reason)
+        else request.signal?.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+      })
+    },
+    async action(id) {
+      if (id === 10) await prewriteStarted.promise
+    },
+  })
+  try {
+    await f.runMainStream()
+    // Execute Turn 1 while prewriter is STILL IN FLIGHT. Must return immediately (no 5000ms candidateWaitMs stall!) and NOT abort prewriter!
+    const t0 = performance.now()
+    const res1 = await f.execute('await tools.act({ id: 10 });', ToolCallId('main-1'))
+    const turn1Elapsed = performance.now() - t0
+    assert.equal(res1.results[0].result.isError, false)
+    assert.ok(turn1Elapsed < 1000, `Turn 1 must return immediately to race instead of blocking on candidateWaitMs (took ${turn1Elapsed}ms)`)
+    assert.equal(prewriteAborted, false, 'in-flight prewriter must NOT be aborted when Turn 1 finishes cleanly')
+    assert.deepEqual(f.calls, [10])
+
+    // Start Turn 2 Main Agent llm/stream (Racer A) in parallel with in-flight Racer B!
+    const turn2Promise = f.runMainStream()
+    await mainTurn2Started.promise
+    // Now Racer B finishes first and passes admission!
+    prewriteRelease.resolve()
+    const turn2 = await turn2Promise
+    assert.ok(await mainTurn2Aborted.promise, 'Racer A must be immediately aborted when Racer B wins')
+    assert.equal(turn2.finish.kind, 'tool-calls')
+    assert.equal(turn2.blocks.length, 1)
+    assert.equal(turn2.blocks[0].type, 'tool-call')
+    assert.equal(turn2.blocks[0].name, 'run_code')
+    assert.equal(JSON.parse(turn2.blocks[0].arguments).code, 'await tools.act({ id: 20 });')
+    assert.doesNotMatch(JSON.stringify(turn2.chunks), /FRESH_MAIN_BUFFERED_TEXT_MUST_BE_DISCARDED/)
+
+    const wonCallId = turn2.blocks[0].id
+    assert.deepEqual(f.reservedCallIds, [wonCallId], 'beforeSpeculativeExecute must reserve exact yielded callId')
+    assert.equal(f.events('plugin:dsh-ptc-system1/admission').filter(e => e.data.verdict.admit).length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start')[0].data.callId, wonCallId)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start')[0].data.precedingCallId, 'main-1')
+
+    // Now simulate dsh-agent-loop dispatching the yielded run_code call!
+    const res2 = await f.execute('await tools.act({ id: 20 });', wonCallId)
+    assert.equal(res2.results[0].result.isError, false)
+    assert.deepEqual(f.calls, [10, 20])
+    const execEnd = f.events('plugin:dsh-ptc-system1/execution-end')
+    assert.equal(execEnd.length, 1)
+    assert.equal(execEnd[0].data.callId, wonCallId)
+    assert.equal(execEnd[0].data.results[0].isError, false)
+  } finally { prewriteRelease.resolve(); await f.dispose() }
+})
+
+test('speculative race Case 2: Racer B denied by admission immediately flushes Racer A buffered chunks and streams the rest live with zero extra wait', async () => {
+  const prewriteRelease = Promise.withResolvers()
+  const prewriteStarted = Promise.withResolvers()
+  const mainChunk1Sent = Promise.withResolvers()
+  const mainChunk2Release = Promise.withResolvers()
+  let mainStreamCount = 0
+
+  const f = await raceFixture({
+    mockCodeEvolution: true,
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteStarted.resolve()
+        await prewriteRelease.promise
+        const args = JSON.stringify({ code: 'await tools.act({ id: 99 });', description: 'Denied candidate' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('pw-deny'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('pw-deny'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (request.purpose === 'system1-admission') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ admit: false, reason: 'Object drifted; replan.' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      if (mainStreamCount === 1) {
+        const args = JSON.stringify({ code: 'await tools.act({ id: 1 });', description: 'Turn 1' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('main-1'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('main-1'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'FRESH_PART_1:' }
+      mainChunk1Sent.resolve()
+      await mainChunk2Release.promise
+      yield { type: 'text-delta', index: 0, text: 'FRESH_PART_2' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'FRESH_PART_1:FRESH_PART_2' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+    async action() { await prewriteStarted.promise },
+  })
+  try {
+    await f.runMainStream()
+    await f.execute('await tools.act({ id: 1 });', ToolCallId('main-1'))
+
+    // Consume Turn 2 stream incrementally to prove FRESH_PART_1 flushes immediately upon Racer B denial!
+    const req2 = markAgentLoopRequest(Object.freeze({
+      provider: 'main-route', model: 'gpt-6-astra', reasoningEffort: 'high',
+      system: 'Exact Main Agent system prompt with Code Evolution catalog.',
+      tools: f.mainTools, messages: f.session.deriveMessages(), sessionId: f.session.id, signal: new AbortController().signal,
+    }))
+    const iter = f.ctx.llm.stream(req2)[Symbol.asyncIterator]()
+    const firstChunkPromise = iter.next()
+    await mainChunk1Sent.promise
+    // Deny Racer B while Racer A is still awaiting FRESH_PART_2!
+    prewriteRelease.resolve()
+    const first = await firstChunkPromise
+    assert.equal(first.done, false)
+    assert.equal(first.value.type, 'block-start')
+    const second = await iter.next()
+    assert.deepEqual(second.value, { type: 'text-delta', index: 0, text: 'FRESH_PART_1:' })
+    // Now release the rest of Racer A live!
+    mainChunk2Release.resolve()
+    const rest = []
+    for (;;) {
+      const item = await iter.next()
+      if (item.done) break
+      rest.push(item.value)
+    }
+    assert.ok(rest.some(c => c.type === 'text-delta' && c.text === 'FRESH_PART_2'))
+    assert.equal(rest.at(-1).type, 'finish')
+    assert.equal(f.reservedCallIds.length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.admit, false)
+    assert.ok(f.evoEvents.some(e => e.type === 'abort-service'), 'denied race candidate must abort speculative evolution stream')
+  } finally { prewriteRelease.resolve(); mainChunk2Release.resolve(); await f.dispose() }
+})
+
+test('speculative race Case 3: fresh Main Agent finishing first immediately aborts in-flight prewriter and delivers Main Agent chunks', async () => {
+  const prewriteStarted = Promise.withResolvers()
+  const prewriteAborted = Promise.withResolvers()
+  let mainStreamCount = 0
+
+  const f = await raceFixture({
+    mockCodeEvolution: true,
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteStarted.resolve()
+        request.signal?.addEventListener('abort', () => prewriteAborted.resolve(request.signal.reason), { once: true })
+        await new Promise((_resolve, reject) => {
+          if (request.signal?.aborted) reject(request.signal.reason)
+          else request.signal?.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        })
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      const args = JSON.stringify({ code: `await tools.act({ id: ${mainStreamCount} });`, description: `Main turn ${mainStreamCount}` })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    async action() { await prewriteStarted.promise },
+  })
+  try {
+    await f.runMainStream()
+    await f.execute('await tools.act({ id: 1 });', ToolCallId('main-1'))
+    const turn2 = await f.runMainStream()
+    assert.ok(await prewriteAborted.promise, 'in-flight prewriter must abort immediately when Racer A finishes first')
+    assert.equal(turn2.blocks[0].id, 'main-2')
+    assert.equal(JSON.parse(turn2.blocks[0].arguments).code, 'await tools.act({ id: 2 });')
+    assert.equal(f.reservedCallIds.length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+  } finally { await f.dispose() }
+})
+
+for (const fault of ['early-stop', 'runtime-error']) test(`speculative race Case 4: predecessor ${fault} aborts in-flight prewriter immediately and does NOT arm a race`, async () => {
+  const prewriteStarted = Promise.withResolvers()
+  const prewriteAborted = Promise.withResolvers()
+  let mainStreamCount = 0
+
+  const f = await raceFixture({
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteStarted.resolve()
+        request.signal?.addEventListener('abort', () => prewriteAborted.resolve(request.signal.reason), { once: true })
+        await new Promise((_resolve, reject) => {
+          if (request.signal?.aborted) reject(request.signal.reason)
+          else request.signal?.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        })
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify(fault === 'early-stop' ? { stop: true, reason: 'Grasp slipped' } : { stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      const args = JSON.stringify({ code: `await tools.act({ id: ${mainStreamCount} });`, description: `Main ${mainStreamCount}` })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    async action() {
+      await prewriteStarted.promise
+      if (fault === 'runtime-error') throw new Error('Simulated actuator fault')
+    },
+  })
+  try {
+    await f.runMainStream()
+    await f.execute('await tools.act({ id: 1 });', ToolCallId('main-1'))
+    assert.ok(await prewriteAborted.promise, `prewriter must abort immediately on predecessor ${fault}`)
+    // Turn 2 runs straight through Main Agent without any race or admission call!
+    const turn2 = await f.runMainStream()
+    assert.equal(turn2.blocks[0].id, 'main-2')
+    assert.equal(f.adapterRequests.filter(r => r.purpose === 'system1-admission').length, 0)
+    assert.equal(f.reservedCallIds.length, 0)
+  } finally { await f.dispose() }
 })

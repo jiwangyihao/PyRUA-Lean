@@ -91,9 +91,9 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
   body.reasoning_effort = effort
   // Ignore caller cache keys. Retain all 256 hash bits, but omit the shared
   // helper's s1- prefix: native OMP normalizes keys longer than 64 characters.
-  // Keep tool-free system1-prewrite on its own cache/session namespace so it never
-  // collides with main-session high-effort routing/state while preserving cross-turn prewrite cache hits.
-  const cacheSession = isAttributedPrewrite ? `${session}:system1-prewrite` : session
+  // Isolate only low-effort tool-free system1-prewrite from main's high-effort namespace;
+  // high-effort isomorphic system1-prewrite shares main's exact prompt_cache_key.
+  const cacheSession = isAttributedPrewrite && effort === 'low' ? `${session}:system1-prewrite` : session
   body.prompt_cache_key = sessionCacheKey(cacheSession).slice(3)
   return effort
 }

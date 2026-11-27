@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, LlmCallConfig, RequestMessage, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, LlmCallConfig, RequestMessage, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { recordSystem1 } from './audit.js'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import type { System1AdmissionInput, System1Config, System1EvaluateInput, System1Image, System1JudgeHistoryEntry, System1RawDecision, System1TokenPricing } from './types.js'
+import type { MainRequestTemplate, System1AdmissionInput, System1Config, System1EvaluateInput, System1Image, System1JudgeHistoryEntry, System1RawDecision, System1TokenPricing } from './types.js'
 import { buildSystem1Context } from './context.js'
 import type { System1ContextStats } from './context.js'
 
@@ -203,6 +203,167 @@ export async function inferSystem1Json(ctx: Context, input: System1InferenceInpu
         ...(context ? { context } : {}),
         ...(assembler.usage ? { usage: assembler.usage } : {}),
         ...(cost ? { cost } : {}), ...(errorText ? { error: errorText } : {}),
+      })
+    }
+  }
+}
+
+export interface System1PrewriteToolCallInput {
+  readonly agent: Agent
+  readonly runId: string
+  readonly rootToolName: string
+  readonly prompt: string
+  readonly signal: AbortSignal
+  readonly template: MainRequestTemplate
+  readonly prefix: readonly RequestMessage[]
+  readonly config: System1Config
+  readonly pricing?: System1TokenPricing
+  readonly maxOutputChars?: number
+  readonly maxTokens?: number
+  readonly onVisibleText?: (characters: number) => void
+  readonly onChunk?: (chunk: StreamChunk) => void
+}
+
+export interface System1PrewriteToolCallResult {
+  readonly toolCall?: {
+    readonly name: string
+    readonly arguments: string
+  }
+  readonly visibleText: string
+}
+
+/**
+ * Isomorphic read-only Main-Agent prewrite stream: uses the exact Main Agent
+ * provider, model, reasoning effort, system prompt, tools, sessionId, and
+ * committed visible message prefix, capturing a single root tool call without
+ * ever executing any tool.
+ */
+export async function inferSystem1PrewriteToolCall(
+  ctx: Context,
+  input: System1PrewriteToolCallInput,
+): Promise<System1PrewriteToolCallResult> {
+  input.signal.throwIfAborted()
+  const route = input.agent.model.current() ?? input.agent.options
+  const provider = route.provider ?? input.template.provider
+  const model = route.model ?? input.template.model
+  if (!provider || !model) throw new Error('System 1 prewrite requires a provider and model')
+  const effort = route.reasoningEffort ?? input.template.reasoningEffort
+  const maxTokens = input.template.maxTokens ?? input.maxTokens
+  const controller = new AbortController()
+  const signal = AbortSignal.any([input.signal, controller.signal])
+  const inferenceId = `s1-inference-${randomUUID()}`
+  const started = performance.now()
+  const assembler = new BlockAssembler()
+  const maxOutputChars = input.maxOutputChars ?? 65_536
+  let characters = 0
+  let status: System1InferenceEnd['status'] = 'error'
+  let errorText: string | undefined
+  let recorded = false
+  let context: System1ContextStats | undefined
+  try {
+    const built = await withAbort(buildSystem1Context(
+      ctx,
+      input.agent,
+      { text: input.prompt },
+      [],
+      input.config,
+      signal,
+      input.prefix,
+    ), signal)
+    const messages = built.messages
+    context = built.stats
+    signal.throwIfAborted()
+    const prepared = await withAbort(ctx.llm.prepareCall({
+      provider,
+      model,
+      ...(effort ? { reasoningEffort: effort } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    }, signal), signal)
+    signal.throwIfAborted()
+    recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/inference-start', {
+      inferenceId,
+      runId: input.runId,
+      purpose: 'system1-prewrite',
+      config: { provider, model },
+      context,
+      tools: [],
+    })
+    recorded = true
+    const stream = prepared.stream({
+      ...prepared.config,
+      messages,
+      ...(input.template.system !== undefined ? { system: input.template.system } : {}),
+      tools: [...input.template.tools],
+      signal,
+      sessionId: input.agent.session.id,
+      purpose: 'system1-prewrite',
+    })[Symbol.asyncIterator]()
+    let finished = false
+    try {
+      for (;;) {
+        const item = await withAbort(stream.next(), signal)
+        signal.throwIfAborted()
+        if (item.done) break
+        const chunk = item.value
+        if (chunk.type === 'reasoning-delta' || chunk.type === 'block-start' && chunk.blockType === 'reasoning'
+          || chunk.type === 'block-end' && chunk.block.type === 'reasoning') continue
+        if (chunk.type === 'text-delta') characters += chunk.text.length
+        if (chunk.type === 'tool-call-delta') characters += chunk.argumentsDelta.length
+        if (chunk.type === 'block-end') characters += JSON.stringify(chunk.block).length
+        if (characters > maxOutputChars) throw new Error('System 1 prewrite exceeded its output bound')
+        if (input.onVisibleText && (chunk.type === 'text-delta' || chunk.type === 'tool-call-delta')) {
+          const text = chunk.type === 'text-delta' ? chunk.text : chunk.argumentsDelta
+          let visibleChars = 0
+          for (const character of text) if (VISIBLE_CHARACTER.test(character)) visibleChars++
+          if (visibleChars) input.onVisibleText(visibleChars)
+        }
+        const safeChunk: StreamChunk = chunk.type === 'finish' ? { type: 'finish', reason: chunk.reason } : chunk
+        assembler.push(safeChunk)
+        input.onChunk?.(safeChunk)
+        if (chunk.type === 'finish') { finished = true; break }
+      }
+    } finally {
+      if (!finished) controller.abort(new Error('System 1 prewrite stream closed'))
+      const closing = stream.return?.()
+      if (closing) void closing.catch(() => {})
+    }
+    input.signal.throwIfAborted()
+    if (!finished || (assembler.finish.kind !== 'stop' && assembler.finish.kind !== 'tool-calls')) {
+      throw new Error(`System 1 prewrite ended with ${assembler.finish.kind}`)
+    }
+    const blocks: ContentBlock[] = assembler.blocks()
+    const visibleText = blocks.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+    const toolCalls = blocks.filter(block => block.type === 'tool-call')
+    status = 'completed'
+    if (toolCalls.length === 1 && toolCalls[0]!.name === input.rootToolName) {
+      return {
+        toolCall: { name: toolCalls[0]!.name, arguments: toolCalls[0]!.arguments },
+        visibleText,
+      }
+    }
+    // Text-only response, multi-tool batch, or any non-root tool (e.g. finish / repo read) is a clean read-only decline.
+    return { visibleText }
+  } catch {
+    errorText = input.signal.aborted ? 'System 1 inference aborted' : 'System 1 inference failed'
+    status = input.signal.aborted ? 'aborted' : 'error'
+    throw new Error(errorText)
+  } finally {
+    controller.abort(new Error('System 1 prewrite settled'))
+    if (recorded) {
+      const cost = usageCost(assembler.usage, input.pricing)
+      recordSystem1(input.agent.session, 'plugin:dsh-ptc-system1/inference-end', {
+        inferenceId,
+        runId: input.runId,
+        purpose: 'system1-prewrite',
+        provider,
+        model,
+        latencyMs: performance.now() - started,
+        status,
+        response: '',
+        ...(context ? { context } : {}),
+        ...(assembler.usage ? { usage: assembler.usage } : {}),
+        ...(cost ? { cost } : {}),
+        ...(errorText ? { error: errorText } : {}),
       })
     }
   }

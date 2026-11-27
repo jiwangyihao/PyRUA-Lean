@@ -652,6 +652,112 @@ function indexEvolutionFunctions(
   return index
 }
 
+function extractPythonStubNames(source: string): Set<string> {
+  const names = new Set<string>()
+  const lines = source.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const defMatch = /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(lines[i]!)
+    if (!defMatch) continue
+    const baseIndent = defMatch[1]!.replace(/\t/g, '    ').length
+    const fnName = defMatch[2]!
+    // Walk from the opening '(' to find the header-closing ':'.
+    let depth = 0
+    let headerLine = i
+    let colonPos = -1
+    outer: for (let r = i; r < lines.length; r++) {
+      const line = lines[r]!
+      let quote: string | null = null
+      for (let c = (r === i ? defMatch[0]!.length - 1 : 0); c < line.length; c++) {
+        const ch = line[c]!
+        if (quote) {
+          if (ch === '\\') { c++; continue }
+          if (line.startsWith(quote, c)) { c += quote.length - 1; quote = null }
+          continue
+        }
+        if (ch === '#') break
+        if (ch === '"' || ch === "'") {
+          quote = line.startsWith(ch.repeat(3), c) ? ch.repeat(3) : ch
+          c += quote.length - 1
+          continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') depth++
+        else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
+        else if (ch === ':' && depth === 0) { headerLine = r; colonPos = c; break outer }
+      }
+    }
+    if (colonPos < 0) continue
+    const trailing = lines[headerLine]!.slice(colonPos + 1).replace(/#.*$/, '').trim()
+    if (trailing) {
+      if (trailing === '...' || trailing === 'pass') names.add(fnName)
+      continue
+    }
+    // Scan indented body lines: allow optional docstring + single `...` or `pass` statement.
+    let sawStubMarker = false
+    let sawOther = false
+    let inDocQuote: string | null = null
+    let sawDocstring = false
+    for (let r = headerLine + 1; r < lines.length; r++) {
+      const raw = lines[r]!
+      const trimmed = raw.trim()
+      if (inDocQuote) {
+        if (raw.includes(inDocQuote)) inDocQuote = null
+        continue
+      }
+      if (!trimmed || trimmed.startsWith('#')) continue
+      const indent = raw.match(/^[ \t]*/)![0]!.replace(/\t/g, '    ').length
+      if (indent <= baseIndent) break
+      const stmt = trimmed.replace(/\s+#.*$/, '').trim()
+      if (!sawDocstring && !sawStubMarker && (stmt.startsWith('"""') || stmt.startsWith("'''") || stmt.startsWith('"') || stmt.startsWith("'"))) {
+        sawDocstring = true
+        const q = stmt.startsWith('"""') ? '"""' : stmt.startsWith("'''") ? "'''" : stmt[0]!
+        const rest = stmt.slice(q.length)
+        if (!rest.includes(q)) inDocQuote = q
+        continue
+      }
+      if (!sawStubMarker && (stmt === '...' || stmt === 'pass')) {
+        sawStubMarker = true
+        continue
+      }
+      sawOther = true
+      break
+    }
+    if (sawStubMarker && !sawOther && !inDocQuote) names.add(fnName)
+  }
+  return names
+}
+
+function extractEvolutionDirectives(source: string, language: 'typescript' | 'python'): {
+  declaredSkills: Set<string>
+  improvedSkills: Set<string>
+} {
+  const declaredSkills = new Set<string>()
+  const improvedSkills = new Set<string>()
+  const improveMarker = language === 'python' ? /^\s*#\s*@improve\s+([A-Za-z_$][A-Za-z0-9_$/.]*)/ : /^\s*\/\/\s*@improve\s+([A-Za-z_$][A-Za-z0-9_$/.]*)/
+  for (const line of source.split(/\r?\n/)) {
+    const improve = improveMarker.exec(line)
+    if (improve) {
+      const target = improve[1]!
+      const symbol = target.includes('.') ? target.slice(target.lastIndexOf('.') + 1) : target
+      if (JS_IDENT.test(symbol)) improvedSkills.add(symbol)
+    }
+  }
+  if (language === 'python') {
+    for (const name of extractPythonStubNames(source)) declaredSkills.add(name)
+  } else {
+    const tokens = programTokens(source, 'typescript')
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]!.literal || tokens[i]!.value !== 'declare') continue
+      let j = i + 1
+      if (tokens[j] && !tokens[j]!.literal && tokens[j]!.value === 'async') j++
+      if (tokens[j] && !tokens[j]!.literal && tokens[j]!.value === 'function'
+        && tokens[j + 1] && !tokens[j + 1]!.literal && JS_IDENT.test(tokens[j + 1]!.value)) {
+        declaredSkills.add(tokens[j + 1]!.value)
+      }
+    }
+  }
+  return { declaredSkills, improvedSkills }
+}
+
 /** Positive evidence of an exposed action; observations, finish, comments and opaque calls opt out. */
 export function containsPhysicalAction(
   ready: RobotReady,
@@ -663,6 +769,7 @@ export function containsPhysicalAction(
   const exposed = new Set(methods.filter(tool => tool.kind === 'method').map(tool => tool.name))
   const physical = (name: string): boolean => PHYSICAL_METHODS.has(name) && (!methods.length || exposed.has(name))
   const workspaceRoot = realDirectory(options?.workspace ?? ready.workspace)
+  const evolutionActive = Boolean(options?.evolutionRepoDir?.trim())
   const evolutionRepoRoot = realDirectory(options?.evolutionRepoDir)
   const roots = [workspaceRoot, evolutionRepoRoot].filter((root, idx, arr): root is string => !!root && arr.indexOf(root) === idx)
   const layers = options?.evolutionLayers?.length ? options.evolutionLayers : DEFAULT_EVOLUTION_LAYERS
@@ -718,10 +825,13 @@ export function containsPhysicalAction(
     const dottedModules = new Map<string, string>()
     const reExports: string[] = []
     const localDefs = new Set<string>()
+    const evolutionDirectives = depth === 0 && evolutionActive
+      ? extractEvolutionDirectives(source, language)
+      : { declaredSkills: new Set<string>(), improvedSkills: new Set<string>() }
     const value = (index: number): string | undefined => tokens[index]?.value
     const isIdent = (index: number): boolean => !!tokens[index] && !tokens[index]!.literal && JS_IDENT.test(tokens[index]!.value)
 
-    if (depth === 0 && evolutionRepoRoot) {
+    if (depth === 0 && evolutionActive) {
       for (let i = 0; i < tokens.length; i++) {
         if (tokens[i]!.literal) continue
         const tok = value(i)
@@ -735,7 +845,9 @@ export function containsPhysicalAction(
             localDefs.add(value(i + 1)!)
           }
         } else if (tok === 'def' || tok === 'class') {
-          if (isIdent(i + 1)) localDefs.add(value(i + 1)!)
+          if (isIdent(i + 1) && !(tok === 'def' && evolutionDirectives.declaredSkills.has(value(i + 1)!))) {
+            localDefs.add(value(i + 1)!)
+          }
         }
       }
     }
@@ -987,9 +1099,31 @@ export function containsPhysicalAction(
         }
       }
 
+      // Check invocations of newly declared or @improve'd Code Evolution skills in the composition.
+      if (evolutionActive && depth === 0 && isIdent(i) && value(i + 1) === '('
+        && value(i - 1) !== 'function' && value(i - 1) !== 'def' && !localDefs.has(value(i)!)) {
+        const name = value(i)!
+        if (evolutionDirectives.declaredSkills.has(name)) {
+          action = true
+          continue
+        }
+        if (evolutionDirectives.improvedSkills.has(name)) {
+          if (evolutionRepoRoot) {
+            const targetFile = getRepoFunctions().get(name)
+            if (targetFile && targetFile !== 'ambiguous') {
+              const outcome = inspectFile({ file: targetFile, root: evolutionRepoRoot }, depth + 1)
+              if (outcome === 'finish') return 'finish'
+            }
+          }
+          action = true
+          continue
+        }
+      }
+
       // Check bare invocations of unambiguous persisted Code Evolution repository functions.
       if (evolutionRepoRoot && (depth === 0 || current?.root === evolutionRepoRoot)
-        && isIdent(i) && value(i + 1) === '(' && !localDefs.has(value(i)!)) {
+        && isIdent(i) && value(i + 1) === '(' && value(i - 1) !== 'function' && value(i - 1) !== 'def'
+        && !localDefs.has(value(i)!)) {
         const targetFile = getRepoFunctions().get(value(i)!)
         if (targetFile && targetFile !== 'ambiguous') {
           const outcome = inspectFile({ file: targetFile, root: evolutionRepoRoot }, depth + 1)

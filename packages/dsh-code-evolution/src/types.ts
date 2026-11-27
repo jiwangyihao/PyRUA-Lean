@@ -2,6 +2,7 @@ import type { ToolExecutor, ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { GovernanceService } from './governance.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm/types'
 
 export type RepoLanguage = 'python' | 'typescript'
 export const DEFAULT_LAYERS = ['primitives', 'skills', 'workflows'] as const
@@ -143,6 +144,12 @@ export interface CodeEvolutionConfig {
   readonly rootToolName?: string
 }
 
+export interface SpeculativeEvolutionStream {
+  push(chunk: StreamChunk): void
+  complete(args: unknown): void
+  abort(reason?: unknown): void
+}
+
 export interface CodeEvolutionService {
   readonly language: RepoLanguage
   readonly repoDir: string
@@ -171,6 +178,8 @@ export interface CodeEvolutionService {
   ownsChild(sessionId: string): boolean
   readonly governance: GovernanceService
   attachScope(scope: Context): () => void
+  beginSpeculativeStream?(agent: Agent, callId: string): SpeculativeEvolutionStream | undefined
+  abortSpeculativeStream?(callId: string, reason?: unknown): void
 }
 
 declare module '@deepseek-ai/cordis' {

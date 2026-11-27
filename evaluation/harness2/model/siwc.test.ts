@@ -632,3 +632,80 @@ test('sequential high main and low system1-prewrite on the same DSH session neve
     assert.equal(seen[2]!.cacheKey, seen[0]!.cacheKey)
   } finally { router.close() }
 })
+
+test('high-effort isomorphic system1-prewrite with tools shares main prompt_cache_key and emits zero configuration_update', async () => {
+  const sharedSession = 'gateway:pyrualean-high-iso-session'
+  const baseHeaders = {
+    'x-dsh-session-id': 'pyrualean-high-iso-session',
+    'x-pyrua-episode': 'ep-iso',
+    'x-pyrua-request-id': 'req-iso',
+  }
+  const runCodeTool = {
+    type: 'function',
+    function: {
+      name: 'run_code',
+      parameters: { type: 'object', properties: { code: { type: 'string' }, description: { type: 'string' } }, required: ['code'], additionalProperties: false },
+    },
+  }
+  for (const codeEvolutionLow of [false, true]) {
+    const mainBody: Record<string, any> = { reasoning_effort: 'high', tools: [runCodeTool] }
+    const prewriteBody: Record<string, any> = { reasoning_effort: 'high', tools: [runCodeTool] }
+    const prewriteNoToolsBody: Record<string, any> = { reasoning_effort: 'high', tools: [] }
+    assert.equal(prepareSiwcChat(mainBody, sharedSession, new Headers(baseHeaders), codeEvolutionLow), 'high')
+    assert.equal(prepareSiwcChat(prewriteBody, sharedSession, new Headers({ ...baseHeaders, 'x-pyrua-role': 'system1-prewrite' }), codeEvolutionLow), 'high')
+    assert.equal(prepareSiwcChat(prewriteNoToolsBody, sharedSession, new Headers({ ...baseHeaders, 'x-pyrua-role': 'system1-prewrite' }), codeEvolutionLow), 'high')
+    assert.equal(prewriteBody.prompt_cache_key, mainBody.prompt_cache_key)
+    assert.equal(prewriteNoToolsBody.prompt_cache_key, mainBody.prompt_cache_key)
+    assert.equal(prewriteBody.prompt_cache_key, sessionCacheKey(sharedSession).slice(3))
+  }
+  const auth = authFixture()
+  const model = siwcModel(getBundledModels('openai-codex').find(candidate => candidate.id === SIWC_MODEL))
+  const call = { type: 'function_call', id: 'fc_iso', call_id: 'call_iso', name: 'run_code', arguments: '{"code":"await tools.move_to({})","description":"move"}', status: 'completed' }
+  const upstream = event('response.created', { response: { id: 'resp_iso', status: 'in_progress', output: [] } }) +
+    event('response.output_item.added', { output_index: 0, item: { ...call, arguments: '', status: 'in_progress' } }) +
+    event('response.function_call_arguments.delta', { output_index: 0, item_id: call.id, delta: call.arguments }) +
+    event('response.function_call_arguments.done', { output_index: 0, item_id: call.id, arguments: call.arguments }) +
+    event('response.output_item.done', { output_index: 0, item: call }) +
+    event('response.completed', { response: { id: 'resp_iso', status: 'completed', output: [call],
+      usage: { input_tokens: 100, output_tokens: 15, input_tokens_details: { cached_tokens: 95 }, output_tokens_details: { reasoning_tokens: 5 } } } })
+  const seen: { effort: string; cacheKey: string; tools: number; hasConfigUpdate: boolean; sessionHeader: string | null }[] = []
+  const transport = createSiwcTransport(auth.storage, async (_url, init) => {
+    const wire = JSON.parse(init?.body as string)
+    const headers = new Headers(init?.headers)
+    seen.push({
+      effort: wire.reasoning.effort,
+      cacheKey: wire.prompt_cache_key,
+      tools: Array.isArray(wire.tools) ? wire.tools.length : 0,
+      hasConfigUpdate: Array.isArray(wire.input) && wire.input.some((entry: any) => entry?.type === 'configuration_update'),
+      sessionHeader: headers.get('session-id'),
+    })
+    return sseResponse(upstream)
+  })
+  const router = createAuthGatewayRouter({ storage: transport.storage,
+    resolveModel: id => id === SIWC_MAIN_SELECTOR ? model : undefined, listModels: () => [model], fetch: transport.fetch })
+  try {
+    const turns = [
+      { headers: new Headers(baseHeaders), messages: [{ role: 'user', content: 'Turn 1 main' }] },
+      { headers: new Headers({ ...baseHeaders, 'x-pyrua-role': 'system1-prewrite' }), messages: [{ role: 'user', content: 'Turn 1 main' }, { role: 'user', content: 'Speculative next turn' }] },
+      { headers: new Headers(baseHeaders), messages: [{ role: 'user', content: 'Turn 1 main' }, { role: 'user', content: 'Turn 2 main' }] },
+    ]
+    for (const turn of turns) {
+      const body: Record<string, any> = { model: SIWC_MAIN_SELECTOR, reasoning_effort: 'high', stream: true, messages: turn.messages, tools: [runCodeTool] }
+      const effort = prepareSiwcChat(body, sharedSession, turn.headers, true)
+      assert.equal(effort, 'high')
+      const attempt = createChatAttempt(new AbortController()), wire = createSiwcWireReceipt()
+      const response = await transport.run(attempt, wire, effort, () => router.route(
+        new Request('http://127.0.0.1/v1/chat/completions', requestInit(body)), 'fixture'))
+      assert.equal(response.status, 200)
+      await response.text()
+      assert.equal(wire.response_status, 'completed')
+      assert.equal(wire.reasoning_effort, 'high')
+    }
+    const expectedKey = sessionCacheKey(sharedSession).slice(3)
+    assert.deepEqual(seen, [
+      { effort: 'high', cacheKey: expectedKey, tools: 1, hasConfigUpdate: false, sessionHeader: expectedKey },
+      { effort: 'high', cacheKey: expectedKey, tools: 1, hasConfigUpdate: false, sessionHeader: expectedKey },
+      { effort: 'high', cacheKey: expectedKey, tools: 1, hasConfigUpdate: false, sessionHeader: expectedKey },
+    ])
+  } finally { router.close() }
+})

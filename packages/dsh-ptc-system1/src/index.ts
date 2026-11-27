@@ -63,13 +63,14 @@ export const Config: z<System1Config> = z.object({
   pricing: TokenPricing,
   admission: z.object({
     enabled: z.boolean().default(false),
-    prewriteTimeoutMs: z.number().default(15_000),
+    prewriteTimeoutMs: z.number().default(45_000),
     candidateWaitMs: z.number().default(2000),
     evaluateTimeoutMs: z.number().default(12_000),
     maxCandidateChars: z.number().default(16_384),
     maxContextChars: z.number().default(32_768),
     maxChainedPrograms: z.number().default(3),
-    maxTokens: z.number().default(4096),
+    maxTokens: z.number().default(16_384),
+    raceWithMainAgent: z.boolean(),
     pricing: TokenPricing,
   }),
 })
@@ -163,7 +164,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
       history.record(agentId, entry)
       if (entry.verdict.actualJudgment) ctx.emit?.('system1/judgment', { agentId, entry, retained: history.recent(agentId).includes(entry) })
     },
-    clearAgentHistory(agentId) { history.clear(agentId); summaries.delete(agentId) },
+    clearAgentHistory(agentId) { history.clear(agentId); summaries.delete(agentId); admission.clearAgent(agentId) },
     registerObservationProvider(owner, capture) {
       if (observationProvider) throw new Error(`System 1 observation provider is already registered by ${observationProvider.owner}`)
       const provider = { owner, capture }
@@ -222,12 +223,13 @@ export { OpenAIDecisionsSystem1Evaluator } from './decisions.js'
 export { System1JudgeHistory, buildSystem1Context, mainVisibleMessages, decisionsInput } from './context.js'
 export type { System1ContextStats } from './context.js'
 export { System1AdmissionCoordinator } from './admission.js'
-export { ReadOnlySystem1Prewriter, SYSTEM1_PREWRITE_SCHEMA } from './prewriter.js'
-export { inferSystem1Json, usageCost } from './inference.js'
-export type { System1InferenceInput, System1InferenceEnd, System1InferencePurpose } from './inference.js'
+export { ReadOnlySystem1Prewriter, SYSTEM1_PREWRITE_SCHEMA, DEFAULT_PREWRITE_TIMEOUT_MS } from './prewriter.js'
+export { inferSystem1Json, inferSystem1PrewriteToolCall, usageCost } from './inference.js'
+export type { System1InferenceInput, System1InferenceEnd, System1InferencePurpose, System1PrewriteToolCallInput, System1PrewriteToolCallResult } from './inference.js'
 export { RunMonitorScope, System1StopError, installSystem1Hooks } from './monitor.js'
 export { MAX_REASON_CHARS } from './types.js'
 export type {
+  MainRequestTemplate,
   MonitoredActionObservationContext,
   MonitoredActionSpec,
   PtcSystem1Service,
