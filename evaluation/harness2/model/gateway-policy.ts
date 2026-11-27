@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 
-export const MAX_BODY_BYTES = 32 * 1024 * 1024
+export const MAX_REQUEST_BODY_BYTES = 128 * 1024 * 1024
+export const MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024
 export const LEGACY_MAIN_SELECTOR = 'openai-codex/gpt-6-astra'
 export const SIWC_MAIN_SELECTOR = 'openai-siwc-sg/gpt-6-astra'
 export const safeId = (value: string | null) => value && /^[\w.:/-]{1,200}$/.test(value) ? value : null
@@ -29,7 +30,7 @@ export function guardRequest(request: Request, expectedAuthorization: Buffer): R
   return gatewayError(new GatewayError(404, 'not_found'))
 }
 
-export async function readJsonBody(message: Request | Response, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
+export async function readJsonBody(message: Request | Response, maxBytes = message instanceof Response ? MAX_RESPONSE_BODY_BYTES : MAX_REQUEST_BODY_BYTES): Promise<unknown> {
   const declared = Number(message.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > maxBytes) throw new GatewayError(413, 'body_too_large')
   if (!message.body) throw new GatewayError(400, 'invalid_json')

@@ -32,6 +32,21 @@ test('bounded reader rejects malformed and oversized JSON, including chunked bod
   assert.deepEqual(await readJsonBody(new Response('{"ok":true}')), { ok: true })
 })
 
+test('long local transcripts above 32 MiB are accepted only as requests', async () => {
+  const block = new Uint8Array(1024 * 1024).fill(32)
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < 33; i++) controller.enqueue(block)
+      controller.enqueue(new TextEncoder().encode('{"messages":[]}'))
+      controller.close()
+    },
+  })
+  assert.deepEqual(await readJsonBody(new Request('http://localhost/', { method: 'POST', body: stream })), { messages: [] })
+  const oversize = new Request('http://localhost/', { method: 'POST', headers: { 'content-length': String(128 * 1024 * 1024 + 1) } })
+  await assert.rejects(readJsonBody(oversize), { status: 413 })
+  await assert.rejects(readJsonBody(new Response('{}', { headers: { 'content-length': String(32 * 1024 * 1024 + 1) } })), { status: 413 })
+})
+
 test('CLI probing and chat-only operation require explicit opt-in; origin is not a destination override', () => {
   assert.deepEqual(gatewayOptions([], {}), { directory: undefined, mainModel: LEGACY_MAIN_SELECTOR, authProvider: undefined, authOrigin: undefined, probe: false, allowChatOnly: false, codeEvolutionLow: false })
   const options = gatewayOptions(['--probe-decisions', '/tmp/private-fixture', '--allow-chat-only', '--decisions-auth-provider', 'platform-alias', '--decisions-auth-origin', 'https://api.openai.com'], {})

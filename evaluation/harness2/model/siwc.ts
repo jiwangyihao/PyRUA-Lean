@@ -9,7 +9,7 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build'
 import { toModelSpec } from '@oh-my-pi/pi-catalog/provider-models/bundled-references'
 import type { FetchImpl } from '@oh-my-pi/pi-utils'
 import type { ChatAttempt } from './chat-transport'
-import { GatewayError, MAX_BODY_BYTES, readJsonBody, safeId, sessionCacheKey } from './gateway-policy'
+import { GatewayError, MAX_RESPONSE_BODY_BYTES, readJsonBody, safeId, sessionCacheKey } from './gateway-policy'
 
 export const SIWC_PROVIDER = 'openai-siwc-sg'
 export const SIWC_MODEL = 'gpt-6-astra'
@@ -183,7 +183,7 @@ function observeSiwcSse(receipt: SiwcWireReceipt) {
     if (!value) frame()
     else if (value.startsWith('data:')) data += `${value.slice(5).replace(/^ /, '')}\n`
     else if (value.startsWith('event:')) event = value.slice(6).trim()
-    if (data.length + pending.length > MAX_BODY_BYTES) fail('siwc_sse_frame_too_large')
+    if (data.length + pending.length > MAX_RESPONSE_BODY_BYTES) fail('siwc_sse_frame_too_large')
   }
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(bytes, output) {
@@ -194,7 +194,7 @@ function observeSiwcSse(receipt: SiwcWireReceipt) {
         pending = pending.slice(newline + 1)
         line(next)
       }
-      if (pending.length + data.length > MAX_BODY_BYTES) fail('siwc_sse_frame_too_large')
+      if (pending.length + data.length > MAX_RESPONSE_BODY_BYTES) fail('siwc_sse_frame_too_large')
       output.enqueue(bytes)
     },
     flush() {

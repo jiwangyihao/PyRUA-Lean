@@ -12,7 +12,7 @@ import { setLogForwarder } from '@oh-my-pi/pi-utils/logger'
 import { observedUsage, catalogEquivalentUsd, suppressUnknownUsage, chatUsageStream } from './usage.mjs'
 import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
-import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
+import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
 import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
@@ -86,7 +86,7 @@ const billing = {
 const active = new Set<AbortController>()
 
 const server = Bun.serve({
-  hostname: '127.0.0.1', port: 0, idleTimeout: 255, maxRequestBodySize: MAX_BODY_BYTES,
+  hostname: '127.0.0.1', port: 0, idleTimeout: 255, maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   error() { return gatewayError(new GatewayError(502, 'gateway_request_failed')) },
   async fetch(request): Promise<Response> {
     const path = new URL(request.url).pathname
