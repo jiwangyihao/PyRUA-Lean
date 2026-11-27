@@ -14,6 +14,7 @@ import { parseFunctionSignature } from '../lib/contract.js'
 import { StreamingDeclarationParser } from '../lib/stream-parser.js'
 import { validateModuleSyntax } from '../lib/indexer.js'
 import { unfinishedTurnContext } from '../lib/fork-context.js'
+import { buildImplementPrompt, buildImprovePrompt } from '../lib/subagent.js'
 
 async function setup(t, language, config = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'evolution-authoring-'))
@@ -226,4 +227,213 @@ test('code-evolution executor strips explicit null optional run_code control arg
   })
   assert.deepEqual(seen[0][0], { code: 'return 1', description: 'test' })
   assert.deepEqual(seen[0][1], { code: 'return 2', description: 'test2', timeoutMs: 5000, sandbox_permissions: 'workspace-write', justification: 'ok' })
+})
+
+for (const language of ['python', 'typescript']) {
+  test(`${language}: authoring guidance covers parameterization, rule-based guards, structured diagnostics, and @improve over raw-primitive fallback`, async t => {
+    const { ctx } = await setup(t, language)
+    const assembled = await ctx.systemPrompt.assemble()
+    const guidance = assembled.sections.find(section => section.name === 'code-evolution:authoring')
+    assert.ok(guidance)
+    assert.match(guidance.text, /cleanly parameterized signatures/)
+    assert.match(guidance.text, language === 'python'
+      ? /optional keyword parameters \(or a trailing opts dict\) with sensible defaults/
+      : /optional trailing opts object with sensible defaults/)
+    assert.match(guidance.text, /rule-based runtime guards and structured outcomes/)
+    assert.match(guidance.text, /non-arrival, stall, lost contact\/hold, premature termination/)
+    assert.match(guidance.text, /ok\/reached, failedStage, reason/)
+    assert.match(guidance.text, /Before invoking a cataloged function for the first time in the current session/)
+    assert.match(guidance.text, /proactively evolve it with @improve in that same turn before calling it/)
+    assert.match(guidance.text, /Use @improve with an explicit generalize or parameterize direction/)
+    assert.match(guidance.text, /abandoning skills for repeated raw primitive turns/)
+    assert.doesNotMatch(guidance.text, /@improve\s+\[error-handling\]/)
+  })
+}
+
+test('subagent implementer and improver prompts encourage rule-based error handling and parameterization while preserving concise native-primitive code', () => {
+  const base = {
+    language: 'typescript',
+    primitiveContract: null,
+    catalogSummary: 'Repository is empty.',
+    agent: {},
+    signal: new AbortController().signal,
+  }
+  const implementPrompt = buildImplementPrompt({
+    ...base,
+    layer: 'skills',
+    modulePath: 'skills/safe_place',
+    existingModuleSource: null,
+    declaration: {
+      name: 'placeItem',
+      signature: 'async function placeItem(destination: number[], opts?: PlaceOptions): Promise<PlaceResult>',
+      spec: 'Place held item with clearance, hold verification, and diagnostics.',
+      isAsync: true,
+    },
+  })
+  const improvePrompt = buildImprovePrompt({
+    ...base,
+    record: {
+      layer: 'skills',
+      modulePath: 'skills/safe_place',
+      filePath: '/repo/skills/safe_place.ts',
+      language: 'typescript',
+      source: 'export async function placeItem(destination: number[]) { return { ok: true } }',
+      digest: 'abc123',
+      imports: [],
+      functions: [],
+    },
+    targetSymbol: {
+      id: 'skills/safe_place.placeItem',
+      layer: 'skills',
+      modulePath: 'skills/safe_place',
+      name: 'placeItem',
+      isAsync: true,
+      signature: 'async function placeItem(destination: number[])',
+      doc: '',
+      filePath: '/repo/skills/safe_place.ts',
+      digest: 'abc123',
+    },
+    guidance: 'Add opts with sensible defaults, mid-carry hold check, and structured diagnostics.',
+    request: {
+      target: 'skills/safe_place.placeItem',
+      direction: ['generalize', 'parameterize'],
+      targetSignature: 'async function placeItem(destination: number[], opts?: PlaceOptions): Promise<PlaceResult>',
+      guidance: 'Add opts with sensible defaults, mid-carry hold check, and structured diagnostics.',
+    },
+  })
+
+  for (const prompt of [implementPrompt, improvePrompt]) {
+    assert.match(prompt, /30–90 lines/)
+    assert.match(prompt, /bloated class hierarchies/)
+    assert.match(prompt, /unrequested duplicate \*WithOptions/)
+    assert.match(prompt, /rule-based runtime error handling and parameterization/)
+    assert.match(prompt, /arrival\/progress\/stall checks/)
+    assert.match(prompt, /held-state or post-action verification/)
+    assert.match(prompt, /honor every optional parameter or opts field with explicit safe defaults/)
+    assert.match(prompt, /structured diagnostic fields/)
+    assert.match(prompt, /Preserve native primitive efficiency/)
+    assert.match(prompt, /step_clip, tol, max_steps/)
+    assert.match(prompt, /parameter defaults, tunable option fields, and return\/failure diagnostic fields/)
+    assert.doesNotMatch(prompt, /sprawling option interfaces, or redundant defensive boilerplate/)
+  }
+})
+
+test('TypeScript catalog expands multi-field Options + structured diagnostic Result interfaces, inline object-literal types, and vague-return shapes cleanly', async t => {
+  const { service, store } = await setup(t, 'typescript', { maxCatalogPromptChars: 8000 })
+  const source = [
+    'export type StageName = "precheck" | "approach" | "release";',
+    'export interface PlaceOptions {',
+    '  clearanceZ?: number;',
+    '  retreatZ?: number;',
+    '  tol?: number;',
+    '  maxSteps?: number;',
+    '  stepClip?: number;',
+    '  releaseSteps?: number;',
+    '  verifyHold?: boolean;',
+    '}',
+    'export interface PlaceResult {',
+    '  ok: boolean;',
+    '  reached: boolean;',
+    '  released: boolean;',
+    '  failedStage?: string;',
+    '  reason?: string;',
+    '  finalPosition?: number[];',
+    '}',
+    '/** Move held item above destination, descend, release, and optionally retreat; defaults: clearanceZ=0.12, tol=0.02, maxSteps=120, stepClip=0.05, releaseSteps=12, verifyHold=true. */',
+    'export async function placeItem(destination: number[], opts: PlaceOptions = {}): Promise<PlaceResult> {',
+    '  return { ok: true, reached: true, released: true, finalPosition: destination };',
+    '}',
+    '/** Inline-typed variant with multi-line options and diagnostics. */',
+    'export async function placeInline(',
+    '  destination: number[],',
+    '  opts?: {',
+    '    clearanceZ?: number; // meters above target',
+    '    retreatZ?: number;',
+    '    tol?: number;',
+    '    maxSteps?: number;',
+    '  },',
+    '): Promise<{',
+    '  ok: boolean;',
+    '  failedStage?: StageName;',
+    '  reason?: string;',
+    '}> {',
+    '  return { ok: true };',
+    '}',
+    '/** Vague-return skill surfacing diagnostic keys from return literals. */',
+    'export async function checkedStep(target: number[]): Promise<Record<string, unknown>> {',
+    '  if (!target.length) return { ok: false, failedStage: "precheck", reason: "empty target" } as Record<string, unknown>;',
+    '  return { ok: true, finalPosition: target };',
+    '}',
+    'export interface BaseMotionOptions { tol?: number; stepClip?: number; }',
+    'export interface TransitOptions extends BaseMotionOptions { clearanceZ?: number; }',
+    '/** Move with inherited motion options. */',
+    'export async function transitTo(target: number[], opts: TransitOptions = {}): Promise<{ ok: boolean }> {',
+    '  return { ok: true };',
+    '}',
+  ].join('\n')
+  await store.writeModule({ modulePath: 'skills/place_ops', source, expectedDigest: null, operation: 'implement', reason: 'parameterized catalog contract fixture' })
+  const catalog = await service.formatCatalogSummary()
+
+  const placeLine = catalog.split('\n').find(line => line.includes('skills/place_ops.placeItem:'))
+  assert.ok(placeLine)
+  for (const field of ['clearanceZ?: number', 'retreatZ?: number', 'tol?: number', 'maxSteps?: number', 'stepClip?: number', 'releaseSteps?: number', 'verifyHold?: boolean']) {
+    assert.ok(placeLine.includes(field), `expected option field ${field} in ${placeLine}`)
+  }
+  for (const field of ['ok: boolean', 'reached: boolean', 'released: boolean', 'failedStage?: string', 'reason?: string', 'finalPosition?: number[]']) {
+    assert.ok(placeLine.includes(field), `expected result field ${field} in ${placeLine}`)
+  }
+  assert.ok(placeLine.includes('verifyHold=true.'), 'full 1-line JSDoc with defaults should remain intact')
+
+  const inlineLine = catalog.split('\n').find(line => line.includes('skills/place_ops.placeInline:'))
+  assert.ok(inlineLine)
+  assert.doesNotMatch(inlineLine, /meters above target/)
+  assert.match(inlineLine, /opts\?: \{ clearanceZ\?: number; retreatZ\?: number; tol\?: number; maxSteps\?: number \}/)
+  assert.match(inlineLine, /Promise<\{ ok: boolean; failedStage\?: StageName; reason\?: string \}>/)
+  assert.match(inlineLine, /StageName="precheck" \| "approach" \| "release"/)
+
+  const checkedLine = catalog.split('\n').find(line => line.includes('skills/place_ops.checkedStep:'))
+  assert.ok(checkedLine)
+  assert.match(checkedLine, /\[returns \{ ok, failedStage, reason, finalPosition \}\]/)
+
+  const transitLine = catalog.split('\n').find(line => line.includes('skills/place_ops.transitTo:'))
+  assert.ok(transitLine)
+  assert.match(transitLine, /TransitOptions=BaseMotionOptions & \{ clearanceZ\?: number \}/)
+  assert.match(transitLine, /BaseMotionOptions=\{ tol\?: number; stepClip\?: number \}/)
+})
+
+test('Python catalog preserves optional keyword defaults and informative 1-line docstrings cleanly', async t => {
+  const { service, store } = await setup(t, 'python', { maxCatalogPromptChars: 4000 })
+  const source = [
+    'async def place_item(',
+    '    destination: list[float],',
+    '    *,',
+    '    clearance_z: float = 0.12,',
+    '    retreat_z: float | None = None,',
+    '    tol: float = 0.02,',
+    '    max_steps: int = 120,',
+    '    step_clip: float = 0.05,',
+    '    verify_hold: bool = True,',
+    ') -> dict[str, object]:',
+    '    """Place held item with clearance, hold check, and optional retreat; returns {ok, reached, released, failed_stage, reason, final_position} with safe defaults.',
+    '',
+    '    Extra paragraph omitted from catalog.',
+    '    """',
+    '    return {"ok": True, "reached": True, "released": True, "failed_stage": None, "reason": None, "final_position": destination}',
+  ].join('\n')
+  await store.writeModule({ modulePath: 'skills/place_ops', source, expectedDigest: null, operation: 'implement', reason: 'python parameterized catalog fixture' })
+  const catalog = await service.formatCatalogSummary()
+  const line = catalog.split('\n').find(entry => entry.includes('skills/place_ops.place_item:'))
+  assert.ok(line)
+  for (const snippet of [
+    'clearance_z: float=0.12',
+    'retreat_z: float | None=None',
+    'tol: float=0.02',
+    'max_steps: int=120',
+    'step_clip: float=0.05',
+    'verify_hold: bool=True',
+    'returns {ok, reached, released, failed_stage, reason, final_position} with safe defaults.',
+  ]) {
+    assert.ok(line.includes(snippet), `expected ${snippet} in ${line}`)
+  }
+  assert.doesNotMatch(catalog, /Extra paragraph omitted/)
 })

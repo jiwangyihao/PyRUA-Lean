@@ -41,12 +41,13 @@ function renderPrimitiveSection(contract: PrimitiveContract | null): string {
   return lines.join('\n')
 }
 
-function buildImplementPrompt(input: ImplementTaskInput): string {
+export function buildImplementPrompt(input: ImplementTaskInput): string {
   return [
     `You are a Code Evolution Implementer sub-agent writing ${input.language} module ${input.modulePath} (layer: ${input.layer}).`,
-    'Write concise, direct, idiomatic code (typically ~20–60 lines). Implement ONLY the requested exported function(s) matching the exact declared name, async modifier, parameter list, and return type—do NOT invent unrequested secondary *WithOptions wrapper functions, sprawling option interfaces, or redundant defensive boilerplate beyond essential input sanity checks.',
+    'Write concise, direct, idiomatic code (typically ~30–90 lines). Implement ONLY the requested exported function(s) matching the exact declared name, async modifier, parameter list, and return type—do NOT invent bloated class hierarchies or unrequested duplicate *WithOptions wrapper functions.',
+    'Build solid rule-based runtime error handling and parameterization matching the declared signature: validate inputs and episode/environment state cleanly; apply concrete, composable stage checks (preconditions, arrival/progress/stall checks, held-state or post-action verification, optional safe post-action clearance/retreat when supported by declared parameters, and bounded retry only when declared and safe); honor every optional parameter or opts field with explicit safe defaults so callers can tune behavior without editing code; and return crisp structured diagnostic fields (within the declared return type, e.g., ok/reached, failedStage, reason, and key final state) when a stage fails or stops early rather than failing silently.',
     'Preserve native primitive efficiency: invoke host motion/control primitives directly using their native parameters (such as step_clip, tol, max_steps) rather than splitting ordinary motions into slow micro-segmented loops or polling state inside tight loops, unless the declaration explicitly requires chunking.',
-    'Give each exported function a concise 1-line JSDoc/docstring summarizing parameter semantics and exact return fields/shape so callers can invoke it directly from the catalog without reading the file.',
+    'Give each exported function a concise 1-line JSDoc/docstring clearly stating parameter defaults, tunable option fields, and return/failure diagnostic fields so callers can invoke it cleanly from the catalog without reading the file.',
     'Reuse lower-layer or same-layer functions from the repository catalog whenever appropriate; NEVER import from higher layers or create circular imports.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE module file source (preserving any existing functions if the module already exists).',
     renderPrimitiveSection(input.primitiveContract),
@@ -57,11 +58,12 @@ function buildImplementPrompt(input: ImplementTaskInput): string {
   ].join('\n\n')
 }
 
-function buildImprovePrompt(input: ImproveTaskInput): string {
+export function buildImprovePrompt(input: ImproveTaskInput): string {
   return [
     `You are a Code Evolution Improver sub-agent refactoring ${input.language} function ${input.targetSymbol.id} in module ${input.record.modulePath} (layer: ${input.record.layer}).`,
-    'Apply the Main Agent improvement guidance with concise, direct, idiomatic code (avoid bloated wrapper classes, unrequested secondary *WithOptions exports, or slow micro-segmented motion loops).',
-    'Preserve native primitive efficiency and give the exported function a crisp 1-line JSDoc/docstring stating parameters and exact return fields/shape.',
+    'Apply the Main Agent improvement guidance with concise, direct, idiomatic code (typically ~30–90 lines; avoid bloated class hierarchies, unrequested duplicate *WithOptions exports, or slow micro-segmented motion loops).',
+    'Strengthen rule-based runtime error handling and parameterization matching the target signature: validate inputs and episode/environment state; enforce stage checks (preconditions, arrival/progress/stall checks, held-state or post-action verification, optional safe clearance/retreat or bounded retry when declared and safe); honor every optional parameter or opts field with explicit safe defaults; and return crisp structured diagnostic fields on failure or early stop rather than failing silently.',
+    'Preserve native primitive efficiency (use native primitive parameters such as step_clip, tol, max_steps directly) and give the exported function a crisp 1-line JSDoc/docstring clearly stating parameter defaults, tunable option fields, and return/failure diagnostic fields.',
     'Preserve all other unrelated functions in the module unchanged. NEVER import from higher layers or create circular dependencies.',
     'Return ONLY JSON matching {source, summary} containing the COMPLETE updated module file source.',
     renderPrimitiveSection(input.primitiveContract),

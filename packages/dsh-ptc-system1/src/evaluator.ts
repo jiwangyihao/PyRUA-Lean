@@ -130,16 +130,21 @@ export function normalizeAdmissionVerdict(raw: unknown, evaluator: string, laten
 
 export function buildAdmissionPrompt(input: System1AdmissionInput): string {
   const views = input.actualPostState.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
+  const { actualJudgment: stopActualJudgment, ...runSummary } = input.previousRunSummary
+  const previousRun = {
+    ...runSummary,
+    ...(runSummary.stoppedEarly ? { stopActualJudgment } : {}),
+    steps: runSummary.steps.map(step => ({
+      ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
+    })),
+  }
   return [
     'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
-    'The author made a prediction before the predecessor finished. Use the completed result, measured post-state and current camera views to resolve its assumptions now; the prediction is not a second observation.',
-    'Evaluate whether starting this next action now is safe and consistent with current evidence, not whether eventual task success or grasp retention is already proven. Distinguish entry conditions from postconditions and account for inline runtime guards the candidate checks before moving. Admit a safe, bounded next step (such as closing at a reached aligned pose, a short low-speed diagnostic lift or pull after non-empty closure, a vertical retreat after release or push, or advancing to an already-localized clear waypoint) when the predecessor finished cleanly and actual post-state and camera views satisfy its starting conditions—even if earlier attempts before this clean predecessor needed replanning. Do not admit a violated material starting precondition, contradicted visual or measured state, repeated action, unresolved hazard, or terminal state.',
-    `OPERATOR POLICY:\n${input.policy}`,
+    'You already have the exact committed main-agent conversation context above. Judge CANDIDATE CODE directly against that shared main-agent context, the completed PREVIOUS RUN, the fresh ACTUAL POST STATE, and the attached camera views. Prior turns\' [System 1 Admission] notices or non-stopping monitor notes (stop=false) are historical only and do not invalidate a clean current predecessor.',
+    'Evaluate whether starting CANDIDATE CODE now is a safe, well-grounded, unfinished next step—not whether eventual task success, future grasp retention, or post-release stability is already proven. Distinguish starting conditions from postconditions and account for the inline runtime guards CANDIDATE CODE checks before acting. Admit a safe, bounded next step—open-gripper approach or lowering toward a localized target, closing at a reached aligned pose, a short low-speed verification lift or pull after non-empty closure, carrying or lowering a held object toward a localized placement waypoint (on_table=false while carrying in the air is normal), guarded release when ACTUAL POST STATE reports tabletop support and alignment (e.g., on_table=true and target group flag true with non-empty grip), vertical retreat after release or tabletop push (closed empty fingers and unfinished task flags are normal during push/retreat), or a documented skill/macro continuation—whenever PREVIOUS RUN completed cleanly without fault, ACTUAL POST STATE is consistent with starting the step, and no visible collision, drop, slip, misalignment, or capture fault contradicts it. Trust simulator-measured state flags unless camera views positively show a drop, wrong target, or hazard; do NOT reject merely because an occluded region (such as space beneath a held object, the base contact point, or behind the robot arm/wrist) cannot be negatively proven clear from a single camera view. Reject ONLY when there is a positive contradiction or clear starting-condition violation: predecessor fault/error/early-stop, target move not reached (reached=false) or far off target, missed grasp or collapsed empty fingers when holding is required, visible drop/slip/collision/misalignment, already finished (success=true) or redundant action, or corrupt/unusable required camera views.',
+    ...(input.policy.trim() ? [`OPERATOR POLICY:\n${input.policy.trim()}`] : []),
     `CANDIDATE CODE:\n${input.candidateCode}`,
-    `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
-    `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
-      ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
-    })) })}`,
+    `PREVIOUS RUN:\n${JSON.stringify(previousRun)}`,
     `CURRENT STEP: ACTUAL POST STATE:\n${JSON.stringify({ ...input.actualPostState, images: undefined })}`,
     views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
   ].join('\n\n')

@@ -11,6 +11,7 @@ import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Config, createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
+import { buildAdmissionPrompt } from '../lib/evaluator.js'
 import { deadlineScope, ReadOnlySystem1Prewriter } from '../lib/prewriter.js'
 
 const candidate = { candidateCode: 'await tools.act({ id: 3 })', assumedContextSummary: 'Actions one and two completed successfully.', description: 'Perform the next action' }
@@ -240,7 +241,9 @@ for (const [efforts, expected] of [
     assert.deepEqual(request.tools, [])
     assert.deepEqual(request.messages.slice(0, -1), prefix, 'metadata lookup cannot advance the captured main prefix')
     const prompt = request.messages.at(-1).content[0].text
-    assert.match(prompt, /succinct, evidence-relevant preconditions/)
+    assert.match(prompt, /minimal 1-line factual guard note/)
+    assert.match(prompt, /Do NOT summarize prior context/)
+    assert.match(prompt, /do NOT demand unprovable negative visual guarantees/)
     assert.match(prompt, /brief action label/)
     assert.match(prompt, /idiomatic executable code/)
     assert.match(prompt, /fresh admission evidence or checked in code before the dependent action/)
@@ -1380,4 +1383,38 @@ test('prewriter prompt authorizes concise calls to documented workspace and cata
     assert.match(prompt, /\.\/skills\/\.\.\./)
     assert.match(prompt, /evolved skill modules/i)
   } finally { await f.dispose() }
+})
+
+test('admission prompt judges candidate directly from shared context without feeding a prose ASSUMED START CONTEXT summary', () => {
+  const prompt = buildAdmissionPrompt({
+    candidateCode: 'if (!s.success) await tools.move_delta({ dxyz: [0, 0, -0.05] });',
+    assumedContextSummary: 'PROSE_SUMMARY_SENTINEL: Fresh views must prove clear space beneath the bottle without tipping.',
+    actualPostState: { state: { step: 1, success: false }, images: [image] },
+    previousRunSummary: { runId: 's1-prev', stoppedEarly: false, stopReason: null, actualJudgment: false, steps: [], verdicts: [], errors: [] },
+    policy: '',
+    signal: new AbortController().signal,
+    agent: {},
+    runId: 's1-adm-check',
+  })
+  assert.doesNotMatch(prompt, /ASSUMED START CONTEXT/)
+  assert.doesNotMatch(prompt, /PROSE_SUMMARY_SENTINEL/)
+  assert.doesNotMatch(prompt, /"actualJudgment":false/)
+  assert.doesNotMatch(prompt, /OPERATOR POLICY:/)
+  assert.match(prompt, /exact committed main-agent conversation context above/)
+  assert.match(prompt, /CANDIDATE CODE:\n/)
+  assert.match(prompt, /PREVIOUS RUN:\n/)
+  assert.match(prompt, /CURRENT STEP: ACTUAL POST STATE:\n/)
+  const stoppedPrompt = buildAdmissionPrompt({
+    candidateCode: 'await tools.move_delta({ dxyz: [0, 0, 0.1] });',
+    assumedContextSummary: 'ignored',
+    actualPostState: { state: { step: 2, success: false } },
+    previousRunSummary: { runId: 's1-prev-stop', stoppedEarly: true, stopReason: 'collision', actualJudgment: true, steps: [], verdicts: [], errors: [] },
+    policy: 'Keep upright.',
+    signal: new AbortController().signal,
+    agent: {},
+    runId: 's1-adm-stop-check',
+  })
+  assert.match(stoppedPrompt, /OPERATOR POLICY:\nKeep upright\./)
+  assert.match(stoppedPrompt, /"stoppedEarly":true/)
+  assert.match(stoppedPrompt, /"stopActualJudgment":true/)
 })
