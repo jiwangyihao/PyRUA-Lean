@@ -467,6 +467,7 @@ export class System1AdmissionCoordinator {
         ...(request.reasoningEffort !== undefined ? { reasoningEffort: request.reasoningEffort } : {}),
         ...(request.system !== undefined ? { system: request.system } : {}),
         tools: [...request.tools],
+        ...(request.toolHistory !== undefined ? { toolHistory: request.toolHistory } : {}),
         ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
       })
     }

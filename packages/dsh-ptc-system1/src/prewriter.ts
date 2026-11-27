@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { inferSystem1Json, inferSystem1PrewriteToolCall } from './inference.js'
-import { mainVisibleMessages } from './context.js'
+import { mainIsomorphicPrewritePrefix, mainVisibleMessages } from './context.js'
 import type { System1Candidate, System1Config, System1PrewriteInput, System1Prewriter } from './types.js'
 
 export const DEFAULT_PREWRITE_TIMEOUT_MS = 45_000
@@ -84,8 +84,16 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     const config = this.config.admission ?? {}
     const maxContextChars = config.maxContextChars ?? 32_768
     if (input.currentCode.length > maxContextChars) return undefined
+    const route = input.agent.model.current() ?? input.agent.options
+    const sameMainRoute = Boolean(
+      input.mainRequest
+      && route.provider === input.mainRequest.provider
+      && route.model === input.mainRequest.model,
+    )
     // Capture before the first await so the authoring boundary stays fixed at submission.
-    const prefix = mainVisibleMessages(input.agent)
+    const prefix = sameMainRoute
+      ? mainIsomorphicPrewritePrefix(input.agent)
+      : mainVisibleMessages(input.agent)
     const hostContext = prefix.some(message => message.content.some(block => block.type === 'text' && block.text === input.context))
       ? '' : input.context
     // A host-only contract is mandatory evidence, not a head/tail summary.
@@ -140,7 +148,6 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
         }
       }
 
-      const route = input.agent.model.current() ?? input.agent.options
       const prompt = [
         'Draft a self-contained next PTC program for the next safe physical continuation while the current program is still executing, using the visible main-session prefix captured at submission.',
         'The host ONLY executes speculative candidates that invoke at least one concrete physical action primitive (such as motion, grasping, manipulation, navigation, or invoking/declaring/improving an action skill) and do not call finish; read-only inspection-only scripts are unconditionally skipped by the host.',

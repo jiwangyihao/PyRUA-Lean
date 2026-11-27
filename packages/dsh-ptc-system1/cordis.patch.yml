@@ -7,6 +7,7 @@
         decisionsEndpoint: !!js process.env.PYRUALEAN_DECISIONS_URL
         decisionsModel: !!js process.env.DSH_PTC_SYSTEM1_DECISIONS_MODEL || 'gpt-6-luna'
         recentJudgmentsWindow: 3
+        prefixMaxImages: !!js Number(process.env.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES ?? 6)
         stopThreshold: 0.70
         admitThreshold: 0.75
         provider: !!js process.env.DSH_PTC_SYSTEM1_PROVIDER

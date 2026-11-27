@@ -123,8 +123,11 @@ export async function inferSystem1Json(ctx: Context, input: System1InferenceInpu
           input: input.context.sourceInput, history: input.context.history, config: input.context.config, signal,
         }) ?? Promise.resolve(), signal)
       }
+      const contextConfig = input.purpose === 'system1-prewrite'
+        ? { ...input.context.config, prefixMaxImages: undefined }
+        : input.context.config
       const built = await withAbort(buildSystem1Context(ctx, input.agent,
-        { text: `${input.prompt}\n\n${instruction}`, images: input.images }, input.context.history, input.context.config, signal, input.context.prefix), signal)
+        { text: `${input.prompt}\n\n${instruction}`, images: input.images }, input.context.history, contextConfig, signal, input.context.prefix), signal)
       messages = built.messages
       context = built.stats
     } else {
@@ -261,12 +264,14 @@ export async function inferSystem1PrewriteToolCall(
   let recorded = false
   let context: System1ContextStats | undefined
   try {
+    // Never cap prefix images on isomorphic system1-prewrite so it shares the exact Main-Agent KV cache prefix.
+    const prewriteContextConfig: System1Config = { ...input.config, prefixMaxImages: undefined }
     const built = await withAbort(buildSystem1Context(
       ctx,
       input.agent,
       { text: input.prompt },
       [],
-      input.config,
+      prewriteContextConfig,
       signal,
       input.prefix,
     ), signal)
@@ -294,6 +299,7 @@ export async function inferSystem1PrewriteToolCall(
       messages,
       ...(input.template.system !== undefined ? { system: input.template.system } : {}),
       tools: [...input.template.tools],
+      ...(input.template.toolHistory !== undefined ? { toolHistory: input.template.toolHistory } : {}),
       signal,
       sessionId: input.agent.session.id,
       purpose: 'system1-prewrite',

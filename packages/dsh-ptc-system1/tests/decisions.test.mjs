@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import { createPtcSystem1Service, OpenAIDecisionsSystem1Evaluator, RunMonitorScope } from '../lib/index.js'
 import { ADMISSION_QUESTIONS, MONITOR_QUESTIONS, validateDecisionsEndpoint, validateDecisionsResponse } from '../lib/decisions.js'
 import { decisionsInput, mainVisibleMessages } from '../lib/context.js'
+import { buildAdmissionPrompt } from '../lib/evaluator.js'
+import { createUserMessage, offloadedImageText } from '@deepseek-ai/dsh-llm'
 import { admissionInput, contextFixture, currentArguments, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
 const savedEnvironments = new WeakMap()
@@ -330,4 +332,48 @@ for (const admission of [false, true]) test(`Decisions ${admission ? 'admission'
   assert.match(prefix[0].content[0].text, /Exact assembled system prompt/)
   assert.match(prefix.at(-1).content.at(-1).text, /CURRENT COMMITTED TOOL CALL/)
   assert.match(f.calls[0].body.input[end.context.prefixWireItems].content[0].text, /RECENT SYSTEM 1 JUDGMENT/)
+})
+
+test('Decisions evaluator enforces prefixMaxImages on wire without reading dropped images or mutating session', async t => {
+  const f = evaluatorFixture(t, { config: { prefixMaxImages: 1 }, history: [judgment('old-run', 1)] })
+  f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [
+    { type: 'text', text: 'Latest turn camera.' },
+    { type: 'image', attachment: f.ref('newest-prefix-cam') },
+  ] }), { surfaceOp: 'append' })
+  const before = JSON.stringify(f.session.deriveMessages())
+
+  await f.evaluator.evaluate(monitorInput(f.agent))
+  assert.equal(f.calls.length, 1)
+  const { body } = f.calls[0]
+  const end = f.session.snapshotEvents().at(-1).data
+  const wirePrefix = body.input.slice(0, end.context.prefixWireItems)
+  const wirePrefixImages = wirePrefix.flatMap(item => item.content ?? item.output ?? []).filter(part => part.type === 'input_image')
+  const wireAllImages = body.input.flatMap(item => item.content ?? item.output ?? []).filter(part => part.type === 'input_image')
+  assert.equal(end.context.prefixImages, 1)
+  assert.equal(wirePrefixImages.length, 1)
+  // 1 prefix image + 1 history image + 2 current images = 4 total wire images.
+  assert.equal(wireAllImages.length, 4)
+  // Only the 1 retained prefix image + 1 history image + 2 current images were read from attachments (not the 2 dropped prefix images).
+  assert.deepEqual(f.reads.map(ref => ref.name), ['newest-prefix-cam', 'old-run-step-1-front', 'current-front', 'current-wrist'])
+  const wirePrefixText = wirePrefix.flatMap(item => item.content ?? item.output ?? []).filter(part => part.type === 'input_text' || part.type === 'output_text').map(part => part.text)
+  assert.ok(wirePrefixText.includes(offloadedImageText(f.ref('initial-front'))))
+  assert.ok(wirePrefixText.includes(offloadedImageText(f.ref('state-front'))))
+  assert.equal(JSON.stringify(f.session.deriveMessages()), before)
+})
+
+test('ADMISSION_QUESTIONS and buildAdmissionPrompt calibrate multi-stage evolved skills while preserving strict rejection rules', () => {
+  for (const question of ADMISSION_QUESTIONS) {
+    assert.match(question.instructions, /\.\/skills\/\.\.\./)
+    assert.match(question.instructions, /@improve/)
+    assert.match(question.instructions, /declare/)
+    assert.match(question.instructions, /inline runtime guards/)
+    assert.match(question.instructions, /precondition|contradiction/i)
+  }
+  const f = contextFixture()
+  const prompt = buildAdmissionPrompt(admissionInput(f.agent))
+  assert.match(prompt, /\.\/skills\/\.\.\./)
+  assert.match(prompt, /@improve/)
+  assert.match(prompt, /declare/)
+  assert.match(prompt, /inline runtime guards/)
+  assert.match(prompt, /Reject ONLY when there is a positive contradiction/)
 })

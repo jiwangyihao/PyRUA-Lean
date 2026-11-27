@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
-import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ToolBatchInput, ToolExecutionResult, ToolExecutor, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 export const MAX_REASON_CHARS = 4000
@@ -153,6 +153,7 @@ export interface MainRequestTemplate {
   readonly reasoningEffort?: AgentOptions['reasoningEffort']
   readonly system?: string
   readonly tools: readonly ToolSchema[]
+  readonly toolHistory?: GenerateOptions['toolHistory']
   readonly maxTokens?: number
 }
 
@@ -235,6 +236,8 @@ export interface System1Config {
   readonly contextMaxBytes?: number
   readonly contextMaxImages?: number
   readonly contextMaxPixels?: number
+  /** Maximum un-offloaded images kept from the shared main-session prefix for System 1 judges. Undefined keeps all. */
+  readonly prefixMaxImages?: number
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: AgentOptions['reasoningEffort']

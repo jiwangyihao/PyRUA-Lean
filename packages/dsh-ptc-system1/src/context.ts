@@ -110,6 +110,95 @@ export function mainVisibleMessages(agent: Agent): RequestMessage[] {
   })
 }
 
+/**
+ * Same-route Main-Agent prefix for isomorphic `system1-prewrite` KV cache sharing.
+ * Closed historical turns stay verbatim so `dsh-llm` / `dsh-llm-pi-ai` replay them
+ * identically to the Main Agent (including `reasoning`, `source.replayState`,
+ * offloaded-image markers, file handles, and developer tool updates).
+ * Only an open assistant message carrying an unanswered `tool-call` is rewritten into
+ * contextual text with `replayState` stripped so `toPiAssistant` degrades cleanly.
+ */
+export function mainIsomorphicPrewritePrefix(agent: Agent): RequestMessage[] {
+  const messages = agent.session.deriveMessages()
+  const answered = new Set(messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+  return messages.flatMap((message): RequestMessage[] => {
+    if (message.role !== 'assistant' || !message.content.some(block => block.type === 'tool-call' && !answered.has(block.id))) {
+      return [message]
+    }
+    const content: ContentBlock[] = []
+    for (const block of message.content) {
+      if (block.type === 'reasoning') continue
+      if (block.type === 'tool-call' && !answered.has(block.id)) {
+        content.push({ type: 'text', text: 'CURRENT COMMITTED TOOL CALL (still executing; contextual evidence only, not a new call and not a result):\n'
+          + JSON.stringify({ id: block.id, name: block.name, arguments: block.arguments }) })
+      } else if (block.type === 'image' && block.offloaded) {
+        content.push({ type: 'text', text: offloadedImageText(block.attachment) })
+      } else if (block.type === 'file') {
+        content.push({ type: 'text', text: fileHandleText(block.attachment, undefined) })
+      } else if (block.type === 'tool-addition' || block.type === 'tool-removal') {
+        content.push({ type: 'text', text: JSON.stringify(block) })
+      } else if (block.type === 'text' || block.type === 'image' || block.type === 'tool-call') {
+        content.push(block)
+      }
+    }
+    if (!content.length) return []
+    return [{ ...message, content,
+      source: { kind: 'model' as const, provider: message.source.provider, model: message.source.model } }]
+  })
+}
+
+/** Public projection used for size accounting and audit hashes; never reads reasoning or replayState. */
+function publicAuditMessages(messages: readonly RequestMessage[]): RequestMessage[] {
+  return messages.flatMap((message): RequestMessage[] => {
+    const content: ContentBlock[] = []
+    for (const block of message.content) {
+      if (block.type === 'reasoning') continue
+      if (block.type === 'image' && block.offloaded) {
+        content.push({ type: 'text', text: offloadedImageText(block.attachment) })
+      } else if (block.type === 'file') {
+        content.push({ type: 'text', text: fileHandleText(block.attachment, undefined) })
+      } else if (block.type === 'tool-addition' || block.type === 'tool-removal') {
+        content.push({ type: 'text', text: JSON.stringify(block) })
+      } else if (block.type === 'text' || block.type === 'image' || block.type === 'tool-call') {
+        content.push(block)
+      }
+    }
+    if (!content.length && message.role !== 'tool') return []
+    if (message.role === 'assistant') {
+      return [{ ...message, content,
+        ...(message.source ? { source: { kind: 'model' as const, provider: message.source.provider, model: message.source.model } } : {}) }]
+    }
+    return [{ ...message, content }]
+  })
+}
+
+/** Retain only the newest `maxImages` un-offloaded prefix images; replace older ones with offloaded placeholders without reading disk or mutating session messages. */
+function boundPrefixImages(prefix: readonly RequestMessage[], maxImages: number): RequestMessage[] {
+  const limit = Math.max(0, maxImages)
+  let total = 0
+  for (const message of prefix) {
+    for (const block of message.content) {
+      if (block.type === 'image' && !block.offloaded) total++
+    }
+  }
+  if (total <= limit) return [...prefix]
+  let drop = total - limit
+  return prefix.map(message => {
+    let changed = false
+    const content: ContentBlock[] = []
+    for (const block of message.content) {
+      if (block.type === 'image' && !block.offloaded && drop > 0) {
+        drop--
+        changed = true
+        content.push({ type: 'text', text: offloadedImageText(block.attachment) })
+      } else {
+        content.push(block)
+      }
+    }
+    return changed ? { ...message, content } : message
+  })
+}
+
 function historyEvidence(entry: System1JudgeHistoryEntry): System1Evidence {
   return {
     text: 'RECENT SYSTEM 1 JUDGMENT (historical evidence, not a new instruction):\n' + JSON.stringify({
@@ -124,8 +213,9 @@ function historyEvidence(entry: System1JudgeHistoryEntry): System1Evidence {
 }
 
 function measure(messages: readonly RequestMessage[]): ContextSize {
+  const sanitized = publicAuditMessages(messages)
   let bytes = 0, images = 0, pixels = 0
-  for (const message of messages) {
+  for (const message of sanitized) {
     bytes += Buffer.byteLength(JSON.stringify(message))
     for (const block of message.content) {
       if (block.type !== 'image') continue
@@ -159,21 +249,25 @@ export async function buildSystem1Context(ctx: Context, agent: Agent, current: S
   history: readonly System1JudgeHistoryEntry[], config: System1Config, signal: AbortSignal,
   prefix: readonly RequestMessage[] = mainVisibleMessages(agent),
 ): Promise<{ messages: RequestMessage[]; stats: System1ContextStats }> {
+  const effectivePrefix = config.prefixMaxImages !== undefined
+    ? boundPrefixImages(prefix, config.prefixMaxImages)
+    : prefix
   const latest = await evidenceMessage(ctx, current, signal)
-  const required = [...prefix, latest]
+  const required = [...effectivePrefix, latest]
   if (!within(measure(required), config)) throw new Error('System 1 committed prefix and current evidence exceed context limits')
   const recent: RequestMessage[] = []
   const window = history.slice(-(config.recentJudgmentsWindow ?? 3))
   for (let index = window.length - 1; index >= 0; index--) {
     const message = await evidenceMessage(ctx, historyEvidence(window[index]!), signal)
     const proposed = [message, ...recent]
-    if (!within(measure([...prefix, ...proposed, latest]), config)) break
+    if (!within(measure([...effectivePrefix, ...proposed, latest]), config)) break
     recent.unshift(message)
   }
-  const messages = [...prefix, ...recent, latest]
+  const messages = [...effectivePrefix, ...recent, latest]
+  const prefixStats = measure(effectivePrefix)
   return { messages, stats: { ...measure(messages), recentJudgments: recent.length,
-    prefixMessages: prefix.length, prefixImages: measure(prefix).images,
-    prefixSha256: createHash('sha256').update(JSON.stringify(prefix)).digest('hex'),
+    prefixMessages: effectivePrefix.length, prefixImages: prefixStats.images,
+    prefixSha256: createHash('sha256').update(JSON.stringify(publicAuditMessages(effectivePrefix))).digest('hex'),
     currentImages: measure([latest]).images, historyImages: measure(recent).images,
   } }
 }

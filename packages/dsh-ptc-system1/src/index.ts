@@ -40,6 +40,7 @@ export const Config: z<System1Config> = z.object({
   contextMaxBytes: z.number().default(24 * 1024 * 1024),
   contextMaxImages: z.number().default(128),
   contextMaxPixels: z.number().default(64 * 1024 * 1024),
+  prefixMaxImages: z.number(),
   provider: z.string(),
   model: z.string(),
   reasoningEffort: z.string() as z<System1Config['reasoningEffort']>,
@@ -85,6 +86,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
     ['contextMaxBytes', rawConfig.contextMaxBytes, 64 * 1024 * 1024],
     ['contextMaxImages', rawConfig.contextMaxImages, 128],
     ['contextMaxPixels', rawConfig.contextMaxPixels, 256 * 1024 * 1024],
+    ['prefixMaxImages', rawConfig.prefixMaxImages, 128, 0],
     ['admission.prewriteTimeoutMs', rawConfig.admission?.prewriteTimeoutMs, 2_147_483_647],
     ['admission.candidateWaitMs', rawConfig.admission?.candidateWaitMs, 60_000, 0],
     ['admission.evaluateTimeoutMs', rawConfig.admission?.evaluateTimeoutMs, 2_147_483_647],
@@ -220,7 +222,7 @@ export function apply(ctx: Context, config: System1Config = {}): void {
 export { MonitoredActionRegistry } from './registry.js'
 export { SYSTEM1_VERDICT_SCHEMA, SYSTEM1_ADMISSION_SCHEMA, SubagentForkSystem1Evaluator, normalizeVerdict, normalizeAdmissionVerdict } from './evaluator.js'
 export { OpenAIDecisionsSystem1Evaluator } from './decisions.js'
-export { System1JudgeHistory, buildSystem1Context, mainVisibleMessages, decisionsInput } from './context.js'
+export { System1JudgeHistory, buildSystem1Context, mainIsomorphicPrewritePrefix, mainVisibleMessages, decisionsInput } from './context.js'
 export type { System1ContextStats } from './context.js'
 export { System1AdmissionCoordinator } from './admission.js'
 export { ReadOnlySystem1Prewriter, SYSTEM1_PREWRITE_SCHEMA, DEFAULT_PREWRITE_TIMEOUT_MS } from './prewriter.js'

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createToolResultMessage } from '@deepseek-ai/dsh-llm'
-import { createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
-import { buildSystem1Context, decisionsInput, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
+import { createToolResultMessage, createUserMessage, offloadedImageText, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { Config, createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
+import { buildSystem1Context, decisionsInput, mainIsomorphicPrewritePrefix, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
 import { buildSystem1Prompt } from '../lib/evaluator.js'
 import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
@@ -348,4 +348,191 @@ test('judgment observers see every actual attempt, including oversized entries t
   assert.equal(accepted[1].entry.stepIndex, 3)
   assert.equal(accepted[1].retained, false)
   assert.deepEqual(service.recentJudgments(f.agent.id), [])
+})
+
+test('isomorphic prewriter preserves closed-turn reasoning and replayState for KV cache, handles open call cleanly, never touches private getters in audit/stats, and keeps all prefix images despite prefixMaxImages', async () => {
+  const f = contextFixture(), requests = []
+  const publicPrefix = mainVisibleMessages(f.agent)
+  const expectedPrefixSha = (await buildSystem1Context(f.ctx, f.agent, { text: 'probe' }, [], {}, signal(), publicPrefix)).stats.prefixSha256
+  // Add an already-offloaded historical image plus throwing getters on reasoning/replayState.
+  const baseDerived = f.session.deriveMessages()
+  const closedAssistantIndex = baseDerived.findIndex(m => m.role === 'assistant')
+  const openAssistantIndex = baseDerived.length - 1
+  const closedWithGetters = {
+    ...baseDerived[closedAssistantIndex],
+    source: {
+      kind: 'model', provider: 'main-chat', model: 'main-model',
+      get replayState() { assert.fail('audit/stats must never read closed replayState') },
+    },
+    content: baseDerived[closedAssistantIndex].content.map(block => block.type === 'reasoning'
+      ? { type: 'reasoning', get text() { assert.fail('audit/stats must never read closed reasoning text') }, get signature() { assert.fail('audit/stats must never read closed reasoning signature') } }
+      : block),
+  }
+  const openWithGetters = {
+    ...baseDerived[openAssistantIndex],
+    source: {
+      kind: 'model', provider: 'main-chat', model: 'main-model',
+      get replayState() { assert.fail('open assistant replayState must never be read') },
+    },
+    content: baseDerived[openAssistantIndex].content.map(block => block.type === 'reasoning'
+      ? { type: 'reasoning', get text() { assert.fail('open assistant reasoning text must never be read') } }
+      : block),
+  }
+  const offloadedMsg = { role: 'user', content: [{ type: 'image', attachment: f.ref('already-offloaded'), offloaded: true }] }
+  const derivedWithGetters = baseDerived.map((m, idx) =>
+    idx === closedAssistantIndex ? closedWithGetters : idx === openAssistantIndex ? openWithGetters : m)
+  derivedWithGetters.splice(2, 0, offloadedMsg)
+
+  const origDerive = f.session.deriveMessages.bind(f.session)
+  f.session.deriveMessages = () => derivedWithGetters
+  const getterAgent = f.agent
+
+  f.ctx.llm = {
+    async prepareCall(config) {
+      return { config, async *stream(request) {
+        requests.push(request)
+        const args = JSON.stringify({ code: 'await tools.move({ x: 0.4 });', description: 'Continue' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('iso-pw-1'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('iso-pw-1'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      } }
+    },
+  }
+
+  const mainRequest = {
+    sessionId: f.session.id,
+    provider: 'main-chat',
+    model: 'main-model',
+    system: 'Main system',
+    tools: [{ name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }],
+  }
+
+  // Configure aggressive prefixMaxImages=1: isomorphic prewriter MUST ignore it to preserve KV cache!
+  const author = new ReadOnlySystem1Prewriter(f.ctx, { prefixMaxImages: 1 })
+  const candidate = await author.prewrite({
+    agent: getterAgent, runId: 'iso-kv-check', currentCode: JSON.parse(currentArguments).code,
+    context: '', signal: signal(), mainRequest,
+  })
+  assert.ok(candidate)
+  assert.equal(requests.length, 1)
+  const sentPrefix = requests[0].messages.slice(0, -1)
+  // Closed turns (including offloaded marker, reasoning block, and source.replayState) stay verbatim by reference!
+  assert.equal(sentPrefix[2], offloadedMsg)
+  assert.equal(sentPrefix[closedAssistantIndex + 1], closedWithGetters)
+  assert.equal(sentPrefix[closedAssistantIndex + 1].content.some(b => b.type === 'reasoning'), true)
+  assert.equal(Object.hasOwn(sentPrefix[closedAssistantIndex + 1].source, 'replayState'), true)
+  // Open executing assistant message has reasoning & replayState stripped and unanswered tool-call converted to text.
+  const sentOpen = sentPrefix.at(-1)
+  assert.equal(sentOpen.role, 'assistant')
+  assert.equal(sentOpen.content.some(b => b.type === 'reasoning'), false)
+  assert.equal(Object.hasOwn(sentOpen.source, 'replayState'), false)
+  assert.ok(sentOpen.content.some(b => b.type === 'text' && b.text.startsWith('CURRENT COMMITTED TOOL CALL')))
+  // All active prefix images (2) must remain intact despite prefixMaxImages=1!
+  const activeImages = sentPrefix.flatMap(m => m.content).filter(b => b.type === 'image' && !b.offloaded)
+  assert.equal(activeImages.length, 2)
+  assert.equal(f.reads.length, 0)
+
+  // Verify audit logs contain zero private sentinels and match public stats.
+  const events = f.session.snapshotEvents().filter(e => e.type.startsWith('plugin:dsh-ptc-system1/'))
+  const audit = JSON.stringify(events)
+  assert.doesNotMatch(audit, /PRIVATE_|replayState/)
+  const end = events.at(-1).data
+  assert.equal(end.context.prefixImages, 2)
+  assert.equal(end.context.prefixMessages, sentPrefix.length)
+
+  // Verify route mismatch falls back to mainVisibleMessages (strips closed reasoning & replayState).
+  const switchedAgent = {
+    ...f.agent,
+    options: { provider: 'other-provider', model: 'other-model' },
+    model: { current: () => ({ provider: 'other-provider', model: 'other-model' }) },
+  }
+  await author.prewrite({
+    agent: switchedAgent, runId: 'iso-mismatch-check', currentCode: JSON.parse(currentArguments).code,
+    context: '', signal: signal(), mainRequest,
+  })
+  const mismatchPrefix = requests[1].messages.slice(0, -1)
+  assert.equal(mismatchPrefix.flatMap(m => m.content).some(b => b.type === 'reasoning'), false)
+  assert.equal(mismatchPrefix.filter(m => m.role === 'assistant').some(m => 'replayState' in m.source), false)
+
+  // Verify public prefixSha256 matches mainVisibleMessages on plain contextFixture (without extra offloaded msg).
+  f.session.deriveMessages = origDerive
+  const isoPlain = mainIsomorphicPrewritePrefix(f.agent)
+  const builtIso = await buildSystem1Context(f.ctx, f.agent, { text: 'probe' }, [], {}, signal(), isoPlain)
+  assert.equal(builtIso.stats.prefixSha256, expectedPrefixSha)
+  assert.equal(builtIso.stats.prefixImages, 2)
+})
+
+test('prefixMaxImages caps prefix images to newest N without mutating session, preserves history and current images, and validates config bounds', async () => {
+  const f = contextFixture()
+  // Append 3 more user images so prefix has 5 un-offloaded images total: initial-front, state-front, cam-3, cam-4, cam-5.
+  for (const name of ['cam-3', 'cam-4', 'cam-5']) {
+    f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [
+      { type: 'text', text: `Scene ${name}` },
+      { type: 'image', attachment: f.ref(name) },
+    ] }), { surfaceOp: 'append' })
+  }
+  const beforeSession = JSON.stringify(f.session.deriveMessages())
+  const history = [judgment('r', 1), judgment('r', 2)]
+  const current = { text: 'CURRENT STEP: check placement.', images: [image('current-front'), image('current-wrist')] }
+
+  // Default (prefixMaxImages undefined) keeps all 5 prefix images.
+  assert.equal(Config({}).prefixMaxImages, undefined)
+  const unbounded = await buildSystem1Context(f.ctx, f.agent, current, history, {}, signal())
+  assert.equal(unbounded.stats.prefixImages, 5)
+  assert.equal(unbounded.stats.images, 9)
+
+  // prefixMaxImages: 2 keeps only cam-4 and cam-5 in prefix, offloads initial-front, state-front, cam-3.
+  const capped = await buildSystem1Context(f.ctx, f.agent, current, history, { prefixMaxImages: 2 }, signal())
+  const cappedPrefix = capped.messages.slice(0, capped.stats.prefixMessages)
+  assert.equal(capped.stats.prefixImages, 2)
+  assert.equal(capped.stats.historyImages, 2)
+  assert.equal(capped.stats.currentImages, 2)
+  assert.equal(capped.stats.images, 6)
+  assert.deepEqual(
+    cappedPrefix.flatMap(m => m.content).filter(b => b.type === 'image').map(b => b.attachment.name),
+    ['cam-4', 'cam-5'],
+  )
+  const prefixTexts = cappedPrefix.flatMap(m => m.content).filter(b => b.type === 'text').map(b => b.text)
+  for (const dropped of ['initial-front', 'state-front', 'cam-3']) {
+    assert.ok(prefixTexts.includes(offloadedImageText(f.ref(dropped))), `expected offloaded placeholder for ${dropped}`)
+  }
+  // All text messages remain intact and session is completely unmutated.
+  assert.ok(prefixTexts.some(t => t.includes('Put the cup on the marked pad')))
+  assert.ok(prefixTexts.some(t => t.includes('Scene cam-3')))
+  assert.equal(JSON.stringify(f.session.deriveMessages()), beforeSession)
+  assert.equal(f.reads.length, 0)
+
+  // prefixMaxImages: 0 offloads all 5 prefix images while keeping history + current images.
+  const zeroPrefix = await buildSystem1Context(f.ctx, f.agent, current, history, { prefixMaxImages: 0 }, signal())
+  assert.equal(zeroPrefix.stats.prefixImages, 0)
+  assert.equal(zeroPrefix.stats.historyImages, 2)
+  assert.equal(zeroPrefix.stats.currentImages, 2)
+  assert.equal(zeroPrefix.stats.images, 4)
+
+  // Legacy JSON prewriter also ignores prefixMaxImages so prewrite never drops prefix images.
+  const prewriteRequests = []
+  f.ctx.llm = {
+    async prepareCall(config) {
+      return { config, async *stream(request) {
+        prewriteRequests.push(request)
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ candidateCode: '', assumedContextSummary: '', description: '' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
+  }
+  await new ReadOnlySystem1Prewriter(f.ctx, { prefixMaxImages: 1 }).prewrite({
+    agent: f.agent, runId: 'legacy-pw-no-cap', currentCode: 'await tools.state({})', context: '', signal: signal(),
+  })
+  assert.equal(prewriteRequests[0].messages.slice(0, -1).flatMap(m => m.content).filter(b => b.type === 'image').length, 5)
+
+  // Service config bounds validation for prefixMaxImages (0..128 safe integer).
+  for (const valid of [0, 6, 128]) {
+    const svc = createPtcSystem1Service(f.ctx, { prefixMaxImages: valid })
+    assert.equal(svc.config.prefixMaxImages, valid)
+    svc.disposeAdmissions()
+  }
+  for (const invalid of [-1, 129, 1.5, Number.NaN]) {
+    assert.throws(() => createPtcSystem1Service(f.ctx, { prefixMaxImages: invalid }), /Invalid System 1 prefixMaxImages/)
+  }
 })
