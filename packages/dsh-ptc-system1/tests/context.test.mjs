@@ -118,6 +118,10 @@ test('prewriter freezes the complete public prefix before async metadata lookup,
   assert.match(instructions, /Host supplement: use only the registered named-object calls/)
   assert.match(instructions, /self-contained/)
   assert.match(instructions, /Missing information is unknown, not positive evidence/)
+  assert.match(instructions, /distinguish a further bounded invocation from replaying an already completed goal/)
+  assert.match(instructions, /live completion, terminal-state and failure guards supported by that API/)
+  assert.match(instructions, /independent admission judge must still verify fresh state and views/)
+  assert.match(instructions, /If safe resumption is not established by the visible contract and context, decline/)
   assert.ok(instructions.includes(JSON.parse(currentArguments).code))
   assert.doesNotMatch(JSON.stringify(request), /PRIVATE_|LATE_PENDING_RESULT|late-front/)
   const end = f.session.snapshotEvents().find(event => event.type === 'plugin:dsh-ptc-system1/inference-end').data
