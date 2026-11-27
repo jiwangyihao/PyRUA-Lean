@@ -78,14 +78,27 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
       const efforts = metadata.reasoning?.efforts ?? []
       // Prefer an explicit minimal/low setting: some adapters' "off" omits the wire control and preserves the provider default.
       const effort = efforts.find(item => item.id === 'minimal') ?? efforts.find(item => item.id === 'low') ?? efforts[0]
-      const raw = await inferSystem1Json(this.ctx, {
+      let producedVisible = false
+      const callPrewrite = (reasoningEffort: typeof route.reasoningEffort) => inferSystem1Json(this.ctx, {
         agent: input.agent, runId: input.runId, purpose: 'system1-prewrite', prompt,
         schema: SYSTEM1_PREWRITE_SCHEMA, signal: scope.signal,
-        options: { maxTokens: config.maxTokens ?? 4096, ...(effort ? { reasoningEffort: effort.id } : {}) }, pricing: config.pricing,
+        options: { maxTokens: config.maxTokens ?? 4096, ...(reasoningEffort ? { reasoningEffort } : {}) }, pricing: config.pricing,
         context: { config: this.config, history: [], prefix },
         maxOutputChars: maxChars * 4 + 20_000,
-        onVisibleText: input.onVisibleText,
+        onVisibleText: chars => {
+          producedVisible = true
+          input.onVisibleText?.(chars)
+        },
       })
+      let raw: unknown
+      try {
+        raw = await callPrewrite(effort?.id as typeof route.reasoningEffort)
+      } catch (error) {
+        const fallback = route.reasoningEffort
+        // If a gateway enforces the main route's reasoning effort (e.g., high-only) before any tokens stream, retry once with the route effort.
+        if (scope.signal.aborted || producedVisible || !fallback || fallback === effort?.id) throw error
+        raw = await callPrewrite(fallback)
+      }
       return validateCandidate(raw, maxChars)
     } finally { scope.dispose() }
   }

@@ -408,4 +408,21 @@ test('containsPhysicalAction resolves workspace and code-evolution skill modules
   assert.equal(pyHost.shouldPrewrite({}, 'await evo_pick(0.25)'), true)
   assert.equal(pyHost.isActionProgram('await evo_sense()'), false)
   assert.equal(pyHost.shouldPrewrite({}, 'await evo_sense()'), false)
+
+  // TypeScript template literal interpolations (${...}) inside skills & main programs must not abort tokenization.
+  await writeFile(join(evoRepo, 'skills/routed_skill.ts'), [
+    'export async function routedSkill(xyz: number[]) {',
+    '  const stage = `waypoint:${xyz[0]}`;',
+    '  try {',
+    '    return await tools.move_to({ xyz });',
+    '  } catch (err) {',
+    '    return { ok: false, reason: `host error: ${err instanceof Error ? err.message : String(err)}`, stage };',
+    '  }',
+    '}',
+  ].join('\n'))
+  assert.equal(tsHost.isActionProgram('await routedSkill([1, 2, 3]);'), true)
+  assert.equal(tsHost.shouldPrewrite({}, 'await routedSkill([1, 2, 3]);'), true)
+  assert.equal(tsHost.isActionProgram('const label = `step:${1 + 2}`; await tools.move_to({ xyz: [1, 2, 3] });'), true)
+  assert.equal(tsHost.isActionProgram('const s = `tools.move_to({}) ${1 + 2}`;'), false)
+  assert.equal(tsHost.isActionProgram('const s = `${await tools.finish({})}`; await routedSkill([1, 2, 3]);'), false)
 })

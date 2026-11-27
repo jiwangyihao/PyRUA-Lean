@@ -531,3 +531,22 @@ test('native in-band errors expose no message, headers, or arbitrary error-code 
     }
   }
 })
+
+test('attributed tool-free system1-prewrite admits low effort under codeEvolutionLow and rejects tools or missing attribution', () => {
+  const prewriteHeaders = () => new Headers({
+    'x-dsh-session-id': 'pyrualean-93a0899e-2ada-4594-92da-28f5b134b5f9',
+    'x-pyrua-role': 'system1-prewrite',
+    'x-pyrua-episode': 'ep-1',
+    'x-pyrua-request-id': 'req-1',
+  })
+  const okBody: Record<string, any> = { reasoning_effort: 'low', tools: [] }
+  assert.equal(prepareSiwcChat(okBody, 'gateway:s1', prewriteHeaders(), true), 'low')
+  assert.equal(okBody.reasoning_effort, 'low')
+  const noToolsBody: Record<string, any> = { reasoning_effort: 'low' }
+  assert.equal(prepareSiwcChat(noToolsBody, 'gateway:s1', prewriteHeaders(), true), 'low')
+  // Rejects when low-effort mode is off, when tools are non-empty, or when attribution is missing.
+  assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [] }, 'gateway:s1', prewriteHeaders(), false), { code: 'siwc_requires_high_effort' })
+  assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [{ type: 'function', function: { name: 'run_code' } }] }, 'gateway:s1', prewriteHeaders(), true), { code: 'siwc_requires_high_effort' })
+  const missingEp = prewriteHeaders(); missingEp.delete('x-pyrua-episode')
+  assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [] }, 'gateway:s1', missingEp, true), { code: 'siwc_requires_high_effort' })
+})

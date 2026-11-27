@@ -73,12 +73,17 @@ const object = (value: unknown): value is Record<string, any> => value !== null 
 export function prepareSiwcChat(body: Record<string, any>, session: string, headers: Headers, codeEvolutionLow: boolean): SiwcReasoningEffort {
   let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
   if (body.reasoning_effort !== undefined && body.reasoning_effort !== SIWC_REASONING_EFFORT) {
-    // Native fork.ts supplies this identity; prompt/body role claims never qualify.
-    // A purpose is normally absent, but an explicit conflicting purpose fails closed.
-    const native = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(headers.get('x-dsh-session-id') ?? '')
+    // Native fork.ts supplies implementer/improver UUIDv4 identity; read-only tool-free
+    // system1-prewrite requests are also eligible for low effort when low-effort mode is enabled.
+    // Prompt/body role claims never qualify; an explicit conflicting purpose fails closed.
+    const sessionId = headers.get('x-dsh-session-id') ?? ''
+    const native = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(sessionId)
     const role = headers.get('x-pyrua-role')
-    if (!codeEvolutionLow || body.reasoning_effort !== 'low' || !native ||
-        (role !== null && role !== native[1]) || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {
+    const toolFree = body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0)
+    const isAttributedPrewrite = role === 'system1-prewrite' && !!safeId(sessionId) && toolFree
+    const isAttributedEvolution = !!native && (role === null || role === native[1])
+    if (!codeEvolutionLow || body.reasoning_effort !== 'low' || (!isAttributedEvolution && !isAttributedPrewrite)
+        || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {
       throw new GatewayError(400, 'siwc_requires_high_effort')
     }
     effort = 'low'

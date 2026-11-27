@@ -430,6 +430,24 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 /** Lex only executable tokens. Unknown syntax opts out, never executes or evaluates source. */
 function programTokens(code: string, language: 'typescript' | 'python'): ProgramToken[] {
   const tokens: ProgramToken[] = []
+  const templateBraceDepths: number[] = []
+  const scanTemplateChunk = (startIndex: number): number => {
+    let i = startIndex
+    while (i < code.length) {
+      if (code[i] === '\\') { i += 2; continue }
+      if (code[i] === '`') {
+        tokens.push({ value: '', literal: true })
+        return i + 1
+      }
+      if (code[i] === '$' && code[i + 1] === '{') {
+        tokens.push({ value: '', literal: true })
+        templateBraceDepths.push(0)
+        return i + 2
+      }
+      i++
+    }
+    return -1
+  }
   for (let i = 0; i < code.length;) {
     const char = code[i]!
     if (/\s/.test(char)) { i++; continue }
@@ -438,6 +456,26 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
     }
     if (language === 'typescript' && code.startsWith('/*', i)) {
       const end = code.indexOf('*/', i + 2); if (end < 0) return []; i = end + 2; continue
+    }
+    if (language === 'typescript' && char === '`') {
+      const next = scanTemplateChunk(i + 1)
+      if (next < 0) return []
+      i = next; continue
+    }
+    if (language === 'typescript' && templateBraceDepths.length > 0 && char === '{') {
+      templateBraceDepths[templateBraceDepths.length - 1]!++
+      tokens.push({ value: '{', literal: false }); i++; continue
+    }
+    if (language === 'typescript' && templateBraceDepths.length > 0 && char === '}') {
+      const depth = templateBraceDepths[templateBraceDepths.length - 1]!
+      if (depth > 0) {
+        templateBraceDepths[templateBraceDepths.length - 1] = depth - 1
+        tokens.push({ value: '}', literal: false }); i++; continue
+      }
+      templateBraceDepths.pop()
+      const next = scanTemplateChunk(i + 1)
+      if (next < 0) return []
+      i = next; continue
     }
     if (char === '"' || char === "'" || char === '`') {
       const triple = language === 'python' && code.startsWith(char.repeat(3), i)
@@ -449,7 +487,6 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
         if (code[i] === '\\') { escaped = true; i += 2 } else i++
       }
       if (i >= code.length) return []
-      if (char === '`' && code.slice(start, i).includes('${')) return []
       tokens.push({ value: escaped || triple || char === '`' ? '' : code.slice(start, i), literal: true })
       i += quote.length; continue
     }
@@ -471,7 +508,7 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
     }
     tokens.push({ value: char, literal: false }); i++
   }
-  return tokens
+  return templateBraceDepths.length > 0 ? [] : tokens
 }
 
 function realDirectory(dir: string | undefined): string | undefined {
