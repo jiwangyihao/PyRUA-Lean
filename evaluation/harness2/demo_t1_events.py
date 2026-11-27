@@ -26,8 +26,9 @@ Historical prewrites lacking native endpoints are unobserved, not reconstructed.
 Physical primitives use a complete ordered native method/argument join, with
 adapter defaults expanded and explicitly host-rejected pre-validation calls
 excluded only when no bridge call matches. RLDX additionally binds the live task,
-absolute recorded step, actual result and pinned profile. Independent changing
-bridge state is required; an actuator name or temporal proximity is not proof.
+absolute recorded step, actual result and pinned profile. When the native log
+records a command, its action and every typed argument must match the bridge call.
+Independent changing bridge state is required; an actuator name or temporal proximity is not proof.
 Bridge clocks remain separate from host clocks. No physical halt, task success,
 recovery, qualification or matched disturbance is inferred here.
 """
@@ -350,12 +351,18 @@ def _macro_result(action, call, by_ref, instruction, profile):
         return None
     raw = by_ref.get(action["end_ref"], {}).get("value") or {}
     log = raw.get("log") or {}
+    if not isinstance(log, dict) or not ("command" in log or "tool" in log):
+        return None
+    if "command" in log:
+        expected_command = {"action": call["name"], **action["arguments"]}
+        if not isinstance(log["command"], dict) or canonical(log["command"]) != canonical(expected_command):
+            return None
     native = log.get("result")
     payload = _call_payload(call, by_ref)
     value = payload.get("value", payload)
     if (call.get("is_error") is not False or payload.get("error") or action.get("error")
             or type(raw.get("step")) is not int or raw["step"] < 1
-            or log.get("tool") != call["name"] or not isinstance(native, dict)
+            or log.get("tool", call["name"]) != call["name"] or not isinstance(native, dict)
             or not isinstance(value, dict)):
         return None
     chunks, steps, limit = (native.get(k) for k in ("chunks", "steps_applied", "effective_max_chunks"))

@@ -279,7 +279,7 @@ def rldx_admitted(path):
                              "max_chunks": 70, "force_reset": False, "n_action_steps": 8,
                              "settle_patience": 999, "settle_eps": 0.012})
     capture.bridge[-1]["name"] = "rldx_skill"
-    capture.bridge[-1]["value"]["log"] = {"tool": "rldx_skill", "result": {
+    capture.bridge[-1]["value"]["log"] = {"command": {"action": "rldx_skill", **capture.bridge[-2]["arguments"]}, "result": {
         "status": "cap", "chunks": 40, "steps_applied": 320, "effective_max_chunks": 40,
         "effective_prompt": instruction, "base_clip": None}}
     capture.bridge.insert(0, {"event": "boot_begin", "episode": EPISODE, "no_vla": False,
@@ -289,8 +289,14 @@ def rldx_admitted(path):
     return capture
 
 
-def test_real_rldx_macro_binds_nested_result_absolute_step_and_independent_motion(tmp_path):
+@pytest.mark.parametrize("identity", ["command", "tool", "both"])
+def test_real_rldx_macro_binds_nested_result_absolute_step_and_independent_motion(tmp_path, identity):
     capture = rldx_admitted(tmp_path)
+    log = capture.bridge[-1]["value"]["log"]
+    if identity in ("tool", "both"):
+        log["tool"] = "rldx_skill"
+    if identity == "tool":
+        del log["command"]
     events = collect_t1(capture.save())
     event = event_of(events, "admit")
     physical = event["independent_physical_actions"][0]
@@ -307,6 +313,29 @@ def test_real_rldx_macro_binds_nested_result_absolute_step_and_independent_motio
     assert PRIVATE not in json.dumps(events) and "Scrub the cutting board." not in json.dumps(events)
     for reference in physical["raw_sources"]:
         assert isinstance(select(reference), dict)
+
+
+@pytest.mark.parametrize("fault", ["action", "instruction", "different-request", "numeric-type", "bool-type",
+                                   "missing-argument", "extra-argument", "malformed-command", "conflicting-tool", "no-identity"])
+def test_rldx_result_cannot_borrow_another_native_command(tmp_path, fault):
+    capture = rldx_admitted(tmp_path)
+    log = capture.bridge[-1]["value"]["log"]
+    log["tool"] = "rldx_skill"  # A matching legacy marker must not mask an invalid command.
+    changes = {"action": ("action", "rldx_arm"), "instruction": ("prompt", "Another task."),
+               "different-request": ("max_chunks", 40), "numeric-type": ("n_action_steps", 8.0),
+               "bool-type": ("force_reset", 0), "extra-argument": ("unknown", None)}
+    if fault in changes:
+        key, value = changes[fault]
+        log["command"][key] = value
+    elif fault == "missing-argument":
+        del log["command"]["base_clip"]
+    elif fault == "malformed-command":
+        log["command"] = None
+    elif fault == "conflicting-tool":
+        log["tool"] = "rldx_arm"
+    else:
+        del log["tool"], log["command"]
+    assert not any(e["kind"] == "admit" for e in collect_t1(capture.save()))
 
 
 @pytest.mark.parametrize("fault", ["missing-native-result", "missing-host-result", "mismatched-result", "wrong-instruction",
