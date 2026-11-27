@@ -319,3 +319,58 @@ test('disposal removes a live attested executor program', async () => {
     })
   })
 })
+
+test('sourceWire and observer respect prefixMaxImages while verifying unwindowed main baseline', async () => {
+  const reads = []
+  const trackedAttachments = {
+    readImage: async item => {
+      reads.push(item.attachmentId)
+      return { ref: item, data: Buffer.from(`bytes:${item.attachmentId}`) }
+    },
+  }
+  const refs = [1, 2, 3].map(n => ({ attachmentId: `sha256:img-${n}`, mediaType: 'image/png', width: 2, height: 2, bytes: 12, name: `cam-${n}` }))
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+    { role: 'user', content: [{ type: 'image', attachment: refs[0] }, { type: 'image', attachment: refs[1] }] },
+    { role: 'user', content: [{ type: 'image', attachment: refs[2] }] },
+  ]
+  const windowed = await sourceWire(messages, trackedAttachments, undefined, 1)
+  assert.equal(windowed.images, 1)
+  assert.deepEqual(reads, ['sha256:img-3'])
+  assert.equal(windowed.proof.items[1].images.length, 0)
+  assert.equal(windowed.proof.items[2].images.length, 1)
+  assert.match(windowed.wire[1].content[0].text, /image omitted to fit request image limits.*"cam-1"/)
+  assert.match(windowed.wire[1].content[1].text, /image omitted to fit request image limits.*"cam-2"/)
+
+  const directory = mkdtempSync(join(tmpdir(), 'round2-prefix-window-'))
+  const oldTrace = process.env.PYRUALEAN_BENCH_TRACE
+  const oldEpisode = process.env.PYRUALEAN_MODEL_EPISODE
+  process.env.PYRUALEAN_BENCH_TRACE = join(directory, 'trace.jsonl')
+  process.env.PYRUALEAN_MODEL_EPISODE = 'unit-prefix-window'
+  try {
+    const handlers = new Map()
+    apply({ attachments: trackedAttachments, on: (name, handler) => handlers.set(name, handler) })
+    const agent = { id: 'a-win', session: { id: 's-win', deriveMessages: () => messages } }
+    handlers.get('llm/stream')({ sessionId: 's-win', messages }, () => {})
+    const png = Buffer.alloc(24)
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png)
+    png.writeUInt32BE(2, 16)
+    png.writeUInt32BE(2, 20)
+    const input = { policy: '', previousSteps: [], monitoredSpec: { description: '' },
+      step: { stepIndex: 1, toolName: 'set_gripper', actionKind: 'robot_action', owner: 'robot',
+        args: { gripper: -1 }, resultText: 'ok', isError: false,
+        observation: { state: { step: 1 }, program: 1, sequence: 1,
+          images: [{ name: 'wrist', mimeType: 'image/png', data: png.toString('base64') }] } } }
+    await handlers.get('system1/context-source')({ inferenceId: 'i-win', runId: 'r-win', purpose: 'system1-monitor',
+      agent, input, history: [], config: { prefixMaxImages: 1 }, signal: new AbortController().signal })
+    const record = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim())
+    assert.equal(record.baseline_match, true)
+    assert.deepEqual(record.prefix, windowed.proof)
+  } finally {
+    if (oldTrace === undefined) delete process.env.PYRUALEAN_BENCH_TRACE
+    else process.env.PYRUALEAN_BENCH_TRACE = oldTrace
+    if (oldEpisode === undefined) delete process.env.PYRUALEAN_MODEL_EPISODE
+    else process.env.PYRUALEAN_MODEL_EPISODE = oldEpisode
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

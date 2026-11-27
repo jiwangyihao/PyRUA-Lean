@@ -40,8 +40,18 @@ function omittedImage(ref) {
 }
 
 /** An independent projection from native SDK messages, without reading replay or reasoning. */
-export async function sourceWire(messages, attachments, signal) {
+export async function sourceWire(messages, attachments, signal, prefixMaxImages) {
   const answered = new Set(messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+  let dropImages = 0
+  if (prefixMaxImages !== undefined && Number.isSafeInteger(prefixMaxImages) && prefixMaxImages >= 0) {
+    let activeImages = 0
+    for (const message of messages) {
+      for (const block of message.content) {
+        if (block.type === 'image' && !block.offloaded) activeImages++
+      }
+    }
+    dropImages = Math.max(0, activeImages - prefixMaxImages)
+  }
   const wire = [], pending = [], calls = []
   const providerCallId = id => /^call_[\w.-]+\|fc_[\w.-]+$/.test(id) ? id.slice(0, id.indexOf('|')) : id
   let images = 0, pixels = 0, byteUpperBound = 0
@@ -73,7 +83,7 @@ export async function sourceWire(messages, attachments, signal) {
           wire.push({ type: 'function_call', call_id: providerCallId(block.id), name: block.name, arguments: block.arguments })
           emitted = true
         }
-      } else if (block.type === 'image' && !block.offloaded) {
+      } else if (block.type === 'image' && !block.offloaded && dropImages === 0) {
         const image = await attachments.readImage(block.attachment, signal)
         content.push(imageIdentity(image.ref.mediaType, image.data))
         images++
@@ -82,8 +92,10 @@ export async function sourceWire(messages, attachments, signal) {
       } else {
         let text
         if (block.type === 'text') text = block.text
-        else if (block.type === 'image') text = omittedImage(block.attachment)
-        else if (block.type === 'file') text = fileText(block.attachment)
+        else if (block.type === 'image') {
+          if (!block.offloaded && dropImages > 0) dropImages--
+          text = omittedImage(block.attachment)
+        } else if (block.type === 'file') text = fileText(block.attachment)
         else if (block.type === 'tool-addition' || block.type === 'tool-removal') text = JSON.stringify(block)
         else throw new Error('UnknownPublicBlock')
         content.push({ type: message.role === 'assistant' ? 'output_text' : 'input_text', text })
@@ -305,8 +317,12 @@ export function apply(ctx) {
     try {
       const priorHistory = (history.get(agent.id) ?? []).slice()
       const baselineWork = mainRequests.get(agent.session.id)
-      const source = await sourceWire(agent.session.deriveMessages(), ctx.attachments, signal)
+      const derived = agent.session.deriveMessages()
+      const source = await sourceWire(derived, ctx.attachments, signal, config.prefixMaxImages)
       const main = await baselineWork
+      const baselineSource = main?.proof && config.prefixMaxImages !== undefined
+        ? await sourceWire(derived, ctx.attachments, signal)
+        : source
       const committed = [...(executions.get(agent.id) ?? [])]
       const pendingExecutions = purpose === 'system1-admission'
         ? [...(executionFingerprints.get(agent.id)?.values() ?? [])] : committed
@@ -346,7 +362,7 @@ export function apply(ctx) {
         && totalImages <= (config.contextMaxImages ?? 128) && pixels <= (config.contextMaxPixels ?? 64 * 1024 * 1024)
       record({ event: 'source', inference_id: inferenceId, run_id: runId, purpose, agent_id: agent.id, session_id: agent.session.id,
         source: 'independent SDK deriveMessages + observed main llm/stream + accepted judgment events',
-        baseline_present: !!main?.proof, baseline_match: main?.proof ? canonical(main.proof.items) === canonical(source.proof.items.slice(0, main.proof.items.length)) : null,
+        baseline_present: !!main?.proof, baseline_match: main?.proof ? canonical(main.proof.items) === canonical(baselineSource.proof.items.slice(0, main.proof.items.length)) : null,
         baseline_input_sha256: main?.proof?.input_sha256, prefix: source.proof, pending_calls: pending,
         ...(executorProof ? { executor_program: executorProof } : {}),
         history_verified: historyVerified, history_window: config.recentJudgmentsWindow ?? 3,
