@@ -500,7 +500,7 @@ async function registeredAdmission(t, mode = 'approve', faults = {}) {
     },
   })
   const fiber = await ctx.plugin(ToolsService)
-  const service = createPtcSystem1Service(ctx, { observation: { format: 'image/png' }, admission: { enabled: true } })
+  const service = createPtcSystem1Service(ctx, { observation: { format: 'image/png' }, admission: { enabled: true, maxChainedPrograms: 1 } })
   ctx.provide('ptcSystem1', service)
   service.setPrewriter({ async prewrite() {
     authors++

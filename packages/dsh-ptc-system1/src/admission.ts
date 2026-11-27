@@ -6,7 +6,7 @@ import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolBatchInput, ToolBatchResult, ToolExecutor } from '@deepseek-ai/dsh-tools'
 import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import { recordSystem1 } from './audit.js'
-import { admittedExecutorPrograms } from './executor-program.js'
+import { admittedExecutorPrograms, executionOwner } from './executor-program.js'
 import type { AdmittedExecutorDispatch } from './executor-program.js'
 import { withAbort } from './inference.js'
 import { deadlineScope, ReadOnlySystem1Prewriter, validateCandidate } from './prewriter.js'
@@ -34,7 +34,10 @@ type CandidateWaitOutcome = 'candidate' | 'no-candidate' | 'timeout' | 'aborted'
 
 interface PendingAdmission {
   readonly runId: string
+  readonly precedingCallId: string
   readonly agent: Agent
+  readonly host: System1AdmissionHost
+  readonly predecessorStarted: number
   readonly controller: AbortController
   readonly signal: AbortSignal
   readonly candidate: Promise<System1Candidate | undefined>
@@ -45,6 +48,22 @@ interface PendingAdmission {
   lastEligibleProgressAt?: number
   outcome?: CandidateWaitOutcome
   reason?: string
+  externalCancelReason?: string
+  earlyRunId?: string
+  earlyDecision?: Promise<AdmissionDecision>
+}
+
+export interface ProgramBodyCompletedNotice {
+  readonly agent: Agent
+  readonly callId: string
+  readonly summary: System1RunSummary
+  readonly completedAt: number
+}
+
+const coordinators = new WeakMap<PtcSystem1Service, System1AdmissionCoordinator>()
+
+export function notifyProgramBodyCompleted(service: PtcSystem1Service, notice: ProgramBodyCompletedNotice): void {
+  coordinators.get(service)?.onProgramBodyCompleted(notice)
 }
 
 interface AdmissionDecision {
@@ -96,6 +115,7 @@ export class System1AdmissionCoordinator {
 
   constructor(private readonly ctx: Context, private readonly service: PtcSystem1Service) {
     this.prewriter = new ReadOnlySystem1Prewriter(ctx, service.config)
+    coordinators.set(service, this)
   }
 
   setPrewriter(prewriter: System1Prewriter): void { this.prewriter = prewriter }
@@ -108,8 +128,30 @@ export class System1AdmissionCoordinator {
   private cancelPending(agentId: string, reason: string): void {
     const pending = this.pending.get(agentId)
     if (!pending) return
+    pending.externalCancelReason ??= reason
     pending.reason ??= reason
     pending.controller.abort(new Error(reason))
+  }
+
+  onProgramBodyCompleted(notice: ProgramBodyCompletedNotice): void {
+    if (this.disposed) return
+    const pending = this.pending.get(notice.agent.id)
+    if (!pending || pending.earlyDecision) return
+    if (pending.precedingCallId !== notice.callId) return
+    if (executionOwner(pending.agent) !== executionOwner(notice.agent)
+      || executionOwner(pending.agent.session) !== executionOwner(notice.agent.session)) return
+    if (!this.active(pending, pending.host)) return
+    pending.earlyRunId = notice.summary.runId
+    const decision = this.decide(
+      pending,
+      pending.host,
+      notice.summary,
+      notice.completedAt,
+      Math.max(0, notice.completedAt - pending.predecessorStarted),
+    )
+    // Prevent unhandled rejections if execution fails before joining earlyDecision.
+    void decision.catch(() => {})
+    pending.earlyDecision = decision
   }
 
   dispose(): void {
@@ -127,20 +169,21 @@ export class System1AdmissionCoordinator {
     }
   }
 
-  private start(input: ToolBatchInput, code: string, host: System1AdmissionHost): PendingAdmission {
+  private start(input: ToolBatchInput, code: string, host: System1AdmissionHost, predecessorStarted: number): PendingAdmission {
     const agent = input.agent!
     this.cancelPending(agent.id, 'Superseded by a newer root execution')
     const controller = new AbortController()
     const signal = AbortSignal.any([input.signal, controller.signal])
     const runId = `s1-prefetch-${randomUUID()}`
+    const precedingCallId = input.calls[0]!.id
     const started = performance.now()
-    recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-start', { runId, precedingCallId: input.calls[0]!.id, currentCode: code })
+    recordSystem1(agent.session, 'plugin:dsh-ptc-system1/prewrite-start', { runId, precedingCallId, currentCode: code })
     const authorDeadlineAt = performance.now() + remainingTimeout(host, this.service.config.admission?.prewriteTimeoutMs ?? 15_000)
     const author = deadlineScope(signal, Math.max(0, authorDeadlineAt - performance.now()))
     const authorSignal = author.signal
     // Store before invoking the author; cancellation hooks can fire synchronously during inference preparation.
     const deferred = Promise.withResolvers<System1Candidate | undefined>()
-    const pending: PendingAdmission = { runId, agent, controller, signal, candidate: deferred.promise,
+    const pending: PendingAdmission = { runId, precedingCallId, agent, host, predecessorStarted, controller, signal, candidate: deferred.promise,
       authorSignal, authorDeadlineAt, visibleChars: 0 }
     this.pending.set(agent.id, pending)
     const work = (async () => {
@@ -323,10 +366,10 @@ export class System1AdmissionCoordinator {
     try {
       for (let count = 0; ; count++) {
         const priorSummary = this.service.lastRunSummary(input.agent.id)
-        pending = count < (config.maxChainedPrograms ?? 1) && host.canExecute()
-          && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host) : undefined
-        let result: ToolBatchResult
         const predecessorStarted = performance.now()
+        pending = count < (config.maxChainedPrograms ?? 3) && host.canExecute()
+          && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host, predecessorStarted) : undefined
+        let result: ToolBatchResult
         try {
           const executed = admittedDispatch ? await admittedDispatch.execute() : await executor.execute(currentInput)
           if (!executed) {
@@ -363,13 +406,28 @@ export class System1AdmissionCoordinator {
         concluded ||= result.concluded
         if (!pending) break
         const summary = this.service.lastRunSummary(input.agent.id)
+        const externallyCanceled = pending.externalCancelReason !== undefined || input.signal.aborted
+          || this.disposed || this.pending.get(pending.agent.id) !== pending || !host.canExecute()
+        const earlyMismatch = pending.earlyRunId !== undefined && summary?.runId !== pending.earlyRunId
         let decision: AdmissionDecision
-        if (result.concluded || result.results.some(item => item.result.isError) || !summary || summary === priorSummary || summary.stoppedEarly || !this.active(pending, host)) {
-          const reason = pending.reason ?? (result.concluded ? 'Previous program finished the turn' : summary?.stoppedEarly
+        if (result.concluded || result.results.some(item => item.result.isError) || !summary || summary === priorSummary
+          || summary.stoppedEarly || externallyCanceled || earlyMismatch
+          || (!pending.earlyDecision && !this.active(pending, host))) {
+          const reason = pending.externalCancelReason ?? pending.reason ?? (result.concluded ? 'Previous program finished the turn' : summary?.stoppedEarly
             ? summary.stopReason ?? 'Previous program stopped early' : 'Previous program failed or its run summary is unavailable')
           pending.reason ??= reason
           pending.controller.abort(new Error(reason))
+          if (pending.earlyDecision) await pending.earlyDecision.catch(() => {})
           decision = { verdict: { admit: false, reason, actualJudgment: false, evaluator: 'host-admission', latencyMs: 0 } }
+        } else if (pending.earlyDecision) {
+          decision = await pending.earlyDecision
+          if (decision.verdict.admit && (pending.externalCancelReason !== undefined || !this.active(pending, host))) {
+            const reason = pending.externalCancelReason ?? pending.reason ?? 'Stale or canceled admission'
+            decision = {
+              ...(decision.observation ? { observation: decision.observation } : {}),
+              verdict: { admit: false, reason: reason.slice(0, MAX_REASON_CHARS), actualJudgment: false, evaluator: 'host-admission', latencyMs: decision.verdict.latencyMs },
+            }
+          }
         } else decision = await this.decide(pending, host, summary, predecessorCompleted, predecessorCompleted - predecessorStarted)
         const { observation, verdict, candidate } = decision
         const { images: _images, ...state } = observation ?? {}
@@ -413,6 +471,7 @@ export class System1AdmissionCoordinator {
       if (pending) {
         pending.controller.abort(new Error('Admission scope settled'))
         if (this.pending.get(input.agent.id) === pending) this.pending.delete(input.agent.id)
+        if (pending.earlyDecision) await pending.earlyDecision.catch(() => {})
         await pending.candidate
       }
     }

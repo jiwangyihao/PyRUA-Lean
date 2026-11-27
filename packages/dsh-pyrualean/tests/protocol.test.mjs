@@ -291,3 +291,121 @@ test('ready VLA metadata is optional but must be an explicit boolean', () => {
   assert.equal(validateReady(ready()).vla_enabled, undefined)
   for (const vla_enabled of ['false', 0, null]) assert.throws(() => validateReady({ ...ready(), vla_enabled }), /invalid VLA mode/)
 })
+
+test('containsPhysicalAction resolves workspace and code-evolution skill modules while rejecting read-only and finish scripts', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-skill-interop-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workspace = join(root, 'workspace')
+  const evoRepo = join(root, 'evo-repo')
+  await mkdir(join(workspace, 'skills'), { recursive: true })
+  await mkdir(join(workspace, 'primitives'), { recursive: true })
+  await mkdir(join(workspace, 'helpers'), { recursive: true })
+  await mkdir(join(evoRepo, 'skills'), { recursive: true })
+  await mkdir(join(evoRepo, 'primitives'), { recursive: true })
+  await mkdir(join(root, 'outside'), { recursive: true })
+
+  // TypeScript workspace modules: action skill, transitive skill, read-only perception, read-only skill, finish skill, circular modules.
+  await writeFile(join(workspace, 'primitives', 'motion.ts'),
+    'export async function slideHalf(a: number, b: number) { const mid = (a + b) / 2; await tools.move_to({ x: mid }); }\n')
+  await writeFile(join(workspace, 'skills', 'grasp_box.ts'),
+    'export async function graspBox(pos: number[]) { const z = pos[2] / 2; await tools.move_to({ x: pos[0], y: pos[1], z }); await tools.grasp({}); }\n')
+  await writeFile(join(workspace, 'skills', 'composite.ts'),
+    'import { slideHalf } from "../primitives/motion.js";\nexport async function runComposite() { await slideHalf(0.1, 0.3); }\n')
+  await writeFile(join(workspace, 'skills', 'inspect_only.ts'),
+    'export async function inspectOnly() { return await tools.state({}); }\n')
+  await writeFile(join(workspace, 'skills', 'finish_task.ts'),
+    'export async function done() { await tools.move_to({}); await tools.finish({ status: "success", summary: "done" }); }\n')
+  await writeFile(join(workspace, 'primitives', 'perception.ts'),
+    'export async function readPose() { const s = await tools.state({}); return s; }\n')
+  await writeFile(join(workspace, 'helpers', 'cyc_a.ts'),
+    'import { b } from "./cyc_b.ts";\nexport async function a() { return await b(); }\n')
+  await writeFile(join(workspace, 'helpers', 'cyc_b.ts'),
+    'import { a } from "./cyc_a.ts";\nexport async function b() { return await tools.state({}); }\n')
+  await writeFile(join(root, 'outside', 'escaped.ts'),
+    'export async function escaped() { await tools.move_to({}); }\n')
+  await symlink(join(root, 'outside', 'escaped.ts'), join(workspace, 'skills', 'symlink_escape.ts'))
+
+  // Python workspace modules.
+  await writeFile(join(workspace, 'skills', 'grasp_box.py'),
+    'async def grasp_box(pos):\n    await robo.move_to(pos)\n    await robo.grasp()\n')
+  await writeFile(join(workspace, 'skills', 'finish_task.py'),
+    'async def finish_task():\n    await robo.move_to([0, 0, 0])\n    await robo.finish("success", "done")\n')
+  await writeFile(join(workspace, 'primitives', 'perception.py'),
+    'async def read_pose():\n    return await robo.state()\n')
+
+  // Code Evolution repository modules (disjoint from workspace, invoked bare or via import).
+  await writeFile(join(evoRepo, 'skills', 'evo_pick.ts'),
+    'export async function evoPick(x: number) { await tools.move_to({ x }); await tools.grasp({}); }\n')
+  await writeFile(join(evoRepo, 'primitives', 'evo_sense.ts'),
+    'export async function evoSense() { return await tools.state({}); }\n')
+  await writeFile(join(evoRepo, 'skills', 'evo_pick.py'),
+    'async def evo_pick(x):\n    await robo.move_to(x)\n')
+  await writeFile(join(evoRepo, 'primitives', 'evo_sense.py'),
+    'async def evo_sense():\n    return await robo.state()\n')
+
+  const wsReady = { ...ready(), workspace }
+
+  // Workspace TS action skills (direct, aliased, namespace, transitive, division in code).
+  for (const code of [
+    'import { graspBox } from "./skills/grasp_box.ts"; await graspBox([0.3, 0, 0.1]);',
+    'import { graspBox as gb } from "./skills/grasp_box"; await gb([0.3, 0, 0.1]);',
+    'import * as g from "./skills/grasp_box.ts"; await g.graspBox([0.3, 0, 0.1]);',
+    'import { runComposite } from "./skills/composite.ts"; await runComposite();',
+    'const { graspBox } = require("./skills/grasp_box"); await graspBox([0.3, 0, 0.1]);',
+    'const mid = (0.1 + 0.3) / 2; await tools.move_to({ x: mid });',
+  ]) assert.equal(containsPhysicalAction(wsReady, code, 'typescript'), true, `TS action expected true: ${code}`)
+
+  // Workspace TS non-actions: perception, read-only skill on disk, unused import, type import, finish, symlink escape, cycle.
+  for (const code of [
+    'import { readPose } from "./primitives/perception.ts"; await readPose();',
+    'import { inspectOnly } from "./skills/inspect_only.ts"; await inspectOnly();',
+    'import { graspBox } from "./skills/grasp_box.ts"; await tools.state({});',
+    'import type { GraspOptions } from "./skills/grasp_box.ts"; await tools.state({});',
+    'import { graspBox } from "./skills/grasp_box.ts"; await graspBox([0.3, 0, 0.1]); await tools.finish({});',
+    'import { done } from "./skills/finish_task.ts"; await done();',
+    'import { escaped } from "../outside/escaped.ts"; await escaped();',
+    'import { escaped } from "./skills/symlink_escape.ts"; await escaped();',
+    'import { a } from "./helpers/cyc_a.ts"; await a();',
+  ]) assert.equal(containsPhysicalAction(wsReady, code, 'typescript'), false, `TS non-action expected false: ${code}`)
+
+  // Workspace Python action skills vs read-only & finish.
+  for (const code of [
+    'from skills.grasp_box import grasp_box\nawait grasp_box([0.3, 0, 0.1])',
+    'from skills.grasp_box import grasp_box as gb\nawait gb([0.3, 0, 0.1])',
+    'import skills.grasp_box as gb\nawait gb.grasp_box([0.3, 0, 0.1])',
+    'import skills.grasp_box\nawait skills.grasp_box.grasp_box([0.3, 0, 0.1])',
+  ]) assert.equal(containsPhysicalAction(wsReady, code, 'python'), true, `PY action expected true: ${code}`)
+
+  for (const code of [
+    'from primitives.perception import read_pose\nawait read_pose()',
+    'from skills.grasp_box import grasp_box\nawait robo.state()',
+    'from skills.grasp_box import grasp_box\nawait grasp_box([0.3, 0, 0.1])\nawait robo.finish("success", "ok")',
+    'from skills.finish_task import finish_task\nawait finish_task()',
+  ]) assert.equal(containsPhysicalAction(wsReady, code, 'python'), false, `PY non-action expected false: ${code}`)
+
+  // Static fallback when no disk files exist (standard unit test fixture ready() with non-existent workspace).
+  const staticReady = ready()
+  assert.equal(containsPhysicalAction(staticReady, 'import { graspBox } from "./skills/grasp_box.ts"; await graspBox();', 'typescript'), true)
+  assert.equal(containsPhysicalAction(staticReady, 'from skills.grasp_box import grasp_box\nawait grasp_box()', 'python'), true)
+  assert.equal(containsPhysicalAction(staticReady, 'import { graspBox } from "./skills/grasp_box.ts"; await graspBox(); await tools.finish({});', 'typescript'), false)
+  assert.equal(containsPhysicalAction(staticReady, 'import { readPose } from "./primitives/perception.ts"; await readPose();', 'typescript'), false)
+  assert.equal(containsPhysicalAction(staticReady, 'from primitives.perception import read_pose\nawait read_pose()', 'python'), false)
+
+  // Code Evolution repo bare calls & admissionHost integration (both shouldPrewrite and isActionProgram).
+  const gate = new EpisodeGate(wsReady)
+  const tsHost = admissionHost(gate, { refreshFresh: async () => assert.fail('unused') }, () => {}, () => {}, 'typescript', { repoDir: evoRepo })
+  assert.equal(tsHost.isActionProgram('await evoPick(0.25);'), true)
+  assert.equal(tsHost.shouldPrewrite({}, 'await evoPick(0.25);'), true)
+  assert.equal(tsHost.isActionProgram('await evoSense();'), false)
+  assert.equal(tsHost.shouldPrewrite({}, 'await evoSense();'), false)
+  assert.equal(tsHost.isActionProgram('await evoPick(0.25); await tools.finish({});'), false)
+  assert.equal(tsHost.isActionProgram('import { graspBox } from "./skills/grasp_box.ts"; await graspBox([0.1, 0, 0.2]);'), true)
+  assert.equal(tsHost.shouldPrewrite({}, 'import { graspBox } from "./skills/grasp_box.ts"; await graspBox([0.1, 0, 0.2]);'), true)
+  assert.equal(tsHost.isActionProgram('import { readPose } from "./primitives/perception.ts"; await readPose();'), false)
+
+  const pyHost = admissionHost(gate, { refreshFresh: async () => assert.fail('unused') }, () => {}, () => {}, 'python', { repoDir: evoRepo })
+  assert.equal(pyHost.isActionProgram('await evo_pick(0.25)'), true)
+  assert.equal(pyHost.shouldPrewrite({}, 'await evo_pick(0.25)'), true)
+  assert.equal(pyHost.isActionProgram('await evo_sense()'), false)
+  assert.equal(pyHost.shouldPrewrite({}, 'await evo_sense()'), false)
+})

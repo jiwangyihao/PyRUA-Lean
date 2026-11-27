@@ -3,6 +3,8 @@ import type { ToolBatchInput, ToolDefinition, ToolExecutor } from '@deepseek-ai/
 
 /** Structural contracts: the host has no install-time dependency on either plugin. */
 interface CodeEvolution {
+  readonly repoDir?: string
+  readonly layers?: readonly string[]
   ownsChild(sessionId:string):boolean
   repositoryTools():readonly ToolDefinition[]
   executionScope(scope:Context):Context

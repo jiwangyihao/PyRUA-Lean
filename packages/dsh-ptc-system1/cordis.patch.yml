@@ -27,3 +27,4 @@
           candidateWaitMs: !!js Number(process.env.DSH_PTC_SYSTEM1_CANDIDATE_WAIT_MS ?? 2000)
           prewriteTimeoutMs: !!js Number(process.env.DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS ?? 15000)
           evaluateTimeoutMs: !!js Number(process.env.DSH_PTC_SYSTEM1_ADMISSION_EVALUATE_TIMEOUT_MS ?? 12000)
+          maxChainedPrograms: !!js Number(process.env.DSH_PTC_SYSTEM1_MAX_CHAINED_PROGRAMS ?? 3)

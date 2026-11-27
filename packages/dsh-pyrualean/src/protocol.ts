@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SdkPromptContentBlock } from '@deepseek-ai/dsh-sdk-client'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -405,7 +405,27 @@ const PHYSICAL_METHODS = new Set([
   'place', 'open', 'close', 'navigate_to', 'home', 'wait_for_check',
   'rldx_skill', 'rldx_arm', 'pi0_pick', 'pi0_doubled', 'lingbot_act',
 ])
+export interface PhysicalActionOptions {
+  readonly workspace?: string
+  readonly evolutionRepoDir?: string
+  readonly evolutionLayers?: readonly string[]
+}
 interface ProgramToken { value: string; literal: boolean }
+interface ImportedBinding { readonly spec: string; readonly subSpec?: string; readonly namespace?: boolean }
+interface ResolvedModule { readonly file: string; readonly root: string }
+type ActionScanOutcome = 'finish' | 'action' | 'none'
+
+const MAX_MODULE_DEPTH = 6
+const MAX_MODULE_BYTES = 256 * 1024
+const MAX_REPO_FILES = 256
+const DEFAULT_EVOLUTION_LAYERS = ['primitives', 'skills', 'workflows'] as const
+const STATIC_SKILL_LAYERS = new Set(['skills', 'workflows'])
+const LAYER_IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'instanceof', 'of', 'typeof', 'void', 'delete',
+  'await', 'yield', 'new', 'else', 'do',
+])
 
 /** Lex only executable tokens. Unknown syntax opts out, never executes or evaluates source. */
 function programTokens(code: string, language: 'typescript' | 'python'): ProgramToken[] {
@@ -433,8 +453,17 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
       tokens.push({ value: escaped || triple || char === '`' ? '' : code.slice(start, i), literal: true })
       i += quote.length; continue
     }
-    // A JavaScript regexp can contain apparent calls. Conservatively skip opaque slash syntax.
-    if (language === 'typescript' && char === '/') return []
+    // A JavaScript regexp can contain apparent calls. Permit division after value-ending tokens;
+    // conservatively skip opaque slash syntax in regex positions.
+    if (language === 'typescript' && char === '/') {
+      const prev = tokens.at(-1)
+      const division = !!prev && !prev.literal && (
+        prev.value === ')' || prev.value === ']' || /^[0-9]$/.test(prev.value)
+        || (JS_IDENT.test(prev.value) && !REGEX_PRECEDING_KEYWORDS.has(prev.value))
+      )
+      if (!division) return []
+      tokens.push({ value: '/', literal: false }); i++; continue
+    }
     if (/[A-Za-z_$]/.test(char)) {
       const start = i++
       while (i < code.length && /[A-Za-z0-9_$]/.test(code[i]!)) i++
@@ -445,66 +474,506 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
   return tokens
 }
 
-/** Positive evidence of an exposed action; observations, finish, comments and opaque calls opt out. */
-export function containsPhysicalAction(ready: RobotReady, code: string, language: 'typescript' | 'python'): boolean {
-  const tokens = programTokens(code, language)
-  const methods = interfaceTools(ready)
-  const exposed = new Set(methods.filter(tool => tool.kind === 'method').map(tool => tool.name))
-  const physical = (name: string): boolean => PHYSICAL_METHODS.has(name) && (!methods.length || exposed.has(name))
-  const aliases = new Map<string, string>([['tools', '@tools'], ['robo', '@robo']])
-  const value = (index: number): string | undefined => tokens[index]?.value
-  const reference = (index: number): { binding: string; end: number } | undefined => {
-    if (tokens[index]?.literal) return undefined
-    const binding = aliases.get(value(index) ?? '')
-    if (!binding) return undefined
-    if (binding !== '@tools' && binding !== '@robo') return { binding, end: index + 1 }
-    if (value(index + 1) === '.' && tokens[index + 2] && !tokens[index + 2]!.literal) {
-      return { binding: value(index + 2)!, end: index + 3 }
-    }
-    if (value(index + 1) === '[' && tokens[index + 2]?.literal && value(index + 3) === ']') {
-      return { binding: value(index + 2)!, end: index + 4 }
-    }
-    return { binding, end: index + 1 }
+function realDirectory(dir: string | undefined): string | undefined {
+  if (!dir || !isAbsolute(dir) || dir.includes('\0')) return undefined
+  try {
+    const real = realpathSync(dir)
+    return lstatSync(real).isDirectory() ? real : undefined
+  } catch { return undefined }
+}
+
+type ConfinedFileResult = { readonly status: 'found'; readonly file: string } | { readonly status: 'missing' } | { readonly status: 'rejected' }
+type ResolveModuleResult = { readonly status: 'found'; readonly module: ResolvedModule } | { readonly status: 'missing' } | { readonly status: 'rejected' }
+
+function confinedFile(root: string, candidate: string): ConfinedFileResult {
+  if (!candidate || candidate.includes('\0')) return { status: 'rejected' }
+  let linkStat
+  try { linkStat = lstatSync(candidate) } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { status: 'missing' } : { status: 'rejected' }
   }
-  let action = false
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i]!.literal || value(i - 1) === '.') continue
-    // Plain aliases are followed in source order; reassignment invalidates the old binding.
-    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value(i)!) && value(i + 1) === '=' && value(i + 2) !== '='
-      && value(i - 1) !== '.' && value(i - 1) !== '=') {
-      const ref = reference(i + 2)
-      aliases.delete(value(i)!)
-      if (ref && value(ref.end) !== '(') aliases.set(value(i)!, ref.binding)
+  try {
+    const real = realpathSync(candidate)
+    const st = linkStat.isSymbolicLink() ? lstatSync(real) : linkStat
+    if (!st.isFile() || st.size > MAX_MODULE_BYTES) return { status: 'rejected' }
+    const rel = relative(root, real)
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return { status: 'rejected' }
+    return { status: 'found', file: real }
+  } catch { return { status: 'rejected' } }
+}
+
+function candidateModulePaths(base: string, language: 'typescript' | 'python'): string[] {
+  if (language === 'python') {
+    if (base.endsWith('.py')) return [base]
+    return [`${base}.py`, join(base, '__init__.py')]
+  }
+  if (/\.(?:ts|tsx|mts|cts)$/.test(base)) return [base]
+  if (base.endsWith('.js')) return [base, `${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.tsx`]
+  if (base.endsWith('.mjs')) return [base, `${base.slice(0, -4)}.mts`, `${base.slice(0, -4)}.ts`]
+  if (base.endsWith('.cjs')) return [base, `${base.slice(0, -4)}.cts`, `${base.slice(0, -4)}.ts`]
+  return [`${base}.ts`, `${base}.mts`, `${base}.js`, `${base}.mjs`, join(base, 'index.ts'), join(base, 'index.js')]
+}
+
+function resolveModuleFile(
+  spec: string,
+  language: 'typescript' | 'python',
+  roots: readonly string[],
+  current?: ResolvedModule,
+): ResolveModuleResult {
+  if (!spec || spec.includes('\0') || isAbsolute(spec) || /^[a-z]+:/i.test(spec)) return { status: 'rejected' }
+  const isRel = spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')
+  const search: readonly { baseDir: string; root: string }[] = isRel
+    ? (current ? [{ baseDir: dirname(current.file), root: current.root }] : roots.map(root => ({ baseDir: root, root })))
+    : (current
+      ? [{ baseDir: current.root, root: current.root }, ...roots.filter(r => r !== current.root).map(root => ({ baseDir: root, root }))]
+      : roots.map(root => ({ baseDir: root, root })))
+  let sawRejected = false
+  for (const { baseDir, root } of search) {
+    const base = resolve(baseDir, spec)
+    for (const candidate of candidateModulePaths(base, language)) {
+      const checked = confinedFile(root, candidate)
+      if (checked.status === 'found') return { status: 'found', module: { file: checked.file, root } }
+      if (checked.status === 'rejected') sawRejected = true
     }
-    // Registered TypeScript object destructuring, including renamed methods.
-    if (value(i) === '{' && ['const', 'let', 'var'].includes(value(i - 1) ?? '')) {
-      const end = tokens.findIndex((token, index) => index > i && token.value === '}')
-      const root = end > i && value(end + 1) === '=' ? reference(end + 2) : undefined
-      if (root?.binding === '@tools' || root?.binding === '@robo') {
-        for (let j = i + 1; j < end; j++) {
-          const member = value(j)!
-          if (value(j - 1) !== '{' && value(j - 1) !== ',') continue
-          const alias = value(j + 1) === ':' ? value(j + 2) : member
-          if (alias) aliases.set(alias, member)
+  }
+  return sawRejected ? { status: 'rejected' } : { status: 'missing' }
+}
+
+function isStaticSkillSpec(spec: string): boolean {
+  if (!spec || spec.includes('\0') || isAbsolute(spec) || /^[a-z]+:/i.test(spec)) return false
+  const normalized = posix.normalize(spec.replace(/\\/g, '/'))
+  if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) return false
+  const parts = normalized.split('/')
+  return parts.length >= 2 && STATIC_SKILL_LAYERS.has(parts[0]!)
+}
+
+function exportedFunctionNames(source: string, language: 'typescript' | 'python'): string[] {
+  const names = new Set<string>()
+  if (language === 'python') {
+    for (const match of source.matchAll(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm)) {
+      if (match[1] && !match[1].startsWith('_')) names.add(match[1])
+    }
+    return [...names]
+  }
+  const tokens = programTokens(source, 'typescript')
+  let depth = 0
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!
+    if (token.literal) continue
+    if (token.value === '{') { depth++; continue }
+    if (token.value === '}') { if (depth > 0) depth--; continue }
+    if (depth !== 0 || token.value !== 'export') continue
+    let j = i + 1
+    if (tokens[j] && !tokens[j]!.literal && tokens[j]!.value === 'default') j++
+    if (tokens[j] && !tokens[j]!.literal && tokens[j]!.value === 'async') j++
+    if (tokens[j] && !tokens[j]!.literal && tokens[j]!.value === 'function'
+      && tokens[j + 1] && !tokens[j + 1]!.literal && JS_IDENT.test(tokens[j + 1]!.value)) {
+      names.add(tokens[j + 1]!.value)
+    } else if (tokens[j] && !tokens[j]!.literal && ['const', 'let', 'var'].includes(tokens[j]!.value)
+      && tokens[j + 1] && !tokens[j + 1]!.literal && JS_IDENT.test(tokens[j + 1]!.value)) {
+      names.add(tokens[j + 1]!.value)
+    }
+  }
+  return [...names]
+}
+
+function indexEvolutionFunctions(
+  repoRoot: string,
+  language: 'typescript' | 'python',
+  layers: readonly string[],
+): Map<string, string | 'ambiguous'> {
+  const index = new Map<string, string | 'ambiguous'>()
+  const ext = language === 'python' ? '.py' : '.ts'
+  let visited = 0
+  const walk = (dir: string, depth: number): void => {
+    if (depth > MAX_MODULE_DEPTH || visited >= MAX_REPO_FILES) return
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (visited >= MAX_REPO_FILES) return
+      if (entry.isSymbolicLink() || entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === '__init__.py') continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (LAYER_IDENT.test(entry.name)) walk(full, depth + 1)
+      } else if (entry.isFile() && entry.name.endsWith(ext)) {
+        const checked = confinedFile(repoRoot, full)
+        if (checked.status !== 'found') continue
+        const file = checked.file
+        visited++
+        let source: string
+        try { source = readFileSync(file, 'utf8') } catch { continue }
+        for (const name of exportedFunctionNames(source, language)) {
+          const existing = index.get(name)
+          if (existing === undefined) index.set(name, file)
+          else if (existing !== file) index.set(name, 'ambiguous')
         }
       }
     }
-    const ref = reference(i)
-    if (!ref || value(ref.end) !== '(') continue
-    if (ref.binding === 'finish' || ref.binding === 'mcp__pyrualean__finish') return false
-    if (physical(ref.binding)) action = true
-    if (ref.binding !== 'mcp__pyrualean__robot_call') continue
-    // The MCP call names its robot method in the first argument object, never in arbitrary strings.
-    if (value(ref.end + 1) !== '{') continue
-    let depth = 0
-    for (let j = ref.end + 1; j < tokens.length; j++) {
-      if (['{', '[', '('].includes(value(j)!)) depth++
-      if (['}', ']', ')'].includes(value(j)!)) { if (--depth === 0) break }
-      if (depth === 1 && value(j) === 'method' && value(j + 1) === ':' && tokens[j + 2]?.literal
-        && physical(value(j + 2)!)) action = true
+  }
+  for (const layer of layers) {
+    if (LAYER_IDENT.test(layer)) walk(join(repoRoot, layer), 0)
+  }
+  return index
+}
+
+/** Positive evidence of an exposed action; observations, finish, comments and opaque calls opt out. */
+export function containsPhysicalAction(
+  ready: RobotReady,
+  code: string,
+  language: 'typescript' | 'python',
+  options?: PhysicalActionOptions,
+): boolean {
+  const methods = interfaceTools(ready)
+  const exposed = new Set(methods.filter(tool => tool.kind === 'method').map(tool => tool.name))
+  const physical = (name: string): boolean => PHYSICAL_METHODS.has(name) && (!methods.length || exposed.has(name))
+  const workspaceRoot = realDirectory(options?.workspace ?? ready.workspace)
+  const evolutionRepoRoot = realDirectory(options?.evolutionRepoDir)
+  const roots = [workspaceRoot, evolutionRepoRoot].filter((root, idx, arr): root is string => !!root && arr.indexOf(root) === idx)
+  const layers = options?.evolutionLayers?.length ? options.evolutionLayers : DEFAULT_EVOLUTION_LAYERS
+  let repoFunctions: Map<string, string | 'ambiguous'> | undefined
+  const getRepoFunctions = (): Map<string, string | 'ambiguous'> => {
+    if (!repoFunctions) {
+      repoFunctions = evolutionRepoRoot ? indexEvolutionFunctions(evolutionRepoRoot, language, layers) : new Map()
+    }
+    return repoFunctions
+  }
+  const fileCache = new Map<string, ActionScanOutcome>()
+  const visiting = new Set<string>()
+
+  const inspectFile = (target: ResolvedModule, depth: number): ActionScanOutcome => {
+    const cached = fileCache.get(target.file)
+    if (cached !== undefined) return cached
+    if (depth > MAX_MODULE_DEPTH || visiting.has(target.file)) return 'none'
+    let source: string
+    try { source = readFileSync(target.file, 'utf8') } catch { return 'none' }
+    visiting.add(target.file)
+    try {
+      const outcome = inspectSource(source, depth, target)
+      fileCache.set(target.file, outcome)
+      return outcome
+    } finally {
+      visiting.delete(target.file)
     }
   }
-  return action
+
+  const evaluateModule = (
+    binding: ImportedBinding,
+    memberAccess: boolean,
+    depth: number,
+    current?: ResolvedModule,
+  ): ActionScanOutcome => {
+    const specs = memberAccess && binding.subSpec
+      ? [binding.subSpec, binding.spec]
+      : (binding.subSpec ? [binding.spec, binding.subSpec] : [binding.spec])
+    let rejected = false
+    for (const spec of specs) {
+      const resolved = resolveModuleFile(spec, language, roots, current)
+      if (resolved.status === 'found') return inspectFile(resolved.module, depth + 1)
+      if (resolved.status === 'rejected') rejected = true
+    }
+    if (!rejected && depth === 0 && specs.some(isStaticSkillSpec)) return 'action'
+    return 'none'
+  }
+
+  const inspectSource = (source: string, depth: number, current?: ResolvedModule): ActionScanOutcome => {
+    const tokens = programTokens(source, language)
+    const aliases = new Map<string, string>([['tools', '@tools'], ['robo', '@robo']])
+    const importedBindings = new Map<string, ImportedBinding>()
+    const dottedModules = new Map<string, string>()
+    const reExports: string[] = []
+    const localDefs = new Set<string>()
+    const value = (index: number): string | undefined => tokens[index]?.value
+    const isIdent = (index: number): boolean => !!tokens[index] && !tokens[index]!.literal && JS_IDENT.test(tokens[index]!.value)
+
+    if (depth === 0 && evolutionRepoRoot) {
+      for (let i = 0; i < tokens.length; i++) {
+        if (tokens[i]!.literal) continue
+        const tok = value(i)
+        if (language === 'typescript') {
+          if (tok === 'function' && isIdent(i + 1)) {
+            const prev = value(i - 1) === 'async' ? value(i - 2) : value(i - 1)
+            if (prev !== 'declare') localDefs.add(value(i + 1)!)
+          } else if (tok === 'class' && isIdent(i + 1)) {
+            localDefs.add(value(i + 1)!)
+          } else if ((tok === 'const' || tok === 'let' || tok === 'var') && isIdent(i + 1)) {
+            localDefs.add(value(i + 1)!)
+          }
+        } else if (tok === 'def' || tok === 'class') {
+          if (isIdent(i + 1)) localDefs.add(value(i + 1)!)
+        }
+      }
+    }
+
+    const reference = (index: number): { binding: string; end: number } | undefined => {
+      if (tokens[index]?.literal) return undefined
+      const binding = aliases.get(value(index) ?? '')
+      if (!binding) return undefined
+      if (binding !== '@tools' && binding !== '@robo') return { binding, end: index + 1 }
+      if (value(index + 1) === '.' && tokens[index + 2] && !tokens[index + 2]!.literal) {
+        return { binding: value(index + 2)!, end: index + 3 }
+      }
+      if (value(index + 1) === '[' && tokens[index + 2]?.literal && value(index + 3) === ']') {
+        return { binding: value(index + 2)!, end: index + 4 }
+      }
+      return { binding, end: index + 1 }
+    }
+
+    let action = false
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]!.literal || value(i - 1) === '.') continue
+
+      // Static ES imports and barrel re-exports in TypeScript.
+      if (language === 'typescript' && value(i) === 'import' && value(i + 1) !== '(') {
+        const typeOnly = !tokens[i + 1]?.literal && value(i + 1) === 'type'
+          && value(i + 2) !== 'from' && value(i + 2) !== ','
+        let fromIdx = -1
+        for (let k = i + 1; k < tokens.length; k++) {
+          if (!tokens[k]!.literal && value(k) === ';') break
+          if (!tokens[k]!.literal && value(k) === 'from' && tokens[k + 1]?.literal) {
+            fromIdx = k
+            break
+          }
+        }
+        if (fromIdx > i) {
+          const spec = tokens[fromIdx + 1]!.value
+          if (!typeOnly) {
+            for (let j = i + 1; j < fromIdx; j++) {
+              if (tokens[j]!.literal || value(j) === ',') continue
+              if (value(j) === '*' && value(j + 1) === 'as' && isIdent(j + 2)) {
+                importedBindings.set(value(j + 2)!, { spec, namespace: true })
+                j += 2
+              } else if (value(j) === '{') {
+                const close = tokens.findIndex((token, index) => index > j && index < fromIdx && !token.literal && token.value === '}')
+                const limit = close > j ? close : fromIdx
+                for (let m = j + 1; m < limit; m++) {
+                  if (tokens[m]!.literal || value(m) === ',') continue
+                  if (value(m) === 'type' && isIdent(m + 1) && value(m + 1) !== 'as') {
+                    m++
+                    if (value(m + 1) === 'as' && isIdent(m + 2)) m += 2
+                    continue
+                  }
+                  if (isIdent(m)) {
+                    const alias = value(m + 1) === 'as' && isIdent(m + 2) ? value(m + 2)! : value(m)!
+                    importedBindings.set(alias, { spec })
+                    if (value(m + 1) === 'as' && isIdent(m + 2)) m += 2
+                  }
+                }
+                j = limit
+              } else if (isIdent(j)) {
+                importedBindings.set(value(j)!, { spec })
+              }
+            }
+          }
+          i = fromIdx + 1
+          continue
+        }
+      }
+
+      if (language === 'typescript' && depth > 0 && value(i) === 'export') {
+        const typeOnly = !tokens[i + 1]?.literal && value(i + 1) === 'type'
+        let fromIdx = -1
+        for (let k = i + 1; k < tokens.length; k++) {
+          if (!tokens[k]!.literal && value(k) === ';') break
+          if (!tokens[k]!.literal && value(k) === 'from' && tokens[k + 1]?.literal) {
+            fromIdx = k
+            break
+          }
+        }
+        if (fromIdx > i && !typeOnly) {
+          reExports.push(tokens[fromIdx + 1]!.value)
+          i = fromIdx + 1
+          continue
+        }
+      }
+
+      // Static Python imports: `from pkg.mod import fn [as alias]` and `import pkg.mod [as alias]`.
+      if (language === 'python' && value(i) === 'from') {
+        let j = i + 1
+        let dots = 0
+        while (j < tokens.length && !tokens[j]!.literal && value(j) === '.') { dots++; j++ }
+        const segments: string[] = []
+        if (isIdent(j)) {
+          segments.push(value(j)!)
+          j++
+          while (j + 1 < tokens.length && !tokens[j]!.literal && value(j) === '.' && isIdent(j + 1)) {
+            segments.push(value(j + 1)!)
+            j += 2
+          }
+        }
+        if (!tokens[j]?.literal && value(j) === 'import') {
+          j++
+          const prefix = dots === 0 ? '' : dots === 1 ? './' : '../'.repeat(dots - 1)
+          const modPath = segments.join('/')
+          const spec = prefix
+            ? (modPath ? `${prefix}${modPath}` : (dots === 1 ? '.' : '../'.repeat(dots - 1).slice(0, -1)))
+            : modPath
+          const parenthesized = !tokens[j]?.literal && value(j) === '('
+          if (parenthesized) j++
+          while (j < tokens.length) {
+            if (parenthesized && !tokens[j]!.literal && value(j) === ')') { j++; break }
+            if (!isIdent(j)) {
+              if (!tokens[j]!.literal && value(j) === '*') j++
+              break
+            }
+            const orig = value(j)!
+            j++
+            let alias = orig
+            if (!tokens[j]?.literal && value(j) === 'as' && isIdent(j + 1)) {
+              alias = value(j + 1)!
+              j += 2
+            }
+            const subSpec = spec === '.' ? `./${orig}` : spec ? `${spec}/${orig}` : orig
+            importedBindings.set(alias, { spec, subSpec, namespace: true })
+            if (!tokens[j]?.literal && value(j) === ',') { j++; continue }
+            if (parenthesized && !tokens[j]?.literal && value(j) === ')') { j++; break }
+            break
+          }
+          i = j - 1
+          continue
+        }
+      }
+
+      if (language === 'python' && value(i) === 'import') {
+        let j = i + 1
+        while (j < tokens.length && isIdent(j)) {
+          const segments: string[] = [value(j)!]
+          j++
+          while (j + 1 < tokens.length && !tokens[j]!.literal && value(j) === '.' && isIdent(j + 1)) {
+            segments.push(value(j + 1)!)
+            j += 2
+          }
+          const dotted = segments.join('.')
+          const spec = segments.join('/')
+          if (!tokens[j]?.literal && value(j) === 'as' && isIdent(j + 1)) {
+            importedBindings.set(value(j + 1)!, { spec, namespace: true })
+            j += 2
+          } else {
+            dottedModules.set(dotted, spec)
+            if (segments.length === 1) importedBindings.set(segments[0]!, { spec, namespace: true })
+          }
+          if (!tokens[j]?.literal && value(j) === ',') { j++; continue }
+          break
+        }
+        if (j > i + 1) { i = j - 1; continue }
+      }
+
+      // Plain aliases are followed in source order; reassignment invalidates the old binding.
+      if (JS_IDENT.test(value(i)!) && value(i + 1) === '=' && value(i + 2) !== '='
+        && value(i - 1) !== '.' && value(i - 1) !== '=') {
+        const targetName = value(i)!
+        const ref = reference(i + 2)
+        aliases.delete(targetName)
+        importedBindings.delete(targetName)
+        if (ref && value(ref.end) !== '(') {
+          aliases.set(targetName, ref.binding)
+        } else if (language === 'typescript' && value(i + 2) === 'require' && value(i + 3) === '('
+          && tokens[i + 4]?.literal && value(i + 5) === ')') {
+          importedBindings.set(targetName, { spec: tokens[i + 4]!.value, namespace: true })
+        } else if (isIdent(i + 2) && importedBindings.has(value(i + 2)!)) {
+          const bound = importedBindings.get(value(i + 2)!)!
+          if (value(i + 3) !== '(' && value(i + 3) !== '.') importedBindings.set(targetName, bound)
+          else if (bound.namespace && value(i + 3) === '.' && isIdent(i + 4) && value(i + 5) !== '(') {
+            importedBindings.set(targetName, { spec: bound.subSpec ?? bound.spec })
+          }
+        }
+      }
+
+      // Registered TypeScript object destructuring, including renamed methods and CommonJS require().
+      if (value(i) === '{' && ['const', 'let', 'var'].includes(value(i - 1) ?? '')) {
+        const end = tokens.findIndex((token, index) => index > i && token.value === '}')
+        const root = end > i && value(end + 1) === '=' ? reference(end + 2) : undefined
+        if (root?.binding === '@tools' || root?.binding === '@robo') {
+          for (let j = i + 1; j < end; j++) {
+            const member = value(j)!
+            if (value(j - 1) !== '{' && value(j - 1) !== ',') continue
+            const alias = value(j + 1) === ':' ? value(j + 2) : member
+            if (alias) { aliases.set(alias, member); importedBindings.delete(alias) }
+          }
+        } else if (language === 'typescript' && end > i && value(end + 1) === '=' && value(end + 2) === 'require'
+          && value(end + 3) === '(' && tokens[end + 4]?.literal && value(end + 5) === ')') {
+          const spec = tokens[end + 4]!.value
+          for (let j = i + 1; j < end; j++) {
+            const member = value(j)!
+            if (value(j - 1) !== '{' && value(j - 1) !== ',') continue
+            const alias = value(j + 1) === ':' ? value(j + 2) : member
+            if (alias) { importedBindings.set(alias, { spec }); aliases.delete(alias) }
+          }
+        }
+      }
+
+      const ref = reference(i)
+      if (ref && value(ref.end) === '(') {
+        if (ref.binding === 'finish' || ref.binding === 'mcp__pyrualean__finish') return 'finish'
+        if (physical(ref.binding)) action = true
+        if (ref.binding === 'mcp__pyrualean__robot_call' && value(ref.end + 1) === '{') {
+          // The MCP call names its robot method in the first argument object, never in arbitrary strings.
+          let braceDepth = 0
+          for (let j = ref.end + 1; j < tokens.length; j++) {
+            if (['{', '[', '('].includes(value(j)!)) braceDepth++
+            if (['}', ']', ')'].includes(value(j)!)) { if (--braceDepth === 0) break }
+            if (braceDepth === 1 && value(j) === 'method' && value(j + 1) === ':' && tokens[j + 2]?.literal
+              && physical(value(j + 2)!)) action = true
+          }
+        }
+        continue
+      }
+
+      // Check invocations of statically imported workspace or evolved skill bindings.
+      const bound = importedBindings.get(value(i) ?? '')
+      if (bound) {
+        const directCall = value(i + 1) === '('
+        const memberCall = Boolean(bound.namespace && (
+          (value(i + 1) === '.' && isIdent(i + 2) && value(i + 3) === '(')
+          || (value(i + 1) === '[' && tokens[i + 2]?.literal && value(i + 3) === ']' && value(i + 4) === '(')
+        ))
+        if (directCall || memberCall) {
+          const outcome = evaluateModule(bound, memberCall, depth, current)
+          if (outcome === 'finish') return 'finish'
+          if (outcome === 'action') action = true
+          continue
+        }
+      }
+
+      // Check Python dotted module invocations: `import skills.grasp_box; skills.grasp_box.grasp_box(...)`.
+      if (language === 'python' && dottedModules.size && isIdent(i) && value(i + 1) === '.') {
+        let j = i
+        let dotted = value(j)!
+        while (j + 2 < tokens.length && !tokens[j + 1]!.literal && value(j + 1) === '.' && isIdent(j + 2)) {
+          const matchedSpec = dottedModules.get(dotted)
+          if (matchedSpec && value(j + 3) === '(') {
+            const outcome = evaluateModule({ spec: matchedSpec, namespace: true }, true, depth, current)
+            if (outcome === 'finish') return 'finish'
+            if (outcome === 'action') action = true
+            break
+          }
+          j += 2
+          dotted += `.${value(j)!}`
+        }
+      }
+
+      // Check bare invocations of unambiguous persisted Code Evolution repository functions.
+      if (evolutionRepoRoot && (depth === 0 || current?.root === evolutionRepoRoot)
+        && isIdent(i) && value(i + 1) === '(' && !localDefs.has(value(i)!)) {
+        const targetFile = getRepoFunctions().get(value(i)!)
+        if (targetFile && targetFile !== 'ambiguous') {
+          const outcome = inspectFile({ file: targetFile, root: evolutionRepoRoot }, depth + 1)
+          if (outcome === 'finish') return 'finish'
+          if (outcome === 'action') action = true
+        }
+      }
+    }
+
+    for (const spec of reExports) {
+      const resolved = resolveModuleFile(spec, language, roots, current)
+      if (resolved.status !== 'found') continue
+      const outcome = inspectFile(resolved.module, depth + 1)
+      if (outcome === 'finish') return 'finish'
+      if (outcome === 'action') action = true
+    }
+
+    return action ? 'action' : 'none'
+  }
+
+  return inspectSource(code, 0) === 'action'
 }
 
 export class EpisodeGate {

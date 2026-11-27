@@ -201,8 +201,14 @@ export function stripNullRunCodeControls(executor: ToolExecutor): ToolExecutor {
 export function admissionHost(
   gate: EpisodeGate, clock: Pick<PolicyClock, 'refreshFresh'>, verifySurface: () => void,
   persist: () => void, language: 'typescript' | 'python',
+  evolution?: { readonly repoDir?: string; readonly layers?: readonly string[] },
 ) {
-  const isActionProgram = (code: string): boolean => containsPhysicalAction(gate.ready, code, language)
+  const actionOptions = {
+    workspace: gate.ready.workspace,
+    ...(evolution?.repoDir ? { evolutionRepoDir: evolution.repoDir } : {}),
+    ...(evolution?.layers?.length ? { evolutionLayers: evolution.layers } : {}),
+  }
+  const isActionProgram = (code: string): boolean => containsPhysicalAction(gate.ready, code, language, actionOptions)
   return {
     canExecute: () => gate.canExecuteSpeculative(),
     remainingTimeMs: () => Math.max(0, gate.effectiveDeadline() - Date.now()),
@@ -317,7 +323,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const robotExecutor = stripNullRunCodeControls(spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor)
         const compiler = evolution?.wrapExecutor(robotExecutor, scope) ?? robotExecutor
         scope.tools.setExecutor(system1?.wrapExecutor(compiler,
-          admissionHost(gate, clock, () => verifySurface(), persist, spec?.language ?? 'typescript')) ?? compiler)
+          admissionHost(gate, clock, () => verifySurface(), persist, spec?.language ?? 'typescript', evolution)) ?? compiler)
       } else if (variant === 'native') {
         runtimeReport = { ...DIRECT_INTERFACE_REPORT, tools: ['finish', 'python'] }
       }

@@ -10,7 +10,7 @@ import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import { Session, SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
+import { Config, createPtcSystem1Service, decisionsInput, inferSystem1Json, mainVisibleMessages, OpenAIDecisionsSystem1Evaluator, SYSTEM1_ADMISSION_SCHEMA, usageCost } from '../lib/index.js'
 import { deadlineScope, ReadOnlySystem1Prewriter } from '../lib/prewriter.js'
 
 const candidate = { candidateCode: 'await tools.act({ id: 3 })', assumedContextSummary: 'Actions one and two completed successfully.', description: 'Perform the next action' }
@@ -78,7 +78,7 @@ async function fixture(options = {}) {
     provider: 'judge-route', model: 'judge-model',
     failClosed: options.failClosed ?? true,
     pricing: { inputPerMillion: 2, outputPerMillion: 4, cacheReadPerMillion: 1, currency: 'USD' },
-    admission: { enabled: true, candidateWaitMs: 100, prewriteTimeoutMs: 1000, evaluateTimeoutMs: 100,
+    admission: { enabled: true, candidateWaitMs: 100, prewriteTimeoutMs: 1000, evaluateTimeoutMs: 100, maxChainedPrograms: 1,
       pricing: { inputPerMillion: 2, outputPerMillion: 4, cacheReadPerMillion: 1, currency: 'USD' }, ...options.admission },
   })
   ctx.tools.register(defineTool({
@@ -1225,4 +1225,159 @@ test('inline execution-start cancellation cannot submit or reauthorize the candi
     assert.ok(f.sources.every(source => !Object.hasOwn(source.input, 'executorProgram')))
     assert.equal(result.additionalContexts.length, 0)
   } finally { off(); leave(); await f.dispose() }
+})
+
+test('post-action monitor settlement and admission evaluation run concurrently rather than serially', async t => {
+  const monitorDelayMs = 80
+  const admissionDelayMs = 80
+  let monitorStartedAt = 0, admissionStartedAt = 0
+  let seenSummary = null
+  const f = await fixture({
+    admission: { candidateWaitMs: 500, evaluateTimeoutMs: 500, maxChainedPrograms: 1 },
+    action: async () => {},
+  })
+  f.service.setPrewriter({ async prewrite() { return candidate } })
+  f.service.setEvaluator({
+    name: 'parallel-timing-judge',
+    async evaluate(input) {
+      if (input.step.stepIndex === 2) {
+        monitorStartedAt = performance.now()
+        await delay(monitorDelayMs, undefined, { signal: input.signal })
+      }
+      return { stop: false, replan: false, reason: 'ok', actualJudgment: true }
+    },
+    async evaluateAdmission(input) {
+      admissionStartedAt = performance.now()
+      seenSummary = input.previousRunSummary
+      await delay(admissionDelayMs, undefined, { signal: input.signal })
+      return { admit: true, reason: 'Fresh post-state matches assumptions.', actualJudgment: true, evaluator: 'parallel-timing-judge', latencyMs: admissionDelayMs }
+    },
+  })
+  try {
+    const result = await f.execute()
+    const program1End = f.phases.find(phase => phase.label === 'program1:end').time
+    const program2Start = f.phases.find(phase => phase.label === 'program2:start').time
+    const interProgramPauseMs = program2Start - program1End
+    t.diagnostic(JSON.stringify({ monitorDelayMs, admissionDelayMs, interProgramPauseMs: Number(interProgramPauseMs.toFixed(2)) }))
+    assert.equal(result.results[0].result.isError, false)
+    assert.deepEqual(f.calls, [1, 2, 3])
+    assert.ok(seenSummary, 'evaluateAdmission must receive previousRunSummary')
+    assert.equal(seenSummary.steps.length, 2, 'previousRunSummary must snapshot all executed steps')
+    assert.equal(seenSummary.stoppedEarly, false)
+    assert.ok(admissionStartedAt >= program1End, 'admission must not start before canonical program_end')
+    assert.ok(admissionStartedAt < monitorStartedAt + monitorDelayMs,
+      `admission should start concurrently with monitor settlement (admission=${admissionStartedAt.toFixed(1)}, monitorEnd=${(monitorStartedAt + monitorDelayMs).toFixed(1)})`)
+    assert.ok(interProgramPauseMs < monitorDelayMs + admissionDelayMs - 25,
+      `expected parallel pause ~max(${monitorDelayMs},${admissionDelayMs})ms, got ${interProgramPauseMs.toFixed(1)}ms`)
+    assert.equal(f.events('plugin:dsh-ptc-system1/candidate-wait').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/admission').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.admit, true)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-end').length, 1)
+  } finally { await f.dispose() }
+})
+
+test('fail-closed: slow monitor stop=true blocks dispatch even when concurrent admission returned admit=true faster', async () => {
+  let admissionReturned = false
+  const f = await fixture({
+    admission: { candidateWaitMs: 500, evaluateTimeoutMs: 500, maxChainedPrograms: 1 },
+    action: async () => {},
+  })
+  f.service.setPrewriter({ async prewrite() { return candidate } })
+  f.service.setEvaluator({
+    name: 'slow-stop-judge',
+    async evaluate(input) {
+      if (input.step.stepIndex === 2) {
+        await delay(90, undefined, { signal: input.signal })
+        return { stop: true, replan: true, reason: 'Delayed visual fault detected during settle', actualJudgment: true }
+      }
+      return { stop: false, replan: false, reason: 'ok', actualJudgment: true }
+    },
+    async evaluateAdmission(input) {
+      await delay(15, undefined, { signal: input.signal })
+      admissionReturned = true
+      return { admit: true, reason: 'Fast admission returned admit=true before slow monitor stop', actualJudgment: true, evaluator: 'slow-stop-judge', latencyMs: 15 }
+    },
+  })
+  try {
+    const result = await f.execute()
+    assert.equal(admissionReturned, true, 'admission should have resolved before slow monitor finished')
+    assert.deepEqual(f.calls, [1, 2], 'speculative candidate must NEVER dispatch when monitor settles with stop=true')
+    assert.equal(f.roots.length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    const admissionEvents = f.events('plugin:dsh-ptc-system1/admission')
+    assert.equal(admissionEvents.length, 1)
+    assert.equal(admissionEvents[0].data.verdict.admit, false)
+    assert.match(admissionEvents[0].data.verdict.reason, /Delayed visual fault detected during settle/)
+    assert.equal(f.service.lastRunSummary(f.agent.id).stoppedEarly, true)
+    assert.equal(result.additionalContexts.length, 0)
+  } finally { await f.dispose() }
+})
+
+test('fail-closed: monitor stop=true during settle immediately aborts slower in-flight concurrent admission', async () => {
+  const admissionAborted = Promise.withResolvers()
+  const f = await fixture({
+    admission: { candidateWaitMs: 500, evaluateTimeoutMs: 2000, maxChainedPrograms: 1 },
+    action: async () => {},
+  })
+  f.service.setPrewriter({ async prewrite() { return candidate } })
+  f.service.setEvaluator({
+    name: 'fast-stop-judge',
+    async evaluate(input) {
+      if (input.step.stepIndex === 2) {
+        await delay(25, undefined, { signal: input.signal })
+        return { stop: true, replan: true, reason: 'Gripper slipped during step 2', actualJudgment: true }
+      }
+      return { stop: false, replan: false, reason: 'ok', actualJudgment: true }
+    },
+    async evaluateAdmission(input) {
+      input.signal.addEventListener('abort', () => admissionAborted.resolve(input.signal.reason), { once: true })
+      if (input.signal.aborted) admissionAborted.resolve(input.signal.reason)
+      await delay(1500, undefined, { signal: input.signal })
+      return { admit: true, reason: 'should have been aborted', actualJudgment: true, evaluator: 'fast-stop-judge', latencyMs: 1500 }
+    },
+  })
+  try {
+    const started = performance.now()
+    await f.execute()
+    const elapsed = performance.now() - started
+    assert.ok(await admissionAborted.promise, 'concurrent admission signal must abort immediately on monitor latchStop')
+    assert.ok(elapsed < 400, `expected prompt abort instead of waiting for slow admission, got ${elapsed.toFixed(1)}ms`)
+    assert.deepEqual(f.calls, [1, 2])
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.admit, false)
+    assert.match(f.events('plugin:dsh-ptc-system1/admission')[0].data.verdict.reason, /Gripper slipped/)
+  } finally { await f.dispose() }
+})
+
+test('default admission.maxChainedPrograms is 3 while explicit maxChainedPrograms=1 chains once', async () => {
+  assert.equal(Config({}).admission.maxChainedPrograms, 3)
+  const f = await fixture({ admission: { maxChainedPrograms: undefined } })
+  let nextId = 3
+  f.service.setPrewriter({ async prewrite() { return { ...candidate, candidateCode: `await tools.act({ id: ${nextId++} })` } } })
+  try {
+    await f.execute()
+    assert.deepEqual(f.calls, [1, 2, 3, 4, 5], 'default maxChainedPrograms should chain 3 admitted programs')
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 3)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-end').length, 3)
+  } finally { await f.dispose() }
+  const single = await fixture({ admission: { maxChainedPrograms: 1 } })
+  try {
+    await single.execute()
+    assert.deepEqual(single.calls, [1, 2, 3], 'explicit maxChainedPrograms: 1 must remain intact')
+    assert.equal(single.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+  } finally { await single.dispose() }
+})
+
+test('prewriter prompt authorizes concise calls to documented workspace and catalog evolved skills', async () => {
+  const f = await fixture()
+  try {
+    await new ReadOnlySystem1Prewriter(f.ctx).prewrite({
+      agent: f.agent, runId: 'skill-prompt-check', currentCode: primaryCode,
+      context: 'TypeScript function body.', signal: new AbortController().signal,
+    })
+    const prompt = f.requests[0].messages.at(-1).content[0].text
+    assert.match(prompt, /\.\/skills\/\.\.\./)
+    assert.match(prompt, /evolved skill modules/i)
+  } finally { await f.dispose() }
 })

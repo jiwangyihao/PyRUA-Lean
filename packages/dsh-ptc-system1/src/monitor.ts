@@ -6,6 +6,7 @@ import type { ToolDispatchExecution, ToolExecutionResult, ToolRunContext } from 
 import { MAX_REASON_CHARS } from './types.js'
 import { withAbort } from './inference.js'
 import { admittedExecutorPrograms, executionOwner } from './executor-program.js'
+import { notifyProgramBodyCompleted } from './admission.js'
 import type {
   MonitoredActionSpec,
   PtcSystem1Service,
@@ -187,6 +188,10 @@ export class RunMonitorScope {
     void task.finally(() => this.inFlight.delete(task))
   }
 
+  hasInFlight(): boolean {
+    return this.inFlight.size > 0
+  }
+
   async settle(): Promise<System1RunSummary> {
     if (!this.settled) {
       this.settled = true
@@ -264,18 +269,39 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
     runsByToken.set(exec.token, run)
     const mutableExec = exec as { signal: AbortSignal }
     mutableExec.signal = AbortSignal.any([originalSignal, run.signal])
+    let bodySucceeded = false
+    let bodyResult: ToolExecutionResult | undefined
     try {
-      return await next()
+      bodyResult = await next()
+      bodySucceeded = true
+      return bodyResult
     } finally {
       mutableExec.signal = originalSignal
       try {
+        if (
+          bodySucceeded
+          && bodyResult
+          && !bodyResult.isError
+          && !run.stopLatched
+          && !originalSignal.aborted
+          && typeof exec.callId === 'string'
+          && exec.callId.length > 0
+          && run.hasInFlight()
+        ) {
+          notifyProgramBodyCompleted(service, {
+            agent: exec.agent,
+            callId: exec.callId,
+            summary: run.summary(),
+            completedAt: performance.now(),
+          })
+        }
         const summary = await run.settle()
         service.recordRunSummary(agentId, summary)
       } finally {
         activeRuns.delete(run)
       }
     }
-  })
+  }, { prepend: true })
 
   const offPreExecute = scope.on('tools/pre-execute', async (exec, next) => {
     if (exec.parent !== undefined && exec.agent) {

@@ -68,7 +68,7 @@ export const Config: z<System1Config> = z.object({
     evaluateTimeoutMs: z.number().default(12_000),
     maxCandidateChars: z.number().default(16_384),
     maxContextChars: z.number().default(32_768),
-    maxChainedPrograms: z.number().default(1),
+    maxChainedPrograms: z.number().default(3),
     maxTokens: z.number().default(4096),
     pricing: TokenPricing,
   }),
