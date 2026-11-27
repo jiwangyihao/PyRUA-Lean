@@ -64,6 +64,7 @@ test('SIWC rebuilds native Responses identity without changing Astra capacities 
   assert.equal(model.preferWebsockets, false)
   assert.equal(model.compat.statefulResponses, false)
   assert.equal(model.compat.storeResponses, false)
+  assert.equal(model.compat.supportsConfigurationUpdate, false)
   assert.equal(model.contextWindow, original.contextWindow)
   assert.equal(model.maxTokens, original.maxTokens)
   assert.deepEqual(model.input, original.input)
@@ -241,7 +242,8 @@ test('destination, method, model, cache identity and stateful references fail cl
   await assert.rejects(prepareSiwcWire(SIWC_RESPONSES_URL, { ...requestInit(), method: 'PUT' }, 'high'), { code: 'siwc_destination_blocked' })
   for (const patch of [{ model: 'other-model' }, { prompt_cache_key: 'untrusted' },
     { prompt_cache_key: sessionCacheKey('old-overlong-format') }, { previous_response_id: 'resp_previous' },
-    { input: [{ type: 'compaction_trigger' }] }, { tools: [{ type: 'tool_search' }] }]) {
+    { input: [{ type: 'compaction_trigger' }] }, { input: [{ type: 'configuration_update', reasoning: { effort: 'low' } }] },
+    { tools: [{ type: 'tool_search' }] }]) {
     await assert.rejects(prepareSiwcWire(SIWC_RESPONSES_URL, requestInit({ ...fixtureBody(), ...patch }), 'high'), GatewayError)
   }
   await assert.rejects(prepareSiwcWire(SIWC_RESPONSES_URL, requestInit(fixtureBody(), { authorization: bearer, 'content-encoding': 'gzip' }), 'high'),
@@ -542,11 +544,91 @@ test('attributed tool-free system1-prewrite admits low effort under codeEvolutio
   const okBody: Record<string, any> = { reasoning_effort: 'low', tools: [] }
   assert.equal(prepareSiwcChat(okBody, 'gateway:s1', prewriteHeaders(), true), 'low')
   assert.equal(okBody.reasoning_effort, 'low')
+  assert.equal(okBody.prompt_cache_key, sessionCacheKey('gateway:s1:system1-prewrite').slice(3))
+  assert.notEqual(okBody.prompt_cache_key, sessionCacheKey('gateway:s1').slice(3))
   const noToolsBody: Record<string, any> = { reasoning_effort: 'low' }
   assert.equal(prepareSiwcChat(noToolsBody, 'gateway:s1', prewriteHeaders(), true), 'low')
+  assert.equal(noToolsBody.prompt_cache_key, okBody.prompt_cache_key)
   // Rejects when low-effort mode is off, when tools are non-empty, or when attribution is missing.
   assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [] }, 'gateway:s1', prewriteHeaders(), false), { code: 'siwc_requires_high_effort' })
   assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [{ type: 'function', function: { name: 'run_code' } }] }, 'gateway:s1', prewriteHeaders(), true), { code: 'siwc_requires_high_effort' })
   const missingEp = prewriteHeaders(); missingEp.delete('x-pyrua-episode')
   assert.throws(() => prepareSiwcChat({ reasoning_effort: 'low', tools: [] }, 'gateway:s1', missingEp, true), { code: 'siwc_requires_high_effort' })
+})
+
+test('sequential high main and low system1-prewrite on the same DSH session never emit configuration_update', async () => {
+  const auth = authFixture()
+  const model = siwcModel(getBundledModels('openai-codex').find(candidate => candidate.id === SIWC_MODEL))
+  const text = '{"candidateCode":"","assumedContextSummary":"","description":""}'
+  const part = { type: 'output_text', text, annotations: [] }
+  const item = { type: 'message', id: 'msg_seq', role: 'assistant', status: 'completed', content: [part] }
+  const position = { item_id: item.id, output_index: 0, content_index: 0 }
+  const upstream = event('response.created', { response: { id: 'resp_seq', status: 'in_progress', output: [] } }) +
+    event('response.output_item.added', { output_index: 0, item: { ...item, status: 'in_progress', content: [] } }) +
+    event('response.content_part.added', { ...position, part: { ...part, text: '' } }) +
+    event('response.output_text.delta', { ...position, delta: text }) +
+    event('response.output_text.done', { ...position, text }) +
+    event('response.content_part.done', { ...position, part }) +
+    event('response.output_item.done', { output_index: 0, item }) +
+    event('response.completed', { response: { id: 'resp_seq', status: 'completed', output: [item],
+      usage: { input_tokens: 10, output_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 1 } } } })
+  const seen: { effort: string; cacheKey: string; hasConfigUpdate: boolean }[] = []
+  const transport = createSiwcTransport(auth.storage, async (_url, init) => {
+    const wire = JSON.parse(init?.body as string)
+    seen.push({
+      effort: wire.reasoning.effort,
+      cacheKey: wire.prompt_cache_key,
+      hasConfigUpdate: Array.isArray(wire.input) && wire.input.some((entry: any) => entry?.type === 'configuration_update'),
+    })
+    return sseResponse(upstream)
+  })
+  const router = createAuthGatewayRouter({ storage: transport.storage,
+    resolveModel: id => id === SIWC_MAIN_SELECTOR ? model : undefined, listModels: () => [model], fetch: transport.fetch })
+  const sharedSession = 'gateway:pyrualean-45d7955f-a255-4de6-be35-fdcdc766ff28'
+  const baseHeaders = {
+    'x-dsh-session-id': 'pyrualean-45d7955f-a255-4de6-be35-fdcdc766ff28',
+    'x-pyrua-episode': 'ep-seq',
+    'x-pyrua-request-id': 'req-seq',
+  }
+  try {
+    const steps: { headers: Headers; body: Record<string, any>; expectedEffort: 'high' | 'low' }[] = [
+      {
+        headers: new Headers(baseHeaders),
+        body: { model: SIWC_MAIN_SELECTOR, reasoning_effort: 'high', stream: true,
+          messages: [{ role: 'user', content: 'Turn 1 main request' }] },
+        expectedEffort: 'high',
+      },
+      {
+        headers: new Headers({ ...baseHeaders, 'x-pyrua-role': 'system1-prewrite' }),
+        body: { model: SIWC_MAIN_SELECTOR, reasoning_effort: 'low', stream: true, tools: [],
+          messages: [{ role: 'user', content: 'Turn 1 main request' }, { role: 'user', content: 'Prewrite turn 1' }] },
+        expectedEffort: 'low',
+      },
+      {
+        headers: new Headers(baseHeaders),
+        body: { model: SIWC_MAIN_SELECTOR, reasoning_effort: 'high', stream: true,
+          messages: [{ role: 'user', content: 'Turn 1 main request' }, { role: 'assistant', content: 'Done' }, { role: 'user', content: 'Turn 2 main request' }] },
+        expectedEffort: 'high',
+      },
+    ]
+    for (const step of steps) {
+      const effort = prepareSiwcChat(step.body, sharedSession, step.headers, true)
+      assert.equal(effort, step.expectedEffort)
+      const attempt = createChatAttempt(new AbortController()), wire = createSiwcWireReceipt()
+      const response = await transport.run(attempt, wire, effort, () => router.route(
+        new Request('http://127.0.0.1/v1/chat/completions', requestInit(step.body)), 'fixture'))
+      assert.equal(response.status, 200)
+      await response.text()
+      assert.equal(wire.response_status, 'completed')
+      assert.equal(wire.reasoning_effort, step.expectedEffort)
+    }
+    assert.deepEqual(seen.map(item => ({ effort: item.effort, hasConfigUpdate: item.hasConfigUpdate })), [
+      { effort: 'high', hasConfigUpdate: false },
+      { effort: 'low', hasConfigUpdate: false },
+      { effort: 'high', hasConfigUpdate: false },
+    ])
+    assert.equal(seen[0]!.cacheKey, sessionCacheKey(sharedSession).slice(3))
+    assert.equal(seen[1]!.cacheKey, sessionCacheKey(`${sharedSession}:system1-prewrite`).slice(3))
+    assert.equal(seen[2]!.cacheKey, seen[0]!.cacheKey)
+  } finally { router.close() }
 })

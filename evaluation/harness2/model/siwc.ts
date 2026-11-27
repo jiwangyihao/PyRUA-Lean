@@ -56,7 +56,7 @@ export function siwcModel(reference: Model | undefined): Model<'openai-responses
     ...toModelSpec(reference), api: 'openai-responses', provider: SIWC_PROVIDER,
     baseUrl: SIWC_BASE_URL, requestModelId: SIWC_MODEL, preferWebsockets: false,
     headers: { 'Content-Encoding': 'identity' }, accountAccess: undefined,
-    compat: { statefulResponses: false, storeResponses: false },
+    compat: { statefulResponses: false, storeResponses: false, supportsConfigurationUpdate: false },
     remoteCompaction: undefined, serviceTiers: [], serviceTierCost: undefined, omitMaxOutputTokens: true,
   })
 }
@@ -71,16 +71,16 @@ const forbiddenFields = [
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
 
 export function prepareSiwcChat(body: Record<string, any>, session: string, headers: Headers, codeEvolutionLow: boolean): SiwcReasoningEffort {
+  const sessionId = headers.get('x-dsh-session-id') ?? ''
+  const role = headers.get('x-pyrua-role')
+  const toolFree = body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0)
+  const isAttributedPrewrite = role === 'system1-prewrite' && !!safeId(sessionId) && toolFree
   let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
   if (body.reasoning_effort !== undefined && body.reasoning_effort !== SIWC_REASONING_EFFORT) {
     // Native fork.ts supplies implementer/improver UUIDv4 identity; read-only tool-free
     // system1-prewrite requests are also eligible for low effort when low-effort mode is enabled.
     // Prompt/body role claims never qualify; an explicit conflicting purpose fails closed.
-    const sessionId = headers.get('x-dsh-session-id') ?? ''
     const native = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(sessionId)
-    const role = headers.get('x-pyrua-role')
-    const toolFree = body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0)
-    const isAttributedPrewrite = role === 'system1-prewrite' && !!safeId(sessionId) && toolFree
     const isAttributedEvolution = !!native && (role === null || role === native[1])
     if (!codeEvolutionLow || body.reasoning_effort !== 'low' || (!isAttributedEvolution && !isAttributedPrewrite)
         || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {
@@ -91,7 +91,10 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
   body.reasoning_effort = effort
   // Ignore caller cache keys. Retain all 256 hash bits, but omit the shared
   // helper's s1- prefix: native OMP normalizes keys longer than 64 characters.
-  body.prompt_cache_key = sessionCacheKey(session).slice(3)
+  // Keep tool-free system1-prewrite on its own cache/session namespace so it never
+  // collides with main-session high-effort routing/state while preserving cross-turn prewrite cache hits.
+  const cacheSession = isAttributedPrewrite ? `${session}:system1-prewrite` : session
+  body.prompt_cache_key = sessionCacheKey(cacheSession).slice(3)
   return effort
 }
 
@@ -221,7 +224,9 @@ export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init: Par
   if (!object(body) || body.model !== SIWC_MODEL || !Array.isArray(body.input)) throw new GatewayError(502, 'siwc_invalid_wire_request')
   if (body.previous_response_id != null) throw new GatewayError(502, 'siwc_stateful_request_blocked')
   for (const item of body.input) {
-    if (object(item) && item.type === 'compaction_trigger') throw new GatewayError(400, 'siwc_unsupported_capability')
+    if (object(item) && (item.type === 'compaction_trigger' || item.type === 'configuration_update')) {
+      throw new GatewayError(400, 'siwc_unsupported_capability')
+    }
   }
   if (Array.isArray(body.tools) && body.tools.some(tool => object(tool) && tool.type === 'tool_search')) {
     throw new GatewayError(400, 'siwc_unsupported_capability')
