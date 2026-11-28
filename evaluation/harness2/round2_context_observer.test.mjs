@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { buildAdmissionPrompt, buildSystem1Prompt } from '../../packages/dsh-ptc-system1/lib/evaluator.js'
 import { apply, boundedHistory, canonical, fingerprint, sha256, sourceWire } from './round2_context_observer.mjs'
 
 const attachments = { readImage: async ref => ({ ref, data: Buffer.from('camera bytes') }) }
@@ -185,7 +186,7 @@ function expectedCurrentWire(fixture, executorProgram) {
     'You are the asynchronous System 1 execution monitor.',
     'Inspect step #1 (set_gripper) executed inside a running PTC program.',
     'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
-    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+    'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Compare prior-step and current-step physical state transitions, camera views, and the current program intent. Stop immediately for positive evidence of a physical failure—including grasp or object loss ONLY when the current program intended to grasp, hold, lift, carry, or pull a grasped object (or had previously established a grasp) and lost it (fingers collapsing shut from a prior held opening, the target object visibly absent from between the fingers or left behind during an intended lift or carry, or state/progress fields regressing from near/held to far)—as well as an unrecovered action/runtime error, collision/jam, severe deviation from the current code intent, or safety violation. Do NOT stop when no object was supposed to be held by this action—including intentional pushing, sliding, nudging, or pusher positioning with closed fingers, base movement (move_base), retracting or reorienting an already-empty gripper, normal open-gripper approach/positioning, intentional release, or unchanged far flags for an ungrasped task object—nor when an object remains visibly clamped with non-zero opening and intact proximity, for bounded-step motion that stops at max_steps while still moving safely toward its target with any held object intact, for incomplete information, or for not yet reaching the final task goal. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
     'PREVIOUS MONITORED STEPS:\n[]',
     'CURRENT STEP EVIDENCE:\n' + JSON.stringify({ step: 1, tool: 'set_gripper', kind: 'robot_action', owner: 'robot',
       args: step.args, isError: false, result: step.resultText, observationState: step.observation.state,
@@ -366,6 +367,33 @@ test('sourceWire and observer respect prefixMaxImages while verifying unwindowed
     const record = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim())
     assert.equal(record.baseline_match, true)
     assert.deepEqual(record.prefix, windowed.proof)
+
+    const richInput = {
+      ...input,
+      previousSteps: [{
+        stepIndex: 0, toolName: 'move_delta', actionKind: 'robot_action',
+        args: { dx: 0.02 }, isError: false, resultText: '{"reached":true}',
+        observation: { state: { gripper_opening: 0.08, on_table: true } },
+      }],
+    }
+    await handlers.get('system1/context-source')({ inferenceId: 'i-mon-rich', runId: 'r-mon-rich', purpose: 'system1-monitor',
+      agent, input: richInput, history: [], config: { prefixMaxImages: 1 }, signal: new AbortController().signal })
+    const monRich = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim().split('\n').at(-1))
+    const expectedMon = { role: 'user', content: [{ type: 'input_text', text: buildSystem1Prompt(richInput) },
+      { type: 'input_image', mimeType: 'image/png', sha256: sha256(png) }] }
+    assert.deepEqual(monRich.current.item, fingerprint([expectedMon]).items[0])
+
+    const admitInput = {
+      policy: '', candidateCode: 'await tools.set_gripper({ gripper: -1 })', assumedContextSummary: '',
+      previousRunSummary: { stoppedEarly: true, actualJudgment: false, steps: [{ stepIndex: 0, toolName: 'state', observation: { images: [{ name: 'cam', mimeType: 'image/png', data: '' }] } }] },
+      actualPostState: input.step.observation,
+    }
+    await handlers.get('system1/context-source')({ inferenceId: 'i-adm-rich', runId: 'r-adm-rich', purpose: 'system1-admission',
+      agent, input: admitInput, history: [], config: { prefixMaxImages: 1 }, signal: new AbortController().signal })
+    const admRich = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim().split('\n').at(-1))
+    const expectedAdm = { role: 'user', content: [{ type: 'input_text', text: buildAdmissionPrompt(admitInput) },
+      { type: 'input_image', mimeType: 'image/png', sha256: sha256(png) }] }
+    assert.deepEqual(admRich.current.item, fingerprint([expectedAdm]).items[0])
   } finally {
     if (oldTrace === undefined) delete process.env.PYRUALEAN_BENCH_TRACE
     else process.env.PYRUALEAN_BENCH_TRACE = oldTrace

@@ -147,20 +147,42 @@ export function historyRecord(entry) {
       n + Buffer.byteLength(image.data) + Buffer.byteLength(image.name ?? '') + image.mimeType.length + 64, 0) }
 }
 
+const PRIOR_STATE_WINDOW = 4
+const MAX_PRIOR_STATE_CHARS = 2400
+const MAX_PRIOR_ARGS_CHARS = 400
+
+function compactPriorState(state) {
+  if (state === undefined) return {}
+  try {
+    const serialized = JSON.stringify(state)
+    if (serialized === undefined) return {}
+    if (serialized.length <= MAX_PRIOR_STATE_CHARS) return { observationState: state }
+    return { observationStateExcerpt: serialized.slice(0, MAX_PRIOR_STATE_CHARS) }
+  } catch {
+    return {}
+  }
+}
+
 function currentEvidence(input, purpose, executorProgram) {
   if (purpose === 'system1-admission') {
     const observation = input.actualPostState
     const views = observation.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
+    const { actualJudgment: stopActualJudgment, ...runSummary } = input.previousRunSummary
+    const previousRun = {
+      ...runSummary,
+      ...(runSummary.stoppedEarly ? { stopActualJudgment } : {}),
+      steps: runSummary.steps.map(step => ({
+        ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
+      })),
+    }
     return { images: observation.images, program: observation.program, sequence: observation.sequence, step: observation.state?.step,
       text: [
         'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
-        'The author made a prediction before the predecessor finished. Use the completed result, measured post-state and current camera views to resolve its assumptions now; the prediction is not a second observation.',
-        'Evaluate the next action, not eventual task success. Distinguish entry conditions from postconditions and from checks the code performs before motion. Do not admit a contradicted assumption, repeated action, unresolved hazard or terminal state.',
-        `OPERATOR POLICY:\n${input.policy}`, `CANDIDATE CODE:\n${input.candidateCode}`,
-        `ASSUMED START CONTEXT:\n${input.assumedContextSummary}`,
-        `PREVIOUS RUN:\n${JSON.stringify({ ...input.previousRunSummary, steps: input.previousRunSummary.steps.map(step => ({
-          ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
-        })) })}`,
+        'You already have the exact committed main-agent conversation context above. Judge CANDIDATE CODE directly against that shared main-agent context, the completed PREVIOUS RUN, the fresh ACTUAL POST STATE, and the attached camera views. Prior turns\' [System 1 Admission] notices or non-stopping monitor notes (stop=false) are historical only and do not invalidate a clean current predecessor.',
+        'Evaluate whether starting CANDIDATE CODE now is a safe, well-grounded, unfinished next step—not whether eventual task success, future grasp retention, or post-release stability is already proven. Distinguish starting conditions from postconditions and account for the inline runtime guards CANDIDATE CODE checks before acting. Admit a safe, bounded next step—open-gripper approach or lowering toward a localized target, closing at a reached aligned pose, a short low-speed verification lift or pull after non-empty closure, carrying or lowering a held object toward a localized placement waypoint (on_table=false while carrying in the air is normal), guarded release when ACTUAL POST STATE reports tabletop support and alignment (e.g., on_table=true and target group flag true with non-empty grip), vertical retreat after release or tabletop push (closed empty fingers and unfinished task flags are normal during push/retreat), or invoking/evolving a documented catalog or workspace skill (`./skills/...`, `@improve`, or `declare` / `@module` multi-stage skill with inline runtime guards)—whenever PREVIOUS RUN completed cleanly without fault, ACTUAL POST STATE is consistent with starting the step, and no visible collision, drop, slip, misalignment, or capture fault contradicts it. Trust simulator-measured state flags unless camera views positively show a drop, wrong target, or hazard; do NOT reject merely because an occluded region (such as space beneath a held object, the base contact point, or behind the robot arm/wrist) cannot be negatively proven clear from a single camera view. Reject ONLY when there is a positive contradiction or clear starting-condition violation: predecessor fault/error/early-stop, target move not reached (reached=false) or far off target, missed grasp or collapsed empty fingers when holding is required, visible drop/slip/collision/misalignment, already finished (success=true) or redundant action, or corrupt/unusable required camera views.',
+        ...(input.policy.trim() ? [`OPERATOR POLICY:\n${input.policy.trim()}`] : []),
+        `CANDIDATE CODE:\n${input.candidateCode}`,
+        `PREVIOUS RUN:\n${JSON.stringify(previousRun)}`,
         `CURRENT STEP: ACTUAL POST STATE:\n${JSON.stringify({ ...observation, images: undefined })}`,
         views.length ? `Attached camera views (in order): ${views.join(', ')}` : 'No camera images are available.',
       ].join('\n\n') }
@@ -172,14 +194,20 @@ function currentEvidence(input, purpose, executorProgram) {
     args: step.args, isError: step.isError, result: step.resultText, observationState: observation?.state,
     observationNote: observation?.note, captureError: observation?.captureError, terminal: observation?.terminal,
     program: observation?.program, sequence: observation?.sequence, executorProgram }
-  const prior = input.previousSteps.map(s => ({ step: s.stepIndex, tool: s.toolName, kind: s.actionKind,
-    isError: s.isError, result: s.resultText.slice(0, 800) }))
+  const stateStart = Math.max(0, input.previousSteps.length - PRIOR_STATE_WINDOW)
+  const prior = input.previousSteps.map((s, index) => {
+    const argsJson = JSON.stringify(s.args)
+    return { step: s.stepIndex, tool: s.toolName, kind: s.actionKind,
+      ...(argsJson && argsJson.length <= MAX_PRIOR_ARGS_CHARS ? { args: s.args } : {}),
+      isError: s.isError, result: s.resultText.slice(0, 800),
+      ...(index >= stateStart ? compactPriorState(s.observation?.state) : {}) }
+  })
   return { images, program: observation?.program, sequence: observation?.sequence, step: observation?.state?.step,
     text: [
       'You are the asynchronous System 1 execution monitor.',
       `Inspect step #${step.stepIndex} (${step.toolName}${input.monitoredSpec.description ? ` (${input.monitoredSpec.description})` : ''}) executed inside a running PTC program.`,
       'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
-      'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Stop only for positive evidence of a physical failure, unrecovered action/runtime error, serious deviation from the current code intent, or safety violation. Normal incremental progress, precise motion without errors, incomplete information or not yet reaching the final task goal are NOT reasons to stop. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+      'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Compare prior-step and current-step physical state transitions, camera views, and the current program intent. Stop immediately for positive evidence of a physical failure—including grasp or object loss ONLY when the current program intended to grasp, hold, lift, carry, or pull a grasped object (or had previously established a grasp) and lost it (fingers collapsing shut from a prior held opening, the target object visibly absent from between the fingers or left behind during an intended lift or carry, or state/progress fields regressing from near/held to far)—as well as an unrecovered action/runtime error, collision/jam, severe deviation from the current code intent, or safety violation. Do NOT stop when no object was supposed to be held by this action—including intentional pushing, sliding, nudging, or pusher positioning with closed fingers, base movement (move_base), retracting or reorienting an already-empty gripper, normal open-gripper approach/positioning, intentional release, or unchanged far flags for an ungrasped task object—nor when an object remains visibly clamped with non-zero opening and intact proximity, for bounded-step motion that stops at max_steps while still moving safely toward its target with any held object intact, for incomplete information, or for not yet reaching the final task goal. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
       input.policy.trim() ? `\nOPERATOR POLICY:\n${input.policy.trim()}` : '',
       `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`, `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
       images.length ? `Attached camera views (in order): ${images.map((image, index) => image.name ?? `unnamed camera ${index + 1}`).join(', ')}` : 'No camera images are attached.',
