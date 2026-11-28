@@ -403,6 +403,11 @@ export class System1AdmissionCoordinator {
     })
     try {
       if (!this.active(pending, host)) return reject(pending.reason ?? 'Host execution is no longer active')
+      if (pending.outcome === 'no-candidate') {
+        // Preserve the wait audit, but there is no program to judge against a fresh observation.
+        await this.waitForCandidate(pending, host, completedAt, overlapMs)
+        return reject(pending.reason ?? 'No speculative candidate is available')
+      }
       const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
       const [candidateResult, observationResult] = await Promise.allSettled([
         this.waitForCandidate(pending, host, completedAt, overlapMs),

@@ -774,6 +774,9 @@ test('no candidate and host observation skips are silent but audited', async () 
       assert.equal(result.additionalContexts.length, 0)
       assert.deepEqual(f.calls, [1, 2])
       assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, mode === 'host-skip' ? 0 : 1)
+      assert.equal(f.phases.some(phase => phase.label === 'final-observation'), false)
+      assert.deepEqual(f.events('plugin:dsh-ptc-system1/candidate-wait').map(event => event.data.outcome),
+        mode === 'host-skip' ? [] : ['no-candidate'])
       assert.equal(f.events('plugin:dsh-ptc-system1/admission').at(-1).data.verdict.actualJudgment, false)
     } finally { await f.dispose() }
   }
