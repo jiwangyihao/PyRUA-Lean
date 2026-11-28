@@ -158,7 +158,7 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
   private readonly model: string
   constructor(private readonly ctx: Context, private readonly config: System1Config = {},
     private readonly history: (agentId: string) => readonly System1JudgeHistoryEntry[] = () => [],
-    private readonly request: typeof fetch = fetch,
+    private readonly request?: typeof fetch,
   ) {
     this.endpoint = validateDecisionsEndpoint(config.decisionsEndpoint ?? process.env.PYRUALEAN_DECISIONS_URL)
     this.model = config.decisionsModel ?? 'gpt-6-luna'
@@ -204,7 +204,7 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
       const wire = [...prefix, ...suffix]
       const body = JSON.stringify({ model: this.model, input: wire, questions, prompt_cache_key: `s1-${input.agent.session.id}` })
       if (Buffer.byteLength(body) > (this.config.contextMaxBytes ?? 24 * 1024 * 1024)) throw new Error('System 1 Decisions request exceeds context limits')
-      const response = await withAbort(this.request(this.endpoint, {
+      const response = await withAbort((this.request ?? globalThis.fetch)(this.endpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-pyrua-role': purpose,
           'x-dsh-session-id': sessionId, 'x-pyrua-request-id': inferenceId,

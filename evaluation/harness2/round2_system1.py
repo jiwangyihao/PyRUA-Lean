@@ -247,25 +247,34 @@ def bridge_actions(rows, initial):
 
 def execution_trace(rows):
     roots, nested, results = {}, [], {}
-    current_root = None
+    current_root = {}
     for value, ref in rows:
         kind, call = value.get("event"), value.get("callId")
+        owner = (value.get("sessionId"), value.get("agentId"))
         if kind == "tools/execute-start":
             item = {"call_id": call, "name": tool_name(value.get("name")), "session_id": value.get("sessionId"),
                     "arguments": parse_arguments(value.get("arguments")), "start_ms": value.get("at"),
                     "start_monotonic_ns": value.get("monotonicNs"), "start_ref": ref}
             if value.get("nested"):
-                item["root_call_id"] = current_root
+                root_id = current_root.get(owner)
+                if root_id is None and owner == (None, None) and len(current_root) == 1:
+                    root_id = next(iter(current_root.values()))
+                item["root_call_id"] = root_id
                 nested.append(item)
             else:
                 roots[call] = item
-                current_root = call
+                current_root[owner] = call
         elif kind == "tools/execute-end":
             item = next((item for item in reversed(nested) if item["call_id"] == call), None) if value.get("nested") else roots.get(call)
             if item is not None:
                 item.update(end_ms=value.get("at"), end_monotonic_ns=value.get("monotonicNs"), end_ref=ref)
-            if not value.get("nested") and current_root == call:
-                current_root = None
+            if not value.get("nested"):
+                if current_root.get(owner) == call:
+                    del current_root[owner]
+                else:
+                    for key, active_call in list(current_root.items()):
+                        if active_call == call:
+                            del current_root[key]
         elif kind == "tools/result":
             results[call] = (value.get("result", {}), ref)
     for item in nested:

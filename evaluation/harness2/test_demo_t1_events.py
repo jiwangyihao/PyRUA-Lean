@@ -605,3 +605,19 @@ def test_malformed_evidence_cannot_partially_certify_a_handoff(tmp_path):
         stream.write('{"partial":\n')
     with pytest.raises(ValueError, match="Malformed T1 evidence"):
         collect_t1(root)
+
+
+def test_parallel_code_evolution_subagent_structured_output_does_not_break_handoff_join(tmp_path):
+    capture = admitted(tmp_path)
+    sub = {"episode": EPISODE, "sessionId": "sub-session-1", "agentId": "code-evo-implementer-1"}
+    capture.trace += [
+        dict(sub, event="tools/execute-start", callId="sub-call-1", name="structured_output",
+             nested=False, arguments="{}", monotonicNs=str(BASE + 12)),
+        dict(sub, event="tools/execute-end", callId="sub-call-1", name="structured_output",
+             nested=False, monotonicNs=str(BASE + 15)),
+        dict(sub, event="tools/result", callId="sub-call-1", name="structured_output",
+             nested=False, monotonicNs=str(BASE + 16), result={"isError": False, "content": []}),
+    ]
+    event = event_of(collect_t1(capture.save()), "admit")
+    assert event["call_id"] == "candidate"
+    assert event["action_call_ids"] == ["candidate/action"]

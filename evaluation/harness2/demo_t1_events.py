@@ -216,8 +216,14 @@ def _inferences(plugins):
 
 
 def _serial_trace(rows):
-    """Do not let the legacy reader's current-root shortcut hide ambiguity."""
-    current = None
+    """Verify serial root/nested tool execution per (sessionId, agentId).
+
+    Parallel Code Evolution subagents execute `structured_output` on their own
+    sessionId/agentId while the root agent's `run_code` is open; scoping by
+    owner preserves strict serial root enforcement for each agent without
+    falsely invalidating full-stack traces.
+    """
+    current = {}
     starts, ends, results = {}, set(), set()
     for value, _ in rows:
         kind, call = value.get("event"), value.get("callId")
@@ -225,15 +231,16 @@ def _serial_trace(rows):
             continue
         if not _id(call) or type(value.get("nested")) is not bool:
             return False
+        owner = (value.get("sessionId"), value.get("agentId"))
         if kind == "tools/execute-start":
             if call in starts:
                 return False
             starts[call] = value
             if not value["nested"]:
-                if current is not None:
+                if owner in current:
                     return False
-                current = call
-            elif (current is None or any(value.get(k) != starts[current].get(k) for k in ("sessionId", "agentId"))):
+                current[owner] = call
+            elif owner not in current:
                 return False
         else:
             start = starts.get(call)
@@ -244,10 +251,10 @@ def _serial_trace(rows):
                 return False
             seen.add(call)
             if kind == "tools/execute-end" and not value["nested"]:
-                if current != call:
+                if current.get(owner) != call:
                     return False
-                current = None
-    return set(starts) == ends == results and current is None
+                del current[owner]
+    return set(starts) == ends == results and not current
 
 
 def _pose(value):
