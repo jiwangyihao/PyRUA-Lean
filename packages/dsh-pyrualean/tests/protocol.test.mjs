@@ -500,3 +500,32 @@ test('containsPhysicalAction resolves workspace and code-evolution skill modules
   assert.equal(pyHost.isActionProgram(pyImproveAndCall), true)
   assert.equal(pyHost.isActionProgram(`${pyImproveAndCall}\nawait robo.finish("success", "done")`), false)
 })
+
+test('containsPhysicalAction permits conditionally guarded finish() after actions while still rejecting unconditional finish()', () => {
+  const descriptor = ready()
+  // TypeScript: action + conditionally guarded finish MUST remain eligible for System-1 prewriting.
+  for (const code of [
+    'await tools.move_to({ xyz: [0.5, 0, 0.9] }); const s = await tools.state({}); if (s.success) await tools.finish({ status: "success", summary: "ok" });',
+    'await tools.move_delta({ dxyz: [0, 0, 0.1] }); if (await tools.done({})) { await tools.finish({ status: "success", summary: "ok" }); }',
+    'await tools.move_to({ xyz: [0.5, 0, 0.9] }); (await tools.done({})) && await tools.finish({ status: "success", summary: "ok" });',
+    'await tools.move_to({ xyz: [0.5, 0, 0.9] }); if (a && b) { await tools.state({}); } else { await tools.finish({ status: "failure", summary: "no" }); }',
+  ]) assert.equal(containsPhysicalAction(descriptor, code, 'typescript'), true, `TS conditional finish expected true: ${code}`)
+
+  // TypeScript: unconditional finish (even after a conditional block with &&) or finish-only MUST remain false.
+  for (const code of [
+    'await tools.move_to({ xyz: [0.5, 0, 0.9] }); if (a && b) { await tools.state({}); } await tools.finish({ status: "success", summary: "ok" });',
+    'await tools.move_to({ xyz: [0.5, 0, 0.9] }); if (s.success) await tools.state({}); await tools.finish({ status: "success", summary: "ok" });',
+    'const s = await tools.state({}); if (s.success) await tools.finish({ status: "success", summary: "ok" });',
+  ]) assert.equal(containsPhysicalAction(descriptor, code, 'typescript'), false, `TS unconditional/read-only finish expected false: ${code}`)
+
+  // Python: action + conditionally guarded finish MUST remain eligible; unconditional or read-only MUST remain false.
+  for (const code of [
+    'await robo.move_to([0.5, 0, 0.9])\ns = await robo.state()\nif s["success"]:\n    await robo.finish("success", "ok")',
+    'await robo.move_to([0.5, 0, 0.9])\nif await robo.done(): await robo.finish("success", "ok")',
+  ]) assert.equal(containsPhysicalAction(descriptor, code, 'python'), true, `PY conditional finish expected true: ${code}`)
+
+  for (const code of [
+    'await robo.move_to([0.5, 0, 0.9])\nif True:\n    await robo.state()\nawait robo.finish("success", "ok")',
+    's = await robo.state()\nif s["success"]:\n    await robo.finish("success", "ok")',
+  ]) assert.equal(containsPhysicalAction(descriptor, code, 'python'), false, `PY unconditional/read-only finish expected false: ${code}`)
+})

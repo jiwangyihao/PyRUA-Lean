@@ -410,7 +410,7 @@ export interface PhysicalActionOptions {
   readonly evolutionRepoDir?: string
   readonly evolutionLayers?: readonly string[]
 }
-interface ProgramToken { value: string; literal: boolean }
+interface ProgramToken { value: string; literal: boolean; offset: number }
 interface ImportedBinding { readonly spec: string; readonly subSpec?: string; readonly namespace?: boolean }
 interface ResolvedModule { readonly file: string; readonly root: string }
 type ActionScanOutcome = 'finish' | 'action' | 'none'
@@ -436,11 +436,11 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
     while (i < code.length) {
       if (code[i] === '\\') { i += 2; continue }
       if (code[i] === '`') {
-        tokens.push({ value: '', literal: true })
+        tokens.push({ value: '', literal: true, offset: i })
         return i + 1
       }
       if (code[i] === '$' && code[i + 1] === '{') {
-        tokens.push({ value: '', literal: true })
+        tokens.push({ value: '', literal: true, offset: i })
         templateBraceDepths.push(0)
         return i + 2
       }
@@ -464,13 +464,13 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
     }
     if (language === 'typescript' && templateBraceDepths.length > 0 && char === '{') {
       templateBraceDepths[templateBraceDepths.length - 1]!++
-      tokens.push({ value: '{', literal: false }); i++; continue
+      tokens.push({ value: '{', literal: false, offset: i }); i++; continue
     }
     if (language === 'typescript' && templateBraceDepths.length > 0 && char === '}') {
       const depth = templateBraceDepths[templateBraceDepths.length - 1]!
       if (depth > 0) {
         templateBraceDepths[templateBraceDepths.length - 1] = depth - 1
-        tokens.push({ value: '}', literal: false }); i++; continue
+        tokens.push({ value: '}', literal: false, offset: i }); i++; continue
       }
       templateBraceDepths.pop()
       const next = scanTemplateChunk(i + 1)
@@ -480,6 +480,7 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
     if (char === '"' || char === "'" || char === '`') {
       const triple = language === 'python' && code.startsWith(char.repeat(3), i)
       const quote = triple ? char.repeat(3) : char
+      const tokenOffset = i
       i += quote.length
       const start = i
       let escaped = false
@@ -487,7 +488,7 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
         if (code[i] === '\\') { escaped = true; i += 2 } else i++
       }
       if (i >= code.length) return []
-      tokens.push({ value: escaped || triple || char === '`' ? '' : code.slice(start, i), literal: true })
+      tokens.push({ value: escaped || triple || char === '`' ? '' : code.slice(start, i), literal: true, offset: tokenOffset })
       i += quote.length; continue
     }
     // A JavaScript regexp can contain apparent calls. Permit division after value-ending tokens;
@@ -499,16 +500,135 @@ function programTokens(code: string, language: 'typescript' | 'python'): Program
         || (JS_IDENT.test(prev.value) && !REGEX_PRECEDING_KEYWORDS.has(prev.value))
       )
       if (!division) return []
-      tokens.push({ value: '/', literal: false }); i++; continue
+      tokens.push({ value: '/', literal: false, offset: i }); i++; continue
     }
     if (/[A-Za-z_$]/.test(char)) {
       const start = i++
       while (i < code.length && /[A-Za-z0-9_$]/.test(code[i]!)) i++
-      tokens.push({ value: code.slice(start, i), literal: false }); continue
+      tokens.push({ value: code.slice(start, i), literal: false, offset: start }); continue
     }
-    tokens.push({ value: char, literal: false }); i++
+    tokens.push({ value: char, literal: false, offset: i }); i++
   }
   return templateBraceDepths.length > 0 ? [] : tokens
+}
+
+/**
+ * Mark tokens inside conditional branches (`if`/`elif`/`else`, short-circuit `&&`/`||`, ternary)
+ * so guarded early-exit calls like `if (s.success) await tools.finish(...)` do not suppress
+ * System-1 speculative prewriting for preceding physical actions. Unconditional top-level `finish`
+ * calls still return `'finish'` and opt out of prewriting.
+ */
+function conditionalTokenMask(source: string, tokens: readonly ProgramToken[], language: 'typescript' | 'python'): Uint8Array {
+  const mask = new Uint8Array(tokens.length)
+  if (language === 'typescript') {
+    const markStatement = (start: number): number => {
+      if (start >= tokens.length) return start
+      if (!tokens[start]!.literal && tokens[start]!.value === '{') {
+        let depth = 0
+        for (let k = start; k < tokens.length; k++) {
+          mask[k] = 1
+          if (!tokens[k]!.literal && tokens[k]!.value === '{') depth++
+          else if (!tokens[k]!.literal && tokens[k]!.value === '}' && --depth === 0) return k
+        }
+        return tokens.length - 1
+      }
+      let paren = 0, bracket = 0, brace = 0
+      for (let k = start; k < tokens.length; k++) {
+        if (k > start && paren === 0 && bracket === 0 && brace === 0) {
+          if (!tokens[k]!.literal && (tokens[k]!.value === 'else' || tokens[k]!.value === ')' || tokens[k]!.value === ']' || tokens[k]!.value === '}')) return k - 1
+          if (source.slice(tokens[k - 1]!.offset, tokens[k]!.offset).includes('\n')) {
+            const prev = tokens[k - 1]!
+            const continues = !prev.literal && ['.', '(', '[', '{', ',', '?', ':', '&', '|', '=', '+', '-', '*', '/', 'await', 'return'].includes(prev.value)
+            if (!continues) return k - 1
+          }
+        }
+        if (k === start && !tokens[k]!.literal && (tokens[k]!.value === ')' || tokens[k]!.value === ']' || tokens[k]!.value === '}')) return start - 1
+        mask[k] = 1
+        const tok = tokens[k]!
+        if (!tok.literal) {
+          if (tok.value === '(') paren++
+          else if (tok.value === ')') paren = Math.max(0, paren - 1)
+          else if (tok.value === '[') bracket++
+          else if (tok.value === ']') bracket = Math.max(0, bracket - 1)
+          else if (tok.value === '{') brace++
+          else if (tok.value === '}') brace = Math.max(0, brace - 1)
+          else if (tok.value === ';' && paren === 0 && bracket === 0 && brace === 0) return k
+        }
+      }
+      return tokens.length - 1
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (tok.literal) continue
+      if (tok.value === 'if' && !tokens[i + 1]?.literal && tokens[i + 1]?.value === '(') {
+        let paren = 0
+        let condEnd = -1
+        for (let j = i + 1; j < tokens.length; j++) {
+          if (!tokens[j]!.literal && tokens[j]!.value === '(') paren++
+          else if (!tokens[j]!.literal && tokens[j]!.value === ')' && --paren === 0) { condEnd = j; break }
+        }
+        if (condEnd > i + 1) markStatement(condEnd + 1)
+      } else if (tok.value === 'else') {
+        if (!tokens[i + 1]?.literal && tokens[i + 1]?.value === 'if') continue
+        markStatement(i + 1)
+      } else if ((tok.value === '&' && !tokens[i + 1]?.literal && tokens[i + 1]?.value === '&')
+        || (tok.value === '|' && !tokens[i + 1]?.literal && tokens[i + 1]?.value === '|')) {
+        markStatement(i + 2)
+      } else if (tok.value === '?') {
+        // Guard ternary consequent/alternate (not optional chaining `?.` or nullish coalescing `??` handled below).
+        const nextVal = tokens[i + 1]?.value
+        if (tokens[i + 1]?.literal || (nextVal !== '.' && nextVal !== '?' && nextVal !== ':')) {
+          markStatement(i + 1)
+        }
+      }
+    }
+    return mask
+  }
+  // Python: mark indented suites and same-line bodies of `if`/`elif`/`else`, plus `and`/`or` guards.
+  const lineInfo = (offset: number): { lineStart: number; indent: number } => {
+    const nl = source.lastIndexOf('\n', offset - 1)
+    const lineStart = nl < 0 ? 0 : nl + 1
+    let indent = 0
+    while (lineStart + indent < source.length && (source[lineStart + indent] === ' ' || source[lineStart + indent] === '\t')) indent++
+    return { lineStart, indent }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (tok.literal) continue
+    if (tok.value === 'if' || tok.value === 'elif' || tok.value === 'else') {
+      const header = lineInfo(tok.offset)
+      // Must begin a statement at line start (not a comprehension/inline expression; inline `a if c else b` is handled below).
+      const atLineStart = i === 0 || source.slice(tokens[i - 1]!.offset, tok.offset).includes('\n')
+      if (!atLineStart) continue
+      let paren = 0, bracket = 0, brace = 0, colonIdx = -1
+      for (let j = i + 1; j < tokens.length; j++) {
+        const t = tokens[j]!
+        if (!t.literal) {
+          if (t.value === '(') paren++
+          else if (t.value === ')') paren = Math.max(0, paren - 1)
+          else if (t.value === '[') bracket++
+          else if (t.value === ']') bracket = Math.max(0, bracket - 1)
+          else if (t.value === '{') brace++
+          else if (t.value === '}') brace = Math.max(0, brace - 1)
+          else if (t.value === ':' && paren === 0 && bracket === 0 && brace === 0) { colonIdx = j; break }
+        }
+      }
+      if (colonIdx < 0) continue
+      const colonLine = lineInfo(tokens[colonIdx]!.offset).lineStart
+      let k = colonIdx + 1
+      if (k < tokens.length && lineInfo(tokens[k]!.offset).lineStart === colonLine) {
+        // Same-line suite: `if cond: await robo.finish(...)`
+        while (k < tokens.length && lineInfo(tokens[k]!.offset).lineStart === colonLine) { mask[k] = 1; k++ }
+      } else {
+        // Indented block suite
+        while (k < tokens.length && lineInfo(tokens[k]!.offset).indent > header.indent) { mask[k] = 1; k++ }
+      }
+    } else if (tok.value === 'and' || tok.value === 'or') {
+      const lineStart = lineInfo(tok.offset).lineStart
+      for (let k = i + 1; k < tokens.length && lineInfo(tokens[k]!.offset).lineStart === lineStart; k++) mask[k] = 1
+    }
+  }
+  return mask
 }
 
 function realDirectory(dir: string | undefined): string | undefined {
@@ -820,6 +940,7 @@ export function containsPhysicalAction(
 
   const inspectSource = (source: string, depth: number, current?: ResolvedModule): ActionScanOutcome => {
     const tokens = programTokens(source, language)
+    const conditionalMask = conditionalTokenMask(source, tokens, language)
     const aliases = new Map<string, string>([['tools', '@tools'], ['robo', '@robo']])
     const importedBindings = new Map<string, ImportedBinding>()
     const dottedModules = new Map<string, string>()
@@ -1051,7 +1172,10 @@ export function containsPhysicalAction(
 
       const ref = reference(i)
       if (ref && value(ref.end) === '(') {
-        if (ref.binding === 'finish' || ref.binding === 'mcp__pyrualean__finish') return 'finish'
+        if (ref.binding === 'finish' || ref.binding === 'mcp__pyrualean__finish') {
+          if (!conditionalMask[i]) return 'finish'
+          continue
+        }
         if (physical(ref.binding)) action = true
         if (ref.binding === 'mcp__pyrualean__robot_call' && value(ref.end + 1) === '{') {
           // The MCP call names its robot method in the first argument object, never in arbitrary strings.
