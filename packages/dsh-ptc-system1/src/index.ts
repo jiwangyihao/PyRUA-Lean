@@ -66,6 +66,7 @@ export const Config: z<System1Config> = z.object({
   admission: z.object({
     enabled: z.boolean().default(false),
     prewriteTimeoutMs: z.number().default(45_000),
+    prewriteReasoningEffort: z.string() as z<System1Config['reasoningEffort']>,
     candidateWaitMs: z.number().default(2000),
     evaluateTimeoutMs: z.number().default(12_000),
     maxCandidateChars: z.number().default(16_384),

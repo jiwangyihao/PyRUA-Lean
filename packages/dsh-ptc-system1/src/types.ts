@@ -186,6 +186,8 @@ export interface System1TokenPricing {
 export interface System1AdmissionConfig {
   readonly enabled?: boolean
   readonly prewriteTimeoutMs?: number
+  /** Optional reasoning effort override for speculative prewriting (preserves main KV prefix while cutting latency). */
+  readonly prewriteReasoningEffort?: AgentOptions['reasoningEffort']
   /** Hard maximum post-program wait; defaults to 2000 ms, never renewed by progress. */
   readonly candidateWaitMs?: number
   readonly evaluateTimeoutMs?: number

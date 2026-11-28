@@ -250,7 +250,7 @@ export async function inferSystem1PrewriteToolCall(
   const provider = route.provider ?? input.template.provider
   const model = route.model ?? input.template.model
   if (!provider || !model) throw new Error('System 1 prewrite requires a provider and model')
-  const effort = route.reasoningEffort ?? input.template.reasoningEffort
+  const effort = input.config.admission?.prewriteReasoningEffort ?? route.reasoningEffort ?? input.template.reasoningEffort
   const maxTokens = input.template.maxTokens ?? input.maxTokens
   const controller = new AbortController()
   const signal = AbortSignal.any([input.signal, controller.signal])

@@ -174,6 +174,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
         ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
         `CURRENT SUBMITTED PROGRAM (not yet completed):\n${input.currentCode}`,
       ].join('\n\n')
+      const prewriteEffort = config.prewriteReasoningEffort ?? route.reasoningEffort
       const raw = await inferSystem1Json(this.ctx, {
         agent: input.agent,
         runId: input.runId,
@@ -183,7 +184,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
         signal: scope.signal,
         options: {
           maxTokens: config.maxTokens ?? 16_384,
-          ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
+          ...(prewriteEffort ? { reasoningEffort: prewriteEffort } : {}),
         },
         pricing: config.pricing,
         context: { config: this.config, history: [], prefix },
