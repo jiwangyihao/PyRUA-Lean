@@ -96,7 +96,7 @@ export class RunMonitorScope {
   }
 
   private fallbackStop(stepIndex: number, toolName: string, message: string, observation?: System1Observation, evaluator = 'observation-capture'): void {
-    if (!this.service.config.failClosed || this.stopLatched || this.parentSignal.aborted) return
+    if (!this.service.config.failClosed || this.stopLatched || this.parentSignal.aborted || this.detached) return
     const verdict: System1Verdict = {
       stepIndex, toolName, stop: true, replan: true,
       reason: `System 1 monitor fallback stop: ${message}`.slice(0, MAX_REASON_CHARS),

@@ -2017,3 +2017,60 @@ test('live race mode detaches slow post-body monitor settle after postBodySettle
     assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
   } finally { monitorRelease.resolve(); prewriteRelease.resolve(); await f.dispose() }
 })
+
+test('speculative race mode enforces maxChainedPrograms across race-won turns and resets on the next Main Agent turn', async () => {
+  let prewriteCount = 0
+  let mainStreamCount = 0
+  const f = await raceFixture({
+    admission: { maxChainedPrograms: 2 },
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteCount++
+        await delay(25)
+        const args = JSON.stringify({ code: `await tools.act({ id: ${100 + prewriteCount} });`, description: `Race chain ${prewriteCount}` })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`pw-chain-${prewriteCount}`), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`pw-chain-${prewriteCount}`), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (request.purpose === 'system1-admission') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ admit: true, reason: 'Admitted in chain test' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      if (mainStreamCount > 1) await delay(80)
+      const args = JSON.stringify({ code: `await tools.act({ id: ${mainStreamCount} });`, description: `Main turn ${mainStreamCount}` })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`main-chain-${mainStreamCount}`), name: 'run_code', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`main-chain-${mainStreamCount}`), name: 'run_code', arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  })
+  try {
+    // Turn 1: Main executes act(1); prewrite 1 is in-flight when act(1) finishes -> enters race.
+    await f.runMainStream()
+    await f.execute('await tools.act({ id: 1 });', ToolCallId('main-chain-1'))
+    // Race 1: prewrite 1 wins (chain depth becomes 1 < 2 -> starts prewrite 2).
+    const r1 = await f.runMainStream()
+    assert.ok(r1.blocks[0].id.startsWith('s1-prefetch-'), 'first race handoff should win')
+    await f.execute(JSON.parse(r1.blocks[0].arguments).code, r1.blocks[0].id)
+    // Race 2: prewrite 2 wins (chain depth becomes 2 == maxChainedPrograms -> MUST NOT start prewrite 3!).
+    const r2 = await f.runMainStream()
+    assert.ok(r2.blocks[0].id.startsWith('s1-prefetch-'), 'second race handoff should win')
+    await f.execute(JSON.parse(r2.blocks[0].arguments).code, r2.blocks[0].id)
+    assert.equal(prewriteCount, 2, 'must stop starting prewrites once race chain hits maxChainedPrograms=2')
+    // Turn 4: Control MUST return to Main Agent (no racing prewrite).
+    const r3 = await f.runMainStream()
+    assert.equal(r3.blocks[0].id, 'main-chain-4', 'Main Agent must regain control after maxChainedPrograms race handoffs')
+    // Executing Main Agent's tool call resets raceChainCounts -> prewrite 3 starts again!
+    await f.execute(JSON.parse(r3.blocks[0].arguments).code, r3.blocks[0].id)
+    assert.equal(prewriteCount, 3, 'Main Agent turn must reset race chain counter')
+  } finally { await f.dispose() }
+})

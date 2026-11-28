@@ -147,6 +147,7 @@ export class System1AdmissionCoordinator {
   private readonly agentSessions = new Map<string, string>()
   private readonly racing = new Map<string, RacingSpeculation>()
   private readonly raceDispatched = new Map<string, RaceDispatchedProgram>()
+  private readonly raceChainCounts = new Map<string, number>()
   private readonly internalRaceRequests = new WeakSet<object>()
   private readonly offLlmStream?: () => void
   private prewriter: System1Prewriter
@@ -167,6 +168,7 @@ export class System1AdmissionCoordinator {
   setPrewriter(prewriter: System1Prewriter): void { this.prewriter = prewriter }
 
   clearAgent(agentId: string): void {
+    this.raceChainCounts.delete(agentId)
     const sessionId = this.agentSessions.get(agentId)
     if (sessionId !== undefined) {
       this.agentSessions.delete(agentId)
@@ -257,6 +259,7 @@ export class System1AdmissionCoordinator {
     this.pending.clear()
     this.racing.clear()
     this.raceDispatched.clear()
+    this.raceChainCounts.clear()
     this.mainTemplates.clear()
     this.agentSessions.clear()
   }
@@ -820,12 +823,19 @@ export class System1AdmissionCoordinator {
     // Claim any matching race-won dispatch BEFORE canceling stale speculation so its
     // pre-warmed Code Evolution flight is preserved for materialize().
     let raceDispatchedEntry: RaceDispatchedProgram | undefined
+    let raceChainDepth = 0
     if (input.agent && input.calls.length === 1) {
       const claimed = this.raceDispatched.get(input.agent.id)
       if (claimed && claimed.callId === input.calls[0]!.id) {
         this.raceDispatched.delete(input.agent.id)
         raceDispatchedEntry = claimed
+        raceChainDepth = (this.raceChainCounts.get(input.agent.id) ?? 0) + 1
+        this.raceChainCounts.set(input.agent.id, raceChainDepth)
+      } else {
+        this.raceChainCounts.set(input.agent.id, 0)
       }
+    } else if (input.agent) {
+      this.raceChainCounts.set(input.agent.id, 0)
     }
     if (input.agent) this.cancel(input.agent.id, 'Superseded by a newer root execution')
     if (!config?.enabled || this.disposed || !input.agent || !input.log || code === undefined || input.signal.aborted) {
@@ -851,7 +861,7 @@ export class System1AdmissionCoordinator {
       for (let count = 0; ; count++) {
         const priorSummary = this.service.lastRunSummary(input.agent.id)
         const predecessorStarted = performance.now()
-        pending = count < (config.maxChainedPrograms ?? 3) && host.canExecute()
+        pending = (count + raceChainDepth) < (config.maxChainedPrograms ?? 3) && host.canExecute()
           && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host, predecessorStarted) : undefined
         let result: ToolBatchResult
         try {
