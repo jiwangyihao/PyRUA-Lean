@@ -1638,6 +1638,11 @@ test('isomorphic Main-Agent prewriter mirrors exact system, tools, high reasonin
     assert.match(promptText, /@improve/)
     assert.match(promptText, /@module/)
     assert.doesNotMatch(promptText, /~5-15 lines/)
+    // Open run_code call is already in the isomorphic prefix; avoid duplicating currentCode in the tail prompt.
+    const prefixCarriesOpenCall = prewriteReq.messages.slice(0, -1).some(m =>
+      m.content.some(b => b.type === 'text' && b.text.includes('CURRENT COMMITTED TOOL CALL') && b.text.includes('tools.act')),
+    )
+    if (prefixCarriesOpenCall) assert.doesNotMatch(promptText, /CURRENT SUBMITTED PROGRAM/)
     assert.ok(f.evoEvents.some(e => e.type === 'begin'))
     assert.ok(f.evoEvents.some(e => e.type === 'complete'))
 

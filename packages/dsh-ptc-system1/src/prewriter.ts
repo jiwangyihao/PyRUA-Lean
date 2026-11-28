@@ -103,14 +103,25 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     const scope = deadlineScope(input.signal, config.prewriteTimeoutMs ?? DEFAULT_PREWRITE_TIMEOUT_MS)
     try {
       if (input.mainRequest) {
+        const marker = 'CURRENT COMMITTED TOOL CALL (still executing; contextual evidence only, not a new call and not a result):\n'
+        const hasCurrentCodeInPrefix = prefix.some(message =>
+          message.content.some(block => {
+            if (block.type !== 'text' || !block.text.startsWith(marker)) return false
+            try {
+              const call = JSON.parse(block.text.slice(marker.length)) as { arguments?: unknown }
+              const args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) as { code?: unknown } : undefined
+              return args?.code === input.currentCode
+            } catch {
+              return false
+            }
+          }),
+        )
         const isomorphicPrompt = [
-          `Speculative next-turn preparation (read-only parallel prewrite): your current \`${rootTool}\` program is still executing. Act as the Main Agent and emit your next \`${rootTool}\` tool call directly if there is a clear, safe physical continuation once the current program finishes.`,
-          'IMPORTANT: Before this candidate executes, the independent System 1 admission judge will inspect the fresh post-action measured state and camera views after the current program completes, and will safely deny execution if any precondition fails. Do NOT decline merely because the current program has not finished yet—every material precondition is checked either by fresh admission evidence or by inline runtime guards in your code.',
-          'Write a cohesive, multi-step, guard-checked physical continuation (or invoke/evolve a multi-stage skill) that advances the task substantially in one smooth program—such as chaining already-localized approach + grasp + verification lift, transit + lowering + guarded release + vertical retreat, or invoking/evolving reusable skills from the catalog or `./skills/...` using bare catalog calls, `@improve`, or `declare` / `@module` directives (parallel Implementer/Improver subagents will pre-compile declarations and improvements in parallel just like a normal turn!). Rely on realistic inline runtime guards (matching primitive tolerances, e.g. ~0.02-0.03 m) and `system1-monitor` visual early-stop for mid-flight safety rather than splitting into tiny single-primitive micro-steps.',
-          `Emit a single \`${rootTool}\` tool call with concrete physical action(s) (never call \`finish\` and never emit a read-only inspection-only script or repository-inspection tool call). If fresh visual feedback is strictly required before choosing the next action—such as when the next target has not been localized yet, when the current program is pure exploratory perception/base repositioning without a known next waypoint, or when the task should finish—respond with brief text ONLY and NO tool call to cleanly decline.`,
-          'Use the exact same runtime, bindings, call conventions, and return shapes as the main program; make the program self-contained, read `tools.state({})` and capture fresh camera views at the end of the phase, and do not repeat already submitted actions, fabricate observations, mask errors, or add artificial waits.',
+          `Speculative next-turn preparation (read-only parallel prewrite): your current \`${rootTool}\` program is still executing. Act as the Main Agent and emit ONE concise \`${rootTool}\` tool call for a cohesive, multi-step, guard-checked physical continuation once the current program finishes cleanly.`,
+          'System 1 admission checks fresh post-action state and camera views before executing this candidate and safely denies it if any precondition fails—so do NOT decline merely because the current program is still running. Keep the candidate concise and fast (like a normal main turn, favoring direct primitives or reusing existing catalog skills; use `@improve` or `declare` / `@module` only when genuinely needed and brief, as parallel Implementer/Improver subagents pre-compile them in parallel). Ensure its starting preconditions honestly follow from what the currently executing program actually achieves, use realistic inline runtime guards (tol ~0.02–0.03 m) and substantial native primitive steps/durations, read `tools.state({})` and capture fresh camera views at phase end, and never call `finish` or emit a read-only/inspection-only script.',
+          'Only decline (brief text, NO tool call) when fresh post-action images are strictly required to localize an unseen target, after pure exploratory perception with no known next waypoint, or when the task should call `finish`. Do not repeat submitted actions, fabricate observations, mask errors, or add artificial waits.',
           ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
-          `CURRENT SUBMITTED PROGRAM (still executing):\n${input.currentCode}`,
+          ...(!hasCurrentCodeInPrefix ? [`CURRENT SUBMITTED PROGRAM (still executing):\n${input.currentCode}`] : []),
         ].join('\n\n')
         const codeEvolution = (this.ctx.get?.('codeEvolution' as never)
           ?? (input.agent as { ctx?: Context }).ctx?.get?.('codeEvolution' as never)) as OptionalCodeEvolutionStreamService | undefined
