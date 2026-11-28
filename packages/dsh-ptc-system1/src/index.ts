@@ -33,7 +33,7 @@ export const Config: z<System1Config> = z.object({
   decisionsEndpoint: z.string(),
   decisionsModel: z.union(['gpt-6-luna', 'openai/gpt-6-luna-decisions']).default('gpt-6-luna'),
   stopThreshold: z.number().default(0.70),
-  admitThreshold: z.number().default(0.75),
+  admitThreshold: z.number().default(0.65),
   recentJudgmentsWindow: z.number().default(3),
   historyMaxBytes: z.number().default(8 * 1024 * 1024),
   historyMaxImages: z.number().default(12),
@@ -50,6 +50,7 @@ export const Config: z<System1Config> = z.object({
   policy: z.string().default(''),
   maxInFlight: z.number().default(8),
   evaluateTimeoutMs: z.number().default(60_000),
+  postBodySettleMs: z.number().default(150),
   rootToolName: z.string().default('run_code'),
   observation: z.object({
     mode: z.union(['text', 'vision']).default('vision'),
@@ -80,6 +81,7 @@ export function createPtcSystem1Service(ctx: Context, rawConfig: System1Config =
   if (rawConfig.agentPreset) throw new Error('Read-only System 1 inference cannot mount agentPreset; configure provider/model instead')
   for (const [key, value, maximum, minimum = 1] of [
     ['maxInFlight', rawConfig.maxInFlight, 1024], ['evaluateTimeoutMs', rawConfig.evaluateTimeoutMs, 2_147_483_647],
+    ['postBodySettleMs', rawConfig.postBodySettleMs, 60_000, 0],
     ['recentJudgmentsWindow', rawConfig.recentJudgmentsWindow, 32],
     ['historyMaxBytes', rawConfig.historyMaxBytes, 24 * 1024 * 1024],
     ['historyMaxImages', rawConfig.historyMaxImages, 128],

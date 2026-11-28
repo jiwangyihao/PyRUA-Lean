@@ -62,11 +62,21 @@ function tsReferences(tree: ts.SourceFile): [string[], string[]] {
   return [[...names], [...modules]]
 }
 
+export interface AssembledCode {
+  readonly executableCode: string
+  readonly referencedSymbols: readonly string[]
+}
+
 export function assembleExecutableCode(store: LayeredCodeStore, modules: readonly ModuleRecord[], source: string, contract: PrimitiveContract | null, nonce?: string): string {
-  if (!modules.length) return source
+  return assembleExecutableCodeDetailed(store, modules, source, contract, nonce).executableCode
+}
+
+export function assembleExecutableCodeDetailed(store: LayeredCodeStore, modules: readonly ModuleRecord[], source: string, contract: PrimitiveContract | null, nonce?: string): AssembledCode {
+  if (!modules.length) return { executableCode: source, referencedSymbols: [] }
   const tree = store.language === 'typescript' ? ts.createSourceFile('composition.ts', source, ts.ScriptTarget.Latest, true) : undefined
   const [names, paths, pythonBody] = tree ? [...tsReferences(tree), null] as const : pythonReferences(source, nonce !== undefined)
   const needed = new Set<string>()
+  const referenced = new Set<string>()
   const byPath = new Map(modules.map(m => [m.modulePath, m]))
   function include(path: string) {
     if (needed.has(path)) return
@@ -80,10 +90,26 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
   for (const name of names) {
     const matches = modules.filter(m => m.functions.some(f => f.name === name))
     if (matches.length > 1) throw new Error(`Ambiguous function ${name}; import it from its module`)
-    if (matches.length === 1) { const m = matches[0]!; include(m.modulePath); aliases.set(name, m) }
+    if (matches.length === 1) {
+      const m = matches[0]!
+      include(m.modulePath)
+      aliases.set(name, m)
+      const fn = m.functions.find(f => f.name === name)
+      if (fn) referenced.add(fn.id)
+    }
   }
   const ordered = modules.filter(m => needed.has(m.modulePath))
-  if (!ordered.length) return source
+  if (!ordered.length) return { executableCode: source, referencedSymbols: [] }
+  if (!tree) {
+    for (const path of paths) {
+      const mod = byPath.get(path)
+      if (mod) {
+        for (const fn of mod.functions) {
+          if (names.includes(fn.name) || paths.includes(`${path}/${fn.name}`)) referenced.add(fn.id)
+        }
+      }
+    }
+  }
   const prefix = nonce === undefined ? null : usagePrefix(nonce)
   if (!tree) {
     const globals = [...new Set(['tools', ...(contract ? [contract.globalName] : [])])]
@@ -116,7 +142,7 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
       }
     }
     for (const [name,m] of aliases) parts.push(`${name} = __ce_modules[${quote(m.modulePath.replaceAll('/', '.'))}].${name}`)
-    return parts.join('\n')+'\n'+(pythonBody ?? source)
+    return { executableCode: parts.join('\n')+'\n'+(pythonBody ?? source), referencedSymbols: [...referenced] }
   }
 
   // SourceFile offsets are used only to replace import declarations. Strings,
@@ -146,13 +172,22 @@ export function assembleExecutableCode(store: LayeredCodeStore, modules: readonl
   for (const node of [...tree.statements].reverse()) if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
     const id=resolveImport('composition',node.moduleSpecifier.text)
     if (!needed.has(id)) continue
+    const mod = byPath.get(id)
     const ns=`__ce_modules[${quote(id)}]`, clause=node.importClause
     if (clause?.name) bindings.push(`const ${clause.name.text}=${ns}.default;`)
-    if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) bindings.push(`const ${clause.namedBindings.name.text}=${ns};`)
-    if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const n of clause.namedBindings.elements) bindings.push(`const ${n.name.text}=${ns}[${quote((n.propertyName ?? n.name).text)}];`)
+    if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+      bindings.push(`const ${clause.namedBindings.name.text}=${ns};`)
+      if (mod) for (const fn of mod.functions) referenced.add(fn.id)
+    }
+    if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const n of clause.namedBindings.elements) {
+      const imported = (n.propertyName ?? n.name).text
+      bindings.push(`const ${n.name.text}=${ns}[${quote(imported)}];`)
+      const fn = mod?.functions.find(f => f.name === imported)
+      if (fn) referenced.add(fn.id)
+    }
     source=source.slice(0,node.getStart(tree))+'\n'+source.slice(node.end)
   }
   for (const [name,mod] of aliases) bindings.push(`const ${name}=__ce_modules[${quote(mod.modulePath)}][${quote(name)}];`)
   const body = prefix === null ? source : meteredTypeScriptProgram(source)
-  return [...chunks,...bindings,body].join('\n')
+  return { executableCode: [...chunks,...bindings,body].join('\n'), referencedSymbols: [...referenced] }
 }

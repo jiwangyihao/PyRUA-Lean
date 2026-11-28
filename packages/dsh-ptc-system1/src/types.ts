@@ -247,6 +247,8 @@ export interface System1Config {
   readonly policy?: string
   readonly maxInFlight?: number
   readonly evaluateTimeoutMs?: number
+  /** Bounded synchronous monitor settle grace (ms) after clean program body end in live race mode. */
+  readonly postBodySettleMs?: number
   readonly rootToolName?: string
   readonly admission?: System1AdmissionConfig
   readonly observation?: System1ObservationConfig

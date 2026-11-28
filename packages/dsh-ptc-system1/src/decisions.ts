@@ -143,6 +143,13 @@ function choice(decision: System1RawDecision, name: string): string {
   if (!answer || answer.type !== 'choice') return malformed()
   return answer.choice
 }
+function choiceProbability(decision: System1RawDecision, name: string, value: string): number {
+  const answer = decision.answers.find(answer => answer.name === name)
+  if (!answer || answer.type !== 'choice') return malformed()
+  const entry = answer.probabilities.find(item => item.value === value)
+  if (!entry) return malformed()
+  return entry.probability
+}
 
 /** Only the local gateway bearer is accessible here. Main/prewriter routes remain independent. */
 export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
@@ -156,7 +163,7 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
     this.endpoint = validateDecisionsEndpoint(config.decisionsEndpoint ?? process.env.PYRUALEAN_DECISIONS_URL)
     this.model = config.decisionsModel ?? 'gpt-6-luna'
     if (!['gpt-6-luna', 'openai/gpt-6-luna-decisions'].includes(this.model)) throw new Error('Invalid System 1 Decisions model')
-    for (const threshold of [config.stopThreshold ?? 0.70, config.admitThreshold ?? 0.75]) {
+    for (const threshold of [config.stopThreshold ?? 0.70, config.admitThreshold ?? 0.65]) {
       if (!probability(threshold) || threshold <= 0.5) throw new Error('System 1 Decisions thresholds must be finite and greater than 0.5')
     }
   }
@@ -240,8 +247,20 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
     const rawDecision = await this.judge(input, true)
     const probability = predicate(rawDecision, 'admit_candidate')
     const outcome = choice(rawDecision, 'admission_outcome')
-    const admit = probability >= (this.config.admitThreshold ?? 0.75) && outcome === 'admit_safe'
-    return { admit, reason: `admission_outcome=${outcome}; admit_candidate=${probability}; admit=${admit}`,
-      actualJudgment: true, evaluator: this.name, latencyMs: performance.now() - started, rawDecision }
+    const admitSafeProb = choiceProbability(rawDecision, 'admission_outcome', 'admit_safe')
+    const threshold = this.config.admitThreshold ?? 0.65
+    // Require the categorical classifier to choose admit_safe, the binary predicate not to veto
+    // (< 0.25 rejects uncertain/precondition-violated candidates), and calibrated confidence >= threshold.
+    const admit = outcome === 'admit_safe'
+      && probability >= 0.25
+      && Math.max(probability, admitSafeProb) >= threshold
+    return {
+      admit,
+      reason: `admission_outcome=${outcome}; admit_candidate=${probability}; admit_safe=${admitSafeProb}; admit=${admit}`,
+      actualJudgment: true,
+      evaluator: this.name,
+      latencyMs: performance.now() - started,
+      rawDecision,
+    }
   }
 }

@@ -109,6 +109,15 @@ test('end-to-end (a)(b)(c)(d): declare new layered functions using host robo pri
     assert.equal(improveCalls.length, 0)
     assert.ok(r2.summary.reused.includes('skills/pick_object.pick_object'))
 
+    // Round 2b: Direct bare-identifier reuse WITHOUT redeclaring still records reused catalog symbols.
+    const r2Direct = await service.resolveAndEvolve(
+      'out = pick_object([0.4, 0.0, 0.1])\n',
+      { agent: fakeAgent, signal },
+    )
+    assert.equal(implCalls.length, 2)
+    assert.equal(improveCalls.length, 0)
+    assert.deepEqual(r2Direct.summary.reused, ['skills/pick_object.pick_object'])
+
     // Round 3 (c): Main Agent writes @improve guidance -> Improver refactors function on disk -> new capability runs live.
     const r3 = await service.resolveAndEvolve([
       '# @improve skills/pick_object.pick_object: add optional lift_after=0.08 parameter to lift after grasping',

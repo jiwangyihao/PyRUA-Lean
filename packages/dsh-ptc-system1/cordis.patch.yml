@@ -9,7 +9,8 @@
         recentJudgmentsWindow: 3
         prefixMaxImages: !!js Number(process.env.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES ?? 6)
         stopThreshold: 0.70
-        admitThreshold: 0.75
+        admitThreshold: !!js Number(process.env.DSH_PTC_SYSTEM1_ADMIT_THRESHOLD ?? 0.65)
+        postBodySettleMs: !!js Number(process.env.DSH_PTC_SYSTEM1_POST_BODY_SETTLE_MS ?? 150)
         provider: !!js process.env.DSH_PTC_SYSTEM1_PROVIDER
         model: !!js process.env.DSH_PTC_SYSTEM1_MODEL
         reasoningEffort: !!js process.env.DSH_PTC_SYSTEM1_REASONING

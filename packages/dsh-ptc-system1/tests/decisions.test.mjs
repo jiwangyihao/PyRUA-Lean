@@ -132,11 +132,37 @@ test('Decisions maps calibrated positive evidence, not incomplete progress or di
 })
 
 test('admission requires calibrated probability and safe outcome without weakening denials', async t => {
-  for (const [probability, outcome, expected] of [[0.75, 'admit_safe', true], [0.74, 'admit_safe', false], [0.13, 'admit_safe', false], [0.99, 'unsafe_action', false], [0.1, 'unsafe_action', false], [0.1, 'insufficient_evidence', false]]) {
-    const f = evaluatorFixture(t, { answers: { admit_candidate: probability, admission_outcome: outcome } })
+  const cases = [
+    [0.75, 'admit_safe', 0.90, true],
+    [0.48, 'admit_safe', 0.75, true],
+    [0.32, 'admit_safe', 0.65, true],
+    [0.38, 'admit_safe', 0.54, false],
+    [0.64, 'admit_safe', 0.64, false],
+    [0.24, 'admit_safe', 0.90, false],
+    [0.13, 'admit_safe', 0.90, false],
+    [0.99, 'unsafe_action', 0.01, false],
+    [0.10, 'unsafe_action', 0.05, false],
+    [0.04, 'precondition_violated', 0.23, false],
+    [0.10, 'insufficient_evidence', 0.05, false],
+  ]
+  for (const [probability, outcome, admitSafeProb, expected] of cases) {
+    const f = evaluatorFixture(t, {
+      response(call) {
+        const value = payload(call.body.questions, { admit_candidate: probability, admission_outcome: outcome })
+        const choiceAnswer = value.answers.find(a => a.name === 'admission_outcome')
+        if (outcome === 'admit_safe') {
+          const rest = (1 - admitSafeProb) / (choiceAnswer.probabilities.length - 1)
+          for (const entry of choiceAnswer.probabilities) {
+            entry.probability = entry.value === 'admit_safe' ? admitSafeProb : rest
+          }
+        }
+        return Response.json(value)
+      },
+    })
     const result = await f.evaluator.evaluateAdmission(admissionInput(f.agent))
-    assert.equal(result.admit, expected)
+    assert.equal(result.admit, expected, `pred=${probability}, outcome=${outcome}, p_safe=${admitSafeProb}`)
     assert.equal(result.actualJudgment, true)
+    assert.match(result.reason, /admit_safe=/)
     assert.equal(f.session.snapshotEvents().at(-1).data.status, 'completed')
   }
 })

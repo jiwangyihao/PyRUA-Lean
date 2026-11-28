@@ -6,7 +6,7 @@ import type { ToolDispatchExecution, ToolExecutionResult, ToolRunContext } from 
 import { MAX_REASON_CHARS } from './types.js'
 import { withAbort } from './inference.js'
 import { admittedExecutorPrograms, executionOwner } from './executor-program.js'
-import { notifyProgramBodyCompleted } from './admission.js'
+import { isRaceModeActive, notifyProgramBodyCompleted } from './admission.js'
 import type {
   MonitoredActionSpec,
   PtcSystem1Service,
@@ -55,6 +55,7 @@ export class RunMonitorScope {
   private readonly recordedCalls = new Set<symbol>()
   private readonly evalAbort = new AbortController()
   private settled = false
+  private detached = false
   private readonly session: Agent['session']
   stopLatched = false
   stopReason: string | null = null
@@ -86,7 +87,9 @@ export class RunMonitorScope {
     this.stopReason = verdict.reason
     this.stopActualJudgment = verdict.actualJudgment
     if (observation) this.latestStopObservation = observation
-    this.service.cancelAdmission?.(this.agent.id, verdict.reason)
+    if (!this.detached || this.service.lastRunSummary(this.agent.id)?.runId === this.runId) {
+      this.service.cancelAdmission?.(this.agent.id, verdict.reason)
+    }
     const reason = new System1StopError(verdict)
     this.abortController.abort(reason)
     this.evalAbort.abort(reason)
@@ -200,6 +203,44 @@ export class RunMonitorScope {
     return this.summary()
   }
 
+  /**
+   * Wait up to `timeoutMs` for in-flight post-body monitor calls to finish; if
+   * still pending in live race mode, detach them to settle cleanly in the
+   * background so Main LLM / Admission can start without multi-second stalls.
+   */
+  async settleBounded(
+    timeoutMs: number,
+    onSettled?: (summary: System1RunSummary) => void,
+  ): Promise<{ summary: System1RunSummary; settled: boolean }> {
+    if (this.settled || !this.inFlight.size) {
+      return { summary: await this.settle(), settled: true }
+    }
+    this.settled = true
+    const drain = (async () => {
+      while (this.inFlight.size) await Promise.all(this.inFlight)
+      return this.summary()
+    })()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const race = timeoutMs <= 0
+      ? 'timeout' as const
+      : await Promise.race([
+          drain.then(() => 'done' as const),
+          new Promise<'timeout'>(resolve => {
+            timer = setTimeout(() => resolve('timeout'), timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+    if (timer !== undefined) clearTimeout(timer)
+    if (race === 'done') {
+      return { summary: await drain, settled: true }
+    }
+    this.detached = true
+    void drain.then(finalSummary => {
+      onSettled?.(finalSummary)
+    }).catch(() => {})
+    return { summary: this.summary(), settled: false }
+  }
+
   cancelPending(): void {
     this.service.cancelAdmission?.(this.agent.id, 'System 1 monitor scope disposed')
     this.evalAbort.abort(new Error('System 1 monitor scope disposed'))
@@ -246,6 +287,7 @@ export class RunMonitorScope {
  */
 export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, owner: Pick<Context, 'attachments'>): () => void {
   const activeRuns = new Set<RunMonitorScope>()
+  const backgroundRuns = new Set<RunMonitorScope>()
   const runsByToken = new WeakMap<symbol, RunMonitorScope>()
   const rootTool = service.config.rootToolName
   const parentRun = (exec: ToolDispatchExecution): RunMonitorScope | undefined => {
@@ -278,12 +320,15 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
     } finally {
       mutableExec.signal = originalSignal
       try {
-        if (
+        const cleanBodyExit = Boolean(
           bodySucceeded
           && bodyResult
           && !bodyResult.isError
           && !run.stopLatched
-          && !originalSignal.aborted
+          && !originalSignal.aborted,
+        )
+        if (
+          cleanBodyExit
           && typeof exec.callId === 'string'
           && exec.callId.length > 0
           && run.hasInFlight()
@@ -295,8 +340,21 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
             completedAt: performance.now(),
           })
         }
-        const summary = await run.settle()
-        service.recordRunSummary(agentId, summary)
+        const sessionId = exec.agent.session ? String(exec.agent.session.id) : ''
+        if (cleanBodyExit && run.hasInFlight() && sessionId && isRaceModeActive(service, sessionId)) {
+          const graceMs = service.config.postBodySettleMs ?? 150
+          const { summary, settled } = await run.settleBounded(graceMs, finalSummary => {
+            backgroundRuns.delete(run)
+            if (service.lastRunSummary(agentId)?.runId === run.runId) {
+              service.recordRunSummary(agentId, finalSummary)
+            }
+          })
+          if (!settled) backgroundRuns.add(run)
+          service.recordRunSummary(agentId, summary)
+        } else {
+          const summary = await run.settle()
+          service.recordRunSummary(agentId, summary)
+        }
       } finally {
         activeRuns.delete(run)
       }
@@ -377,6 +435,8 @@ export function installSystem1Hooks(scope: Context, service: PtcSystem1Service, 
   return () => {
     for (const run of activeRuns.values()) run.cancelPending()
     activeRuns.clear()
+    for (const run of backgroundRuns.values()) run.cancelPending()
+    backgroundRuns.clear()
     offExecute()
     offPreExecute()
     offPostExecute()

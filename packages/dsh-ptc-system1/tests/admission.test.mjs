@@ -1486,6 +1486,7 @@ async function raceFixture(options = {}) {
   const service = createPtcSystem1Service(ctx, {
     provider: 'judge-route',
     model: 'gpt-6-luna',
+    ...(options.postBodySettleMs !== undefined ? { postBodySettleMs: options.postBodySettleMs } : {}),
     admission: {
       enabled: true,
       candidateWaitMs: 5000,
@@ -1941,4 +1942,78 @@ for (const fault of ['early-stop', 'runtime-error']) test(`speculative race Case
     assert.equal(f.adapterRequests.filter(r => r.purpose === 'system1-admission').length, 0)
     assert.equal(f.reservedCallIds.length, 0)
   } finally { await f.dispose() }
+})
+
+test('live race mode detaches slow post-body monitor settle after postBodySettleMs and still cancels Racer B fail-closed on late stop', async () => {
+  const monitorRelease = Promise.withResolvers()
+  const prewriteStarted = Promise.withResolvers()
+  const prewriteRelease = Promise.withResolvers()
+  const mainTurn2Started = Promise.withResolvers()
+  let mainStreamCount = 0
+
+  const f = await raceFixture({
+    postBodySettleMs: 25,
+    async *onStream(request) {
+      if (request.purpose === 'system1-monitor') {
+        await monitorRelease.promise
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: true, reason: 'Late background visual slip' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (request.purpose === 'system1-prewrite') {
+        prewriteStarted.resolve()
+        await prewriteRelease.promise
+        request.signal?.throwIfAborted()
+        const args = JSON.stringify({ code: 'await tools.act({ id: 99 });', description: 'Unsafe speculative continuation' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('pw-late-stop'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('pw-late-stop'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (request.purpose === 'system1-admission') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ admit: true, reason: 'Should be canceled by late monitor stop' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      if (mainStreamCount === 1) {
+        const args = JSON.stringify({ code: 'await tools.act({ id: 1 });', description: 'Turn 1' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('main-1'), name: 'run_code', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('main-1'), name: 'run_code', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      mainTurn2Started.resolve()
+      await delay(60)
+      const args = JSON.stringify({ code: 'await tools.act({ id: 2 });', description: 'Main recovery turn 2' })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId('main-2'), name: 'run_code', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('main-2'), name: 'run_code', arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    async action(id) {
+      if (id === 1) await prewriteStarted.promise
+    },
+  })
+  try {
+    await f.runMainStream()
+    const t0 = performance.now()
+    const res1 = await f.execute('await tools.act({ id: 1 });', ToolCallId('main-1'))
+    const elapsed = performance.now() - t0
+    assert.equal(res1.results[0].result.isError, false)
+    assert.ok(elapsed < 250, `clean body exit must detach slow monitor instead of stalling (took ${elapsed.toFixed(1)}ms)`)
+    // Start Turn 2 immediately while Turn 1's background monitor is still in flight.
+    const turn2Promise = f.runMainStream()
+    await mainTurn2Started.promise
+    // Background monitor returns stop=true during the race -> Racer B is canceled fail-closed!
+    monitorRelease.resolve()
+    await delay(10)
+    prewriteRelease.resolve()
+    const turn2 = await turn2Promise
+    assert.equal(turn2.blocks[0].id, 'main-2', 'Racer A (Main recovery) must win when detached monitor latches stop')
+    assert.equal(f.reservedCallIds.length, 0)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+  } finally { monitorRelease.resolve(); prewriteRelease.resolve(); await f.dispose() }
 })

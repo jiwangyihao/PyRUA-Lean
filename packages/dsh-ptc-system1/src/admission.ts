@@ -95,6 +95,10 @@ export function notifyProgramBodyCompleted(service: PtcSystem1Service, notice: P
   coordinators.get(service)?.onProgramBodyCompleted(notice)
 }
 
+export function isRaceModeActive(service: PtcSystem1Service, sessionId: string): boolean {
+  return coordinators.get(service)?.isRaceActive(sessionId) ?? false
+}
+
 interface AdmissionDecision {
   readonly candidate?: System1Candidate
   readonly observation?: System1Observation
@@ -186,6 +190,10 @@ export class System1AdmissionCoordinator {
     const configured = this.service.config.admission?.raceWithMainAgent
     if (configured !== undefined) return configured
     return this.mainTemplates.has(sessionId)
+  }
+
+  isRaceActive(sessionId: string): boolean {
+    return !this.disposed && this.shouldRaceWithMainAgent(sessionId)
   }
 
   cancel(agentId: string, reason: string): void {
@@ -337,7 +345,7 @@ export class System1AdmissionCoordinator {
     }
     return createUserMessage({
       source: { kind: 'system1-admission', runId: pending.runId, form: 'notice', summary: reason.slice(0, 120) },
-      content: [{ type: 'text', text: `[System 1 Admission]\n${reason}${observation ? `\nActual post-state: ${JSON.stringify({ ...observation, images: undefined })}` : ''}` }, ...parts],
+      content: [{ type: 'text', text: `[System 1 Admission]\nSpeculative prewritten continuation declined (the previous run completed normally; proceed directly with your next action from the fresh state/views).\n${reason}${observation ? `\nActual post-state: ${JSON.stringify({ ...observation, images: undefined })}` : ''}` }, ...parts],
     })
   }
 
