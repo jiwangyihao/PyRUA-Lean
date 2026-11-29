@@ -40,10 +40,10 @@ def test_evolution_overlay_applies_implementer_effort_policy():
         }}));
         process.stdout.write(JSON.stringify(efforts));
     """
-    cases = [('high', None), ('xhigh', None), ('medium', None), ('high', 'xhigh'), (None, None)]
+    cases = [('high', None), ('xhigh', None), ('medium', None), ('high', 'low'), ('high', 'xhigh'), (None, None)]
     result = subprocess.run(['node', '-e', probe], check=True, capture_output=True, text=True,
                             input=json.dumps({'expression': expression, 'cases': cases}))
-    assert json.loads(result.stdout) == ['low', 'low', 'medium', 'xhigh', None]
+    assert json.loads(result.stdout) == ['high', 'xhigh', 'medium', 'low', 'xhigh', None]
 
 
 def test_fixed_pair_order_and_repository_isolation():

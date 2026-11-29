@@ -248,7 +248,11 @@ for (const language of ['python', 'typescript']) {
     assert.match(guidance.text, /abandoning skills for repeated raw primitive turns/)
     assert.match(guidance.text, /cohesive multi-stage, rule-guarded action phases/)
     assert.match(guidance.text, /maximize continuous physical execution time per turn/)
+    assert.match(guidance.text, /actively use concise `@module` declarations/)
+    assert.match(guidance.text, /passing tuned parameters or options/)
+    assert.doesNotMatch(guidance.text, /When the repository catalog is empty, do NOT pay/)
     assert.doesNotMatch(guidance.text, /@improve\s+\[error-handling\]/)
+    assert.doesNotMatch(guidance.text, /gripper|0\.28m|set_gripper|pickAndPlace|skewer|RoboCasa|on_table|counter/i)
   })
 }
 
@@ -316,7 +320,10 @@ test('subagent implementer and improver prompts encourage rule-based error handl
     assert.match(prompt, /Preserve native primitive efficiency/)
     assert.match(prompt, /step_clip, tol, max_steps/)
     assert.match(prompt, /parameter defaults, tunable option fields, and return\/failure diagnostic fields/)
+    assert.match(prompt, /respect primitive postconditions and tolerance-based partial-progress results/)
+    assert.match(prompt, /redundant state resets when the desired state already holds/)
     assert.doesNotMatch(prompt, /sprawling option interfaces, or redundant defensive boilerplate/)
+    assert.doesNotMatch(prompt, /gripper|0\.28m|set_gripper|pickAndPlace|skewer|RoboCasa|on_table|counter/i)
   }
 })
 

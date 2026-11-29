@@ -387,19 +387,52 @@ test('Decisions evaluator enforces prefixMaxImages on wire without reading dropp
   assert.equal(JSON.stringify(f.session.deriveMessages()), before)
 })
 
-test('ADMISSION_QUESTIONS and buildAdmissionPrompt calibrate multi-stage evolved skills while preserving strict rejection rules', () => {
+test('ADMISSION_QUESTIONS, MONITOR_QUESTIONS, and buildAdmissionPrompt expose detachedMonitorChecks, avoid bimodal polarization, and preserve strict safety rules', () => {
   for (const question of ADMISSION_QUESTIONS) {
     assert.match(question.instructions, /\.\/skills\/\.\.\./)
     assert.match(question.instructions, /@improve/)
     assert.match(question.instructions, /declare/)
     assert.match(question.instructions, /inline runtime guards/)
     assert.match(question.instructions, /precondition|contradiction/i)
+    assert.match(question.instructions, /detachedMonitorChecks/)
+    assert.match(question.instructions, /reached=false/)
+    assert.match(question.instructions, /success=true/)
   }
+  const admitPred = ADMISSION_QUESTIONS.find(q => q.name === 'admit_candidate')
+  assert.doesNotMatch(admitPred.instructions, />=\s*0\.90|<=\s*0\.10/)
+  assert.match(admitPred.instructions, /calibrated probability aligned with admit_safe/)
+
+  const mustStop = MONITOR_QUESTIONS.find(q => q.name === 'must_stop')
+  const faultCat = MONITOR_QUESTIONS.find(q => q.name === 'fault_category')
+  assert.match(mustStop.instructions, /CURRENT STEP/)
+  assert.match(mustStop.instructions, /STATE TRANSITIONS/)
+  assert.match(faultCat.instructions, /grasp_or_object_lost/)
+  assert.doesNotMatch(mustStop.instructions + faultCat.instructions, /skewer|counter|pan|move_base|gripper_obj_far/i)
+
   const f = contextFixture()
-  const prompt = buildAdmissionPrompt(admissionInput(f.agent))
+  const baseInput = admissionInput(f.agent)
+  const prompt = buildAdmissionPrompt(baseInput)
   assert.match(prompt, /\.\/skills\/\.\.\./)
   assert.match(prompt, /@improve/)
   assert.match(prompt, /declare/)
   assert.match(prompt, /inline runtime guards/)
   assert.match(prompt, /Reject ONLY when there is a positive contradiction/)
+  assert.match(prompt, /"detachedMonitorChecks":0/)
+  assert.match(prompt, /settleBounded/)
+
+  const detachedPrompt = buildAdmissionPrompt({
+    ...baseInput,
+    previousRunSummary: {
+      ...baseInput.previousRunSummary,
+      steps: [
+        { stepIndex: 1, toolName: 'act', actionKind: 'action', owner: 'host', args: {}, resultText: 'ok', isError: false, completedAtMs: 1 },
+        { stepIndex: 2, toolName: 'act', actionKind: 'action', owner: 'host', args: {}, resultText: 'ok', isError: false, completedAtMs: 2 },
+        { stepIndex: 3, toolName: 'act', actionKind: 'action', owner: 'host', args: {}, resultText: 'ok', isError: false, completedAtMs: 3 },
+      ],
+      verdicts: [
+        { stepIndex: 1, toolName: 'act', stop: false, replan: false, reason: 'ok', actualJudgment: true, evaluator: 'openai-decisions' },
+      ],
+    },
+  })
+  assert.match(detachedPrompt, /"detachedMonitorChecks":2/)
 })

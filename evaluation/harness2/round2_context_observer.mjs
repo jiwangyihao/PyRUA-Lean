@@ -58,7 +58,13 @@ export async function sourceWire(messages, attachments, signal, prefixMaxImages)
         if (block.type === 'image' && !block.offloaded) activeImages++
       }
     }
-    dropImages = Math.max(0, activeImages - prefixMaxImages)
+    if (activeImages > prefixMaxImages) {
+      if (prefixMaxImages === 0) dropImages = activeImages
+      else {
+        const stride = Math.max(1, Math.min(12, Math.floor(prefixMaxImages / 2)))
+        dropImages = Math.min(activeImages, Math.ceil((activeImages - prefixMaxImages) / stride) * stride)
+      }
+    }
   }
   const wire = [], pending = [], calls = []
   const providerCallId = id => /^call_[\w.-]+\|fc_[\w.-]+$/.test(id) ? id.slice(0, id.indexOf('|')) : id
@@ -171,23 +177,81 @@ function compactPriorState(state) {
   }
 }
 
+function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function extractBooleanStateFlags(state) {
+  if (!isPlainObject(state)) return null
+  const booleans = new Map()
+  for (const [key, value] of Object.entries(state)) {
+    if (typeof value === 'boolean') {
+      booleans.set(key, value)
+    } else if (isPlainObject(value)) {
+      for (const [nestedKey, nestedValue] of Object.entries(value)) {
+        if (typeof nestedValue === 'boolean') booleans.set(`${key}.${nestedKey}`, nestedValue)
+      }
+    }
+  }
+  return booleans
+}
+
+function summarizeStateTransitions(previousSteps, recentJudgments, currentState, currentRunId) {
+  const current = extractBooleanStateFlags(currentState)
+  if (!current || !current.size) return null
+  const priorStates = []
+  const preRun = recentJudgments?.length
+    ? [...recentJudgments].reverse().find(entry => currentRunId === undefined || entry.runId !== currentRunId)
+    : undefined
+  const preRunFlags = extractBooleanStateFlags(preRun?.observation?.state)
+  if (preRunFlags?.size) priorStates.push(preRunFlags)
+  for (const step of previousSteps ?? []) {
+    const flags = extractBooleanStateFlags(step.observation?.state)
+    if (flags?.size) priorStates.push(flags)
+  }
+  if (!priorStates.length) return null
+  const prev = priorStates.at(-1)
+  const transitions = {}
+  for (const [key, currVal] of current) {
+    const prevVal = prev.get(key)
+    let earlierVal
+    for (let i = 0; i < priorStates.length - 1; i++) {
+      const candidate = priorStates[i].get(key)
+      if (candidate !== undefined && candidate !== currVal) {
+        earlierVal = candidate
+        break
+      }
+    }
+    if (prevVal !== undefined && prevVal !== currVal) {
+      transitions[key] = { prev: prevVal, curr: currVal }
+    } else if (earlierVal !== undefined) {
+      transitions[key] = { earlier: earlierVal, ...(prevVal !== undefined ? { prev: prevVal } : {}), curr: currVal }
+    }
+  }
+  return Object.keys(transitions).length ? transitions : null
+}
+
 function currentEvidence(input, purpose, executorProgram) {
   if (purpose === 'system1-admission') {
     const observation = input.actualPostState
     const views = observation.images?.map((image, index) => image.name ?? `view_${index + 1}`) ?? []
     const { actualJudgment: stopActualJudgment, ...runSummary } = input.previousRunSummary
+    const steps = runSummary.steps ?? []
+    const verdicts = runSummary.verdicts ?? []
+    const detachedMonitorChecks = Math.max(0, steps.length - verdicts.length)
     const previousRun = {
       ...runSummary,
       ...(runSummary.stoppedEarly ? { stopActualJudgment } : {}),
-      steps: runSummary.steps.map(step => ({
+      detachedMonitorChecks,
+      steps: steps.map(step => ({
         ...step, observation: step.observation ? { ...step.observation, images: undefined } : undefined,
       })),
     }
     return { images: observation.images, program: observation.program, sequence: observation.sequence, step: observation.state?.step,
       text: [
         'You are the System 1 admission judge for a speculative program. Do not execute the candidate.',
-        'You already have the exact committed main-agent conversation context above. Judge CANDIDATE CODE directly against that shared main-agent context, the completed PREVIOUS RUN, the fresh ACTUAL POST STATE, and the attached camera views. Prior turns\' [System 1 Admission] notices or non-stopping monitor notes (stop=false) are historical only and do not invalidate a clean current predecessor.',
-        'Evaluate whether starting CANDIDATE CODE now is a safe, well-grounded, unfinished next step—not whether eventual task success, future grasp retention, or post-release stability is already proven. Distinguish starting conditions from postconditions and account for the inline runtime guards CANDIDATE CODE checks before acting. Admit a safe, bounded next step—open-gripper approach or lowering toward a localized target, closing at a reached aligned pose, a short low-speed verification lift or pull after non-empty closure, carrying or lowering a held object toward a localized placement waypoint (on_table=false while carrying in the air is normal), guarded release when ACTUAL POST STATE reports tabletop support and alignment (e.g., on_table=true and target group flag true with non-empty grip), vertical retreat after release or tabletop push (closed empty fingers and unfinished task flags are normal during push/retreat), or invoking/evolving a documented catalog or workspace skill (`./skills/...`, `@improve`, or `declare` / `@module` multi-stage skill with inline runtime guards)—whenever PREVIOUS RUN completed cleanly without fault, ACTUAL POST STATE is consistent with starting the step, and no visible collision, drop, slip, misalignment, or capture fault contradicts it. Trust simulator-measured state flags unless camera views positively show a drop, wrong target, or hazard; do NOT reject merely because an occluded region (such as space beneath a held object, the base contact point, or behind the robot arm/wrist) cannot be negatively proven clear from a single camera view. Reject ONLY when there is a positive contradiction or clear starting-condition violation: predecessor fault/error/early-stop, target move not reached (reached=false) or far off target, missed grasp or collapsed empty fingers when holding is required, visible drop/slip/collision/misalignment, already finished (success=true) or redundant action, or corrupt/unusable required camera views.',
+        'You already have the exact committed main-agent conversation context above. Judge CANDIDATE CODE directly against that shared main-agent context, the completed PREVIOUS RUN, the fresh ACTUAL POST STATE, and the attached camera views. Prior turns\' [System 1 Admission] notices or non-stopping monitor notes (stop=false) are historical only and do not invalidate a clean current predecessor. When PREVIOUS RUN has stoppedEarly=false and empty errors, any detachedMonitorChecks > 0 (fewer settled verdicts than steps) are normal background monitor checks detached under race mode\'s settleBounded grace period—NOT failed or missing verdicts—because the host automatically cancels dispatch fail-closed if any detached monitor later detects a fault.',
+        'Evaluate whether starting CANDIDATE CODE now is a safe, well-grounded, unfinished next step—not whether eventual task completion or future postconditions are already proven. Distinguish starting conditions from postconditions and account for the inline runtime guards CANDIDATE CODE checks before acting. Admit a safe, bounded next step—including direct primitive continuations or invoking/evolving a documented catalog or workspace skill (`./skills/...`, `@improve`, or `declare` / `@module` multi-stage skill with inline runtime guards)—whenever PREVIOUS RUN completed cleanly without fault, ACTUAL POST STATE is non-terminal and consistent with starting the step, and no visible failure, drop, collision, misalignment, or capture fault contradicts it. Trust measured state flags unless visual observations positively contradict them; do NOT reject merely because an occluded region cannot be negatively proven clear from a single view. Reject ONLY when there is a positive contradiction or clear starting-condition violation: predecessor fault/error/early-stop, required target not reached (reached=false) or far off target, lost hold/control when holding is required, visible drop/slip/collision/misalignment, already finished (success=true) or redundant action, or corrupt/unusable required visual observations.',
         ...(input.policy.trim() ? [`OPERATOR POLICY:\n${input.policy.trim()}`] : []),
         `CANDIDATE CODE:\n${input.candidateCode}`,
         `PREVIOUS RUN:\n${JSON.stringify(previousRun)}`,
@@ -198,6 +262,7 @@ function currentEvidence(input, purpose, executorProgram) {
   const step = input.step
   const observation = step.observation
   const images = observation?.images ?? []
+  const transitions = summarizeStateTransitions(input.previousSteps, input.recentJudgments, observation?.state, input.runId)
   const current = { step: step.stepIndex, tool: step.toolName, kind: step.actionKind, owner: step.owner,
     args: step.args, isError: step.isError, result: step.resultText, observationState: observation?.state,
     observationNote: observation?.note, captureError: observation?.captureError, terminal: observation?.terminal,
@@ -215,9 +280,11 @@ function currentEvidence(input, purpose, executorProgram) {
       'You are the asynchronous System 1 execution monitor.',
       `Inspect step #${step.stepIndex} (${step.toolName}${input.monitoredSpec.description ? ` (${input.monitoredSpec.description})` : ''}) executed inside a running PTC program.`,
       'Decide whether execution is proceeding safely and consistently with the task goal, or whether the program must STOP immediately for replanning.',
-      'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Compare prior-step and current-step physical state transitions, camera views, and the current program intent. Stop immediately for positive evidence of a physical failure—including grasp or object loss ONLY when the current program intended to grasp, hold, lift, carry, or pull a grasped object (or had previously established a grasp) and lost it (fingers collapsing shut from a prior held opening, the target object visibly absent from between the fingers or left behind during an intended lift or carry, or state/progress fields regressing from near/held to far)—as well as an unrecovered action/runtime error, collision/jam, severe deviation from the current code intent, or safety violation. Do NOT stop when no object was supposed to be held by this action—including intentional pushing, sliding, nudging, or pusher positioning with closed fingers, base movement (move_base), retracting or reorienting an already-empty gripper, normal open-gripper approach/positioning, intentional release, or unchanged far flags for an ungrasped task object—nor when an object remains visibly clamped with non-zero opening and intact proximity, for bounded-step motion that stops at max_steps while still moving safely toward its target with any held object intact, for incomplete information, or for not yet reaching the final task goal. vla_desync is not a fault when VLA is disabled or inapplicable. Explicit capture corruption is a capture fault, not task incompleteness.',
+      'Return ONLY JSON matching {stop: boolean, reason: string}. Do NOT call hardware or modify files. Inspect the CURRENT STEP visual observations (if attached), STATE TRANSITIONS, and current program intent as primary ground truth over older historical frames. STOP immediately (stop=true) for positive evidence of an execution failure: (1) loss of target control, hold, or intended physical effect during a dependent action (visual observations showing the target absent or left behind, or state flags regressing from achieved/held/near to lost/far), even if the tool returned normally or actuator hold state appears unchanged; (2) an unrecovered runtime/tool error, collision/stall/jam, severe deviation from program intent, or safety violation. Do NOT stop for normal actions that do not require holding a target (approach, repositioning, intentional release, or non-holding interactions), for bounded-step progress stopping safely at a step limit without fault, for incomplete information, or merely because the overall task is unfinished. Unavailable optional subsystems (such as disabled VLA) are not faults. Explicit capture corruption is a capture fault, not task incompleteness.',
       input.policy.trim() ? `\nOPERATOR POLICY:\n${input.policy.trim()}` : '',
-      `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`, `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
+      `PREVIOUS MONITORED STEPS:\n${JSON.stringify(prior)}`,
+      ...(transitions ? [`STATE TRANSITIONS (prior -> current):\n${JSON.stringify(transitions)}`] : []),
+      `CURRENT STEP EVIDENCE:\n${JSON.stringify(current)}`,
       images.length ? `Attached camera views (in order): ${images.map((image, index) => image.name ?? `unnamed camera ${index + 1}`).join(', ')}` : 'No camera images are attached.',
     ].filter(Boolean).join('\n\n') }
 }

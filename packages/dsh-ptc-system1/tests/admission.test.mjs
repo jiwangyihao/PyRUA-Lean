@@ -1636,6 +1636,8 @@ test('isomorphic Main-Agent prewriter mirrors exact system, tools, high reasonin
     assert.equal(prewriteReq.sessionId, f.session.id)
     const promptText = prewriteReq.messages.at(-1).content[0].text
     assert.match(promptText, /cohesive, multi-step, guard-checked physical continuation/)
+    assert.match(promptText, /single-phase/)
+    assert.match(promptText, /clean verifiable runtime state preconditions/)
     assert.match(promptText, /@improve/)
     assert.match(promptText, /@module/)
     assert.doesNotMatch(promptText, /~5-15 lines/)

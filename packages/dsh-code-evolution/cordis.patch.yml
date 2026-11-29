@@ -22,7 +22,7 @@
         maxPublicIntentChars: !!js Number(process.env.DSH_CODE_EVOLUTION_MAX_PUBLIC_INTENT_CHARS ?? 2000)
         subagentProvider: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PROVIDER
         subagentModel: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_MODEL
-        # Implementer/improver forks write focused helpers; cap inherited high/xhigh effort to low unless explicitly overridden.
+        # Inherit parent reasoning effort by default; support explicit override (e.g., DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING=low) for A/B comparison.
         subagentReasoning: !!js >-
-          process.env.DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING || (['high', 'xhigh'].includes(process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING || '') ? 'low' : process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING)
+          process.env.DSH_CODE_EVOLUTION_IMPLEMENTER_REASONING || process.env.DSH_CODE_EVOLUTION_SUBAGENT_REASONING || undefined
         subagentPreset: !!js process.env.DSH_CODE_EVOLUTION_SUBAGENT_PRESET

@@ -2,9 +2,11 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { original } from './identity.js'
 
+export const COMPILER_FORK_IMAGE_STUB = '[image omitted in code compiler fork]'
+
 /** Native fork seeds up to the last turn/end. Supplement only the missing
  * committed portion of the active turn, not token streams or past turns. */
-export function unfinishedTurnContext(session: Session): ContentBlock[] {
+export function unfinishedTurnContext(session: Session, options: { stripImages?: boolean } = {}): ContentBlock[] {
   const live = original(session)
   const events = live.snapshotEvents()
   const boundary = events.findLastIndex(event => event.type === 'turn/end')
@@ -19,8 +21,12 @@ export function unfinishedTurnContext(session: Session): ContentBlock[] {
       if (block.type === 'text') parts.push({text:block.text})
       else if (block.type === 'tool-call' && answered.has(block.id)) parts.push({tool:block.name, id:block.id, args:block.arguments})
       else if (block.type === 'image' && !block.offloaded) {
-        parts.push({imageIndex:images.length, attachmentId:block.attachment.attachmentId})
-        images.push({type:'image',attachment:block.attachment})
+        if (options.stripImages) {
+          parts.push({text: COMPILER_FORK_IMAGE_STUB})
+        } else {
+          parts.push({imageIndex:images.length, attachmentId:block.attachment.attachmentId})
+          images.push({type:'image',attachment:block.attachment})
+        }
       }
     }
     if (parts.length) conversation.push({role:message.role,...(message.role==='tool'?{callId:message.toolCallId,isError:message.isError}:{}), parts})

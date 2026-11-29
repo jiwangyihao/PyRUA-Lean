@@ -172,17 +172,33 @@ function publicAuditMessages(messages: readonly RequestMessage[]): RequestMessag
   })
 }
 
-/** Retain only the newest `maxImages` un-offloaded prefix images; replace older ones with offloaded placeholders without reading disk or mutating session messages. */
-function boundPrefixImages(prefix: readonly RequestMessage[], maxImages: number): RequestMessage[] {
+/**
+ * Compute how many leading un-offloaded prefix images to offload while preserving
+ * a stable KV-cache prefix across consecutive turns.
+ * - Up to `maxImages`, zero images are evicted (immutable append-only prefix).
+ * - Above `maxImages`, front-eviction is quantized to a stable stride so consecutive
+ *   turns keep the exact same dropped prefix and share KV-cache entries until the
+ *   next stride boundary, while strictly keeping retained images <= `maxImages`.
+ */
+export function prefixImageDropCount(total: number, maxImages: number): number {
   const limit = Math.max(0, maxImages)
+  if (total <= limit) return 0
+  if (limit === 0) return total
+  const stride = Math.max(1, Math.min(12, Math.floor(limit / 2)))
+  const overflow = total - limit
+  return Math.min(total, Math.ceil(overflow / stride) * stride)
+}
+
+/** Retain newest prefix images within `maxImages` using stride-aligned front offloading so consecutive turns preserve an identical KV-cache prefix without reading disk or mutating session messages. */
+function boundPrefixImages(prefix: readonly RequestMessage[], maxImages: number): RequestMessage[] {
   let total = 0
   for (const message of prefix) {
     for (const block of message.content) {
       if (block.type === 'image' && !block.offloaded) total++
     }
   }
-  if (total <= limit) return [...prefix]
-  let drop = total - limit
+  let drop = prefixImageDropCount(total, maxImages)
+  if (drop === 0) return [...prefix]
   return prefix.map(message => {
     let changed = false
     const content: ContentBlock[] = []

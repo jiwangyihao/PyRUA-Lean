@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createToolResultMessage, createUserMessage, offloadedImageText, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Config, createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
-import { buildSystem1Context, decisionsInput, mainIsomorphicPrewritePrefix, mainVisibleMessages, System1JudgeHistory } from '../lib/context.js'
-import { buildSystem1Prompt } from '../lib/evaluator.js'
+import { buildSystem1Context, decisionsInput, mainIsomorphicPrewritePrefix, mainVisibleMessages, prefixImageDropCount, System1JudgeHistory } from '../lib/context.js'
+import { buildSystem1Prompt, summarizeStateTransitions } from '../lib/evaluator.js'
 import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
 for (const admission of [false, true]) test(`chat ${admission ? 'admission' : 'monitor'} shares exact public main prefix, history and current images`, async () => {
@@ -535,4 +535,100 @@ test('prefixMaxImages caps prefix images to newest N without mutating session, p
   for (const invalid of [-1, 129, 1.5, Number.NaN]) {
     assert.throws(() => createPtcSystem1Service(f.ctx, { prefixMaxImages: invalid }), /Invalid System 1 prefixMaxImages/)
   }
+})
+
+test('prefixImageDropCount and buildSystem1Context preserve an identical KV-cache prefix across consecutive visual turns while respecting hard bounds', async () => {
+  // Zero eviction up to cap; stride-quantized compaction above cap (stride = min(12, floor(limit/2))).
+  assert.equal(prefixImageDropCount(0, 36), 0)
+  assert.equal(prefixImageDropCount(36, 36), 0)
+  for (let total = 37; total <= 48; total++) {
+    assert.equal(prefixImageDropCount(total, 36), 12, `total=${total} should stay on drop=12 stride`)
+    assert.ok(total - prefixImageDropCount(total, 36) <= 36)
+  }
+  for (let total = 49; total <= 60; total++) {
+    assert.equal(prefixImageDropCount(total, 36), 24, `total=${total} should stay on drop=24 stride`)
+    assert.ok(total - prefixImageDropCount(total, 36) <= 36)
+  }
+  assert.equal(prefixImageDropCount(5, 0), 5)
+  assert.equal(prefixImageDropCount(3, 1), 2)
+  assert.equal(prefixImageDropCount(5, 2), 3)
+
+  // Consecutive turns below cap (limit=6, stride=3): prefix messages stay byte-for-byte immutable.
+  const f = contextFixture()
+  const current = { text: 'CURRENT STEP: verify progress.', images: [image('cur')] }
+  const turn1 = await buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6 }, signal())
+  const p1 = turn1.messages.slice(0, turn1.stats.prefixMessages)
+  assert.equal(turn1.stats.prefixImages, 2)
+
+  const appendImageTurn = name => {
+    f.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [
+      { type: 'text', text: `Turn ${name}` },
+      { type: 'image', attachment: f.ref(name) },
+    ] }), { surfaceOp: 'append' })
+  }
+  appendImageTurn('t2-cam1')
+  appendImageTurn('t2-cam2')
+  const turn2 = await buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6 }, signal())
+  const p2 = turn2.messages.slice(0, turn2.stats.prefixMessages)
+  assert.equal(turn2.stats.prefixImages, 4)
+  assert.deepEqual(p2.slice(0, p1.length), p1, 'turns below cap must share 100% identical prefix')
+
+  // Crossing limit=6 (total=7 -> drop=3, keeps 4; total=8 -> drop=3, keeps 5; total=9 -> drop=3, keeps 6).
+  appendImageTurn('t3-cam1')
+  appendImageTurn('t3-cam2')
+  appendImageTurn('t4-cam1') // total=7 -> first stride compaction (drop=3)
+  const turn4 = await buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6 }, signal())
+  const p4 = turn4.messages.slice(0, turn4.stats.prefixMessages)
+  assert.equal(turn4.stats.prefixImages, 4)
+
+  appendImageTurn('t5-cam1') // total=8 -> same drop=3, exact prefix match with turn4!
+  const turn5 = await buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6 }, signal())
+  const p5 = turn5.messages.slice(0, turn5.stats.prefixMessages)
+  assert.equal(turn5.stats.prefixImages, 5)
+  assert.deepEqual(p5.slice(0, p4.length), p4, 'consecutive turns within a stride must share identical prefix')
+
+  appendImageTurn('t6-cam1') // total=9 -> same drop=3, exact prefix match with turn5!
+  const turn6 = await buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6 }, signal())
+  const p6 = turn6.messages.slice(0, turn6.stats.prefixMessages)
+  assert.equal(turn6.stats.prefixImages, 6)
+  assert.deepEqual(p6.slice(0, p5.length), p5, 'consecutive turns within a stride must remain immutable up to cap')
+
+  // Hard contextMaxImages and contextMaxBytes bounds remain strictly enforced.
+  await assert.rejects(
+    buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6, contextMaxImages: 5 }, signal()),
+    /prefix and current evidence exceed context limits/,
+  )
+  await assert.rejects(
+    buildSystem1Context(f.ctx, f.agent, current, [], { prefixMaxImages: 6, contextMaxBytes: 128 }, signal()),
+    /prefix and current evidence exceed context limits/,
+  )
+})
+
+test('summarizeStateTransitions highlights generic boolean state regressions within-run and across runs without false positives', () => {
+  // No prior states -> null.
+  assert.equal(summarizeStateTransitions([], [], { active: true, progress: { far: true } }, 'run-1'), null)
+  // Unchanged flags -> null (no false alarm during normal approach/repositioning).
+  const step1 = { stepIndex: 1, observation: { state: { active: false, progress: { far: true } } } }
+  assert.equal(summarizeStateTransitions([step1], [], { active: false, progress: { far: true } }, 'run-1'), null)
+  // Direct flip prev -> curr surfaces immediately.
+  const heldStep = { stepIndex: 1, observation: { state: { held: true, progress: { far: false } } } }
+  assert.deepEqual(
+    summarizeStateTransitions([heldStep], [], { held: false, progress: { far: true } }, 'run-1'),
+    { held: { prev: true, curr: false }, 'progress.far': { prev: false, curr: true } },
+  )
+  // Subsequent steps after a regression keep surfacing the earlier within-run baseline.
+  const droppedStep = { stepIndex: 2, observation: { state: { held: false, progress: { far: true } } } }
+  assert.deepEqual(
+    summarizeStateTransitions([heldStep, droppedStep], [], { held: false, progress: { far: true } }, 'run-1'),
+    {
+      held: { earlier: true, prev: false, curr: false },
+      'progress.far': { earlier: false, prev: true, curr: true },
+    },
+  )
+  // Step 1 of a new run compares against the preceding run's latest judgment.
+  const prevRunJudgment = { runId: 'run-0', stepIndex: 3, observation: { state: { progress: { far: false } } } }
+  assert.deepEqual(
+    summarizeStateTransitions([], [prevRunJudgment], { progress: { far: true } }, 'run-1'),
+    { 'progress.far': { prev: false, curr: true } },
+  )
 })

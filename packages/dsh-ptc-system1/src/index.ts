@@ -225,7 +225,7 @@ export function apply(ctx: Context, config: System1Config = {}): void {
 export { MonitoredActionRegistry } from './registry.js'
 export { SYSTEM1_VERDICT_SCHEMA, SYSTEM1_ADMISSION_SCHEMA, SubagentForkSystem1Evaluator, normalizeVerdict, normalizeAdmissionVerdict } from './evaluator.js'
 export { OpenAIDecisionsSystem1Evaluator } from './decisions.js'
-export { System1JudgeHistory, buildSystem1Context, mainIsomorphicPrewritePrefix, mainVisibleMessages, decisionsInput } from './context.js'
+export { System1JudgeHistory, buildSystem1Context, mainIsomorphicPrewritePrefix, mainVisibleMessages, decisionsInput, prefixImageDropCount } from './context.js'
 export type { System1ContextStats } from './context.js'
 export { System1AdmissionCoordinator } from './admission.js'
 export { ReadOnlySystem1Prewriter, SYSTEM1_PREWRITE_SCHEMA, DEFAULT_PREWRITE_TIMEOUT_MS } from './prewriter.js'
