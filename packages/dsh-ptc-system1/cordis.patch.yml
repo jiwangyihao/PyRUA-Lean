@@ -6,8 +6,9 @@
         backend: !!js process.env.DSH_PTC_SYSTEM1_BACKEND || 'chat'
         decisionsEndpoint: !!js process.env.PYRUALEAN_DECISIONS_URL
         decisionsModel: !!js process.env.DSH_PTC_SYSTEM1_DECISIONS_MODEL || 'gpt-6-luna'
-        recentJudgmentsWindow: 3
-        prefixMaxImages: !!js Number(process.env.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES ?? 36)
+        recentJudgmentsWindow: 2
+        historyMaxImages: 6
+        prefixMaxImages: !!js Number(process.env.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES ?? 6)
         stopThreshold: 0.70
         admitThreshold: !!js Number(process.env.DSH_PTC_SYSTEM1_ADMIT_THRESHOLD ?? 0.65)
         postBodySettleMs: !!js Number(process.env.DSH_PTC_SYSTEM1_POST_BODY_SETTLE_MS ?? 150)

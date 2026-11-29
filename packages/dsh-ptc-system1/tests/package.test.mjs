@@ -29,7 +29,7 @@ test('cordis.patch.yml stays model-agnostic and domain-free', async () => {
   assert.match(overlay, /DSH_PTC_SYSTEM1_PREWRITE_TIMEOUT_MS/)
   assert.match(overlay, /DSH_PTC_SYSTEM1_ADMISSION_EVALUATE_TIMEOUT_MS/)
   assert.match(overlay, /DSH_PTC_SYSTEM1_MAX_CHAINED_PROGRAMS/)
-  assert.match(overlay, /prefixMaxImages: !!js Number\(process\.env\.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES \?\? 36\)/)
+  assert.match(overlay, /prefixMaxImages: !!js Number\(process\.env\.DSH_PTC_SYSTEM1_PREFIX_MAX_IMAGES \?\? 6\)/)
   assert.match(overlay, /prewriteReasoningEffort: !!js process\.env\.DSH_PTC_SYSTEM1_PREWRITE_REASONING \|\| undefined/)
   assert.match(overlay, /admitThreshold: !!js Number\(process\.env\.DSH_PTC_SYSTEM1_ADMIT_THRESHOLD \?\? 0\.65\)/)
 })
