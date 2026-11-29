@@ -402,3 +402,61 @@ test('sourceWire and observer respect prefixMaxImages while verifying unwindowed
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('execution_match normalizes stripped top-level null optional tool fields while rejecting non-null differences', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'round2-null-args-test-'))
+  const oldTrace = process.env.PYRUALEAN_BENCH_TRACE
+  const oldEpisode = process.env.PYRUALEAN_MODEL_EPISODE
+  process.env.PYRUALEAN_BENCH_TRACE = join(directory, 'trace.jsonl')
+  process.env.PYRUALEAN_MODEL_EPISODE = 'unit-null-args'
+  try {
+    const handlers = new Map()
+    const ctx = { attachments, on: (name, handler) => handlers.set(name, handler) }
+    apply(ctx)
+    const modelRawArgs = JSON.stringify({
+      code: 'await tools.state({});',
+      description: 'check',
+      timeoutMs: null,
+      sandbox_permissions: null,
+      justification: null,
+    })
+    const runtimeArgs = { code: 'await tools.state({});', description: 'check' }
+    const agent = {
+      id: 'a-null',
+      session: {
+        id: 's-null',
+        deriveMessages: () => [
+          { role: 'user', content: [{ type: 'text', text: 'task' }] },
+          { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1|fc_1', name: 'run_code', arguments: modelRawArgs }] },
+        ],
+      },
+    }
+    const input = {
+      policy: '', previousSteps: [], monitoredSpec: { description: '' },
+      step: { stepIndex: 1, toolName: 'move_to', actionKind: 'robot_action', owner: 'robot',
+        args: { xyz: [0, 0, 1] }, resultText: 'ok', isError: false, observation: { state: { step: 1 }, program: 1, sequence: 1, images: [] } },
+    }
+    await handlers.get('tools/execute')({ agent, callId: 'call_1|fc_1', name: 'run_code', arguments: runtimeArgs }, async () => {
+      await handlers.get('system1/context-source')({ inferenceId: 'i-1', runId: 'r-1', purpose: 'system1-monitor',
+        agent, input, history: [], config: {}, signal: new AbortController().signal })
+    })
+    const matched = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim())
+    assert.equal(matched.pending_calls[0].execution_match, true)
+    assert.equal(matched.pending_calls[0].arguments_sha256, sha256(modelRawArgs))
+    assert.equal(matched.pending_calls[0].arguments_json_sha256, sha256(canonical(runtimeArgs)))
+
+    // Non-null difference must still fail execution_match.
+    await handlers.get('tools/execute')({ agent, callId: 'call_1|fc_1', name: 'run_code', arguments: { ...runtimeArgs, timeoutMs: 5000 } }, async () => {
+      await handlers.get('system1/context-source')({ inferenceId: 'i-2', runId: 'r-1', purpose: 'system1-monitor',
+        agent, input, history: [], config: {}, signal: new AbortController().signal })
+    })
+    const mismatched = JSON.parse(readFileSync(join(directory, 'context-proof.jsonl'), 'utf8').trim().split('\n').at(-1))
+    assert.equal(mismatched.pending_calls[0].execution_match, false)
+  } finally {
+    if (oldTrace === undefined) delete process.env.PYRUALEAN_BENCH_TRACE
+    else process.env.PYRUALEAN_BENCH_TRACE = oldTrace
+    if (oldEpisode === undefined) delete process.env.PYRUALEAN_MODEL_EPISODE
+    else process.env.PYRUALEAN_MODEL_EPISODE = oldEpisode
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

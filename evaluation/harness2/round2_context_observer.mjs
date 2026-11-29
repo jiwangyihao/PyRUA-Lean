@@ -19,6 +19,14 @@ function sorted(value) {
 export const canonical = value => JSON.stringify(sorted(value))
 export const sha256 = value => createHash('sha256').update(value).digest('hex')
 const digest = value => sha256(canonical(value))
+// OpenAI strict tool schemas serialize omitted optional parameters as explicit top-level
+// null values in assistant messages, while the tool runtime strips null optional keys before
+// tools/execute. Normalize top-level null/undefined optionals only for arguments_json_sha256
+// while keeping raw arguments_sha256 and code_sha256 exact.
+function normalizedToolArgs(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed
+  return Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== null && value !== undefined))
+}
 const imageIdentity = (mimeType, bytes) => ({ type: 'input_image', mimeType, sha256: sha256(bytes) })
 
 export function fingerprint(items) {
@@ -72,7 +80,7 @@ export async function sourceWire(messages, attachments, signal, prefixMaxImages)
       if (block.type === 'tool-call') {
         const parsed = JSON.parse(block.arguments)
         const identity = { call_id: block.id, name: block.name, arguments_sha256: sha256(block.arguments),
-          arguments_json_sha256: digest(parsed), ...(typeof parsed.code === 'string' ? { code_sha256: sha256(parsed.code) } : {}) }
+          arguments_json_sha256: digest(normalizedToolArgs(parsed)), ...(typeof parsed.code === 'string' ? { code_sha256: sha256(parsed.code) } : {}) }
         calls.push(identity)
         if (!answered.has(block.id)) {
           pending.push(identity)
@@ -234,7 +242,7 @@ function argumentIdentity(value) {
   const argumentsJson = typeof value === 'string' ? value : JSON.stringify(value)
   const parsed = JSON.parse(argumentsJson)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('InvalidExecutorArguments')
-  return { arguments: argumentsJson, arguments_sha256: sha256(argumentsJson), arguments_json_sha256: digest(parsed),
+  return { arguments: argumentsJson, arguments_sha256: sha256(argumentsJson), arguments_json_sha256: digest(normalizedToolArgs(parsed)),
     ...(typeof parsed.code === 'string' ? { code_sha256: sha256(parsed.code) } : {}) }
 }
 

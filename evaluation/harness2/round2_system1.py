@@ -370,8 +370,9 @@ def executor_argument_identity(value):
     parsed = json.loads(arguments)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str):
         raise ValueError("Canonical program arguments absent")
+    normalized = {key: item for key, item in parsed.items() if item is not None}
     return parsed, {"arguments_sha256": hashlib.sha256(arguments.encode()).hexdigest(),
-                    "arguments_json_sha256": hashlib.sha256(canonical(parsed).encode()).hexdigest(),
+                    "arguments_json_sha256": hashlib.sha256(canonical(normalized).encode()).hexdigest(),
                     "code_sha256": hashlib.sha256(parsed["code"].encode()).hexdigest()}
 
 

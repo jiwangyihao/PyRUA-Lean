@@ -621,3 +621,23 @@ def test_parallel_code_evolution_subagent_structured_output_does_not_break_hando
     event = event_of(collect_t1(capture.save()), "admit")
     assert event["call_id"] == "candidate"
     assert event["action_call_ids"] == ["candidate/action"]
+
+
+def test_strict_schema_null_optional_tool_fields_preserve_early_stop_join(tmp_path):
+    from round2_system1 import executor_argument_identity
+
+    capture = stopped(tmp_path)
+    source = next(v for v in capture.context if v.get("event") == "source")
+    native = next(v for v in capture.trace if v.get("event") == "tools/execute-start" and v.get("callId") == "root")
+    base_args = json.loads(native["arguments"])
+    raw_model_args = json.dumps({
+        **base_args,
+        "timeoutMs": None,
+        "sandbox_permissions": None,
+        "justification": None,
+    })
+    _, expected = executor_argument_identity(raw_model_args)
+    source["pending_calls"][0]["arguments_sha256"] = expected["arguments_sha256"]
+    source["pending_calls"][0]["arguments_json_sha256"] = expected["arguments_json_sha256"]
+    source["pending_calls"][0]["code_sha256"] = expected["code_sha256"]
+    assert event_of(collect_t1(capture.save()), "early_stop")["call_id"] == "root"

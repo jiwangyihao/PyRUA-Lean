@@ -496,9 +496,10 @@ def _observer_root(source, roots, by_ref):
     except (TypeError, ValueError, UnicodeError):
         return None
     for proof in proofs:
+        exact_keys = ("arguments_sha256", "code_sha256") if proof.get("origin") == "system1-admission" else ("code_sha256",)
         if (proof.get("name") != native.get("name")
                 or proof.get("arguments_json_sha256") != hashes["arguments_json_sha256"]
-                or any(key in proof and proof[key] != hashes[key] for key in ("arguments_sha256", "code_sha256"))):
+                or any(key in proof and proof[key] != hashes[key] for key in exact_keys)):
             return None
     return root
 
