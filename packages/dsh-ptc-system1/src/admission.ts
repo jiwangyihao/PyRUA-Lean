@@ -32,6 +32,18 @@ declare module '@deepseek-ai/dsh-session' {
 
 type CandidateWaitOutcome = 'candidate' | 'no-candidate' | 'timeout' | 'aborted' | 'error'
 
+export const SYSTEM1_EXECUTION_SECTION = {
+  name: 'ptc-system1:execution',
+  order: 5050,
+  interpolate: false,
+  text: [
+    'System 1 online execution & monitoring:',
+    '- Real-time visual and state monitoring runs concurrently after every physical action inside `run_code` and aborts remaining actions automatically if an object slips, a grasp is lost, a collision/jam occurs, or severe drift is detected.',
+    '- Once both target and destination coordinates are localized from your views, compose the cohesive physical phase in one `run_code` program (`approach -> grasp -> lift -> carry -> descend/place/operate`) instead of ending right after `lift` just to inspect a photo. If a slip or fault happens during lift or transit, System 1 visual monitoring stops the remaining blind motions immediately.',
+    '- When System 1 stops a program early due to grasp/object loss or drift, immediately re-localize the target from fresh camera views and re-grasp rather than repeating stale coordinates.',
+  ].join('\n'),
+} as const
+
 interface PendingAdmission {
   readonly runId: string
   readonly precedingCallId: string
@@ -265,8 +277,12 @@ export class System1AdmissionCoordinator {
   }
 
   wrapExecutor(executor: ToolExecutor, host: System1AdmissionHost): ToolExecutor {
+    const existing = executor.sections ?? []
+    const sections = existing.some(section => section.name === SYSTEM1_EXECUTION_SECTION.name)
+      ? existing
+      : [...existing, SYSTEM1_EXECUTION_SECTION]
     return {
-      ...(executor.sections ? { sections: executor.sections } : {}),
+      sections,
       describe: tools => executor.describe(tools),
       execute: input => this.execute(executor, host, input),
     }

@@ -2074,3 +2074,27 @@ test('speculative race mode enforces maxChainedPrograms across race-won turns an
     assert.equal(prewriteCount, 3, 'Main Agent turn must reset race chain counter')
   } finally { await f.dispose() }
 })
+
+test('wrapExecutor attaches static ptc-system1:execution prompt section once without mutating inner sections', async () => {
+  const ctx = new Context()
+  const service = createPtcSystem1Service(ctx, { admission: { enabled: true } })
+  try {
+    const innerSections = [{ name: 'tools:sdk', order: 5000, text: 'sdk', interpolate: false }]
+    const inner = {
+      sections: innerSections,
+      describe: tools => ({ schemas: tools }),
+      execute: async () => ({ results: [], concluded: false, additionalContexts: [] }),
+    }
+    const wrapped = service.wrapExecutor(inner, { canExecute: () => true })
+    assert.equal(innerSections.length, 1)
+    assert.equal(wrapped.sections.length, 2)
+    assert.equal(wrapped.sections[1].name, 'ptc-system1:execution')
+    assert.equal(wrapped.sections[1].order, 5050)
+    assert.equal(wrapped.sections[1].interpolate, false)
+    assert.match(wrapped.sections[1].text, /approach -> grasp -> lift -> carry/)
+    const rewrapped = service.wrapExecutor(wrapped, { canExecute: () => true })
+    assert.equal(rewrapped.sections.length, 2, 'must not duplicate ptc-system1:execution section')
+  } finally {
+    service.disposeAdmissions()
+  }
+})
