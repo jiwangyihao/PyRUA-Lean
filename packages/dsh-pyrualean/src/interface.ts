@@ -15,6 +15,19 @@ const INTERRUPT_GRACE_AFTER_DRAIN_MS = 1_000
 const INTERRUPT_TRANSIT_RETRY_MS = 50
 const INTERRUPT_TRANSIT_MAX_RETRIES = 10
 
+/** Preserve non-generic abort error class names in message since tool wrappers strip Error.name. */
+function formatAbortError(reason: unknown, fallback: string): Error {
+  if (reason instanceof Error) {
+    const message = reason.name && reason.name !== 'Error' && !reason.message.startsWith(`${reason.name}: `)
+      ? `${reason.name}: ${reason.message}`
+      : reason.message
+    const error = new Error(message, { cause: reason })
+    error.name = reason.name || 'AbortError'
+    return error
+  }
+  return new Error(reason !== undefined ? String(reason) : fallback)
+}
+
 /** Robot values are unconstrained JSON; the API reference documents their shapes. */
 const ROBOT_OUTPUT: ToolDefinition['output'] = {
   schema: {},
@@ -37,7 +50,7 @@ export function robotTool(
     async execute(args, exec) {
       if (!isRecord(args)) throw new TypeError(`${tool.name}(): pass named parameters as one object; signature: ${tool.signature}`)
       if (tool.kind === 'property' && Object.keys(args).length) throw new TypeError(`${tool.name}(): takes no arguments; signature: ${tool.signature}`)
-      if (exec.signal.aborted) throw exec.signal.reason ?? new Error(`${tool.name}() aborted`)
+      if (exec.signal.aborted) throw formatAbortError(exec.signal.reason, `${tool.name}() aborted`)
       const callController = new AbortController()
       let wireSettled = false
       let interruptPromise: Promise<void> | undefined
@@ -78,7 +91,7 @@ export function robotTool(
       } catch (error) {
         wireSettled = true
         if (interruptPromise) await interruptPromise
-        if (exec.signal.aborted) throw exec.signal.reason ?? error
+        if (exec.signal.aborted) throw formatAbortError(exec.signal.reason ?? error, `${tool.name}() aborted`)
         throw error
       } finally {
         clearTimeout(fallbackTimer)
@@ -89,7 +102,7 @@ export function robotTool(
       const declaration = gate.recordRobot(tool.kind, response)
       if (response === undefined) throw new Error('Robot host returned no structured result')
       rememberActionSnapshot(exec, response)
-      if (exec.signal.aborted) throw exec.signal.reason ?? new Error(`${tool.name}() aborted`)
+      if (exec.signal.aborted) throw formatAbortError(exec.signal.reason, `${tool.name}() aborted`)
       if (typeof response.error === 'string') throw new Error(response.error)
       if (tool.kind !== 'finish') return response.value ?? null
       if (declaration) exec.concludeTurn()

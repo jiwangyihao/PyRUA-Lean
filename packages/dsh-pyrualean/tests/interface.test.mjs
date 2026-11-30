@@ -200,11 +200,14 @@ test('registered method tool physically interrupts active motion and waits for b
   }
   const tool = robotTool(TOOLS[2], gate, wire, interruptActive)
   const controller = new AbortController()
-  const stopError = Object.assign(new Error('System 1 stop: grasp_or_object_lost'), { name: 'System1StopError' })
+  const stopError = Object.assign(new Error('Stopped by System 1 monitor at step 1 (move_to): fault_category=grasp_or_object_lost'), { name: 'System1StopError' })
   const pending = tool.execute({ xyz: [1, 2, 3] }, { signal: controller.signal, token: Symbol('t1') })
   await new Promise(resolve => setTimeout(resolve, 10))
   controller.abort(stopError)
-  await assert.rejects(pending, err => err === stopError)
+  await assert.rejects(pending, err => err instanceof Error
+    && err.name === 'System1StopError'
+    && err.message === `System1StopError: ${stopError.message}`
+    && err.cause === stopError)
   timeline.push('tool-rejected')
   assert.deepEqual(timeline, ['wire-start:1', 'interrupt-called', 'backend-halted', 'tool-rejected'])
   assert.equal(gate.stopReason, null)
