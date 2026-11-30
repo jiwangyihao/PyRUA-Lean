@@ -109,6 +109,43 @@ export function validateDecisionsEndpoint(value: string | undefined): string {
   } catch { throw new Error('System 1 Decisions requires an exact loopback /v1/decisions endpoint') }
 }
 
+const TRANSIENT_LOOPBACK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+])
+
+const LOOPBACK_RETRY_DELAYS_MS = [500, 1000] as const
+
+function isTransientLoopbackTransportError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  if (!error || typeof error !== 'object') return false
+  const rec = error as { code?: unknown; cause?: { code?: unknown } }
+  if (typeof rec.code === 'string' && TRANSIENT_LOOPBACK_ERROR_CODES.has(rec.code)) return true
+  if (rec.cause && typeof rec.cause.code === 'string' && TRANSIENT_LOOPBACK_ERROR_CODES.has(rec.cause.code)) return true
+  return false
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('System 1 request aborted'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new Error('System 1 request aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function responseJson(response: Response, signal: AbortSignal): Promise<unknown> {
   if (!response.ok) {
     await response.body?.cancel()
@@ -204,14 +241,26 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
       const wire = [...prefix, ...suffix]
       const body = JSON.stringify({ model: this.model, input: wire, questions, prompt_cache_key: `s1-${input.agent.session.id}` })
       if (Buffer.byteLength(body) > (this.config.contextMaxBytes ?? 24 * 1024 * 1024)) throw new Error('System 1 Decisions request exceeds context limits')
-      const response = await withAbort((this.request ?? globalThis.fetch)(this.endpoint, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-pyrua-role': purpose,
-          'x-dsh-session-id': sessionId, 'x-pyrua-request-id': inferenceId,
-          ...(episode ? { 'x-pyrua-episode': episode } : {}),
-        }, body,
-      }), signal)
-      result = validateDecisionsResponse(await withAbort(responseJson(response, signal), signal), questions)
+      const headers = {
+        'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-pyrua-role': purpose,
+        'x-dsh-session-id': sessionId, 'x-pyrua-request-id': inferenceId,
+        ...(episode ? { 'x-pyrua-episode': episode } : {}),
+      }
+      const fetchFn = this.request ?? globalThis.fetch
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const response = await withAbort(fetchFn(this.endpoint, {
+            method: 'POST', redirect: 'error', signal, headers, body,
+          }), signal)
+          result = validateDecisionsResponse(await withAbort(responseJson(response, signal), signal), questions)
+          break
+        } catch (error) {
+          if (signal.aborted || attempt >= LOOPBACK_RETRY_DELAYS_MS.length || !isTransientLoopbackTransportError(error)) {
+            throw error
+          }
+          await sleepAbortable(LOOPBACK_RETRY_DELAYS_MS[attempt]!, signal)
+        }
+      }
       signal.throwIfAborted()
       status = 'completed'
       return result.decision

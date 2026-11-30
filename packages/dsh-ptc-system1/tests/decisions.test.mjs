@@ -436,3 +436,29 @@ test('ADMISSION_QUESTIONS, MONITOR_QUESTIONS, and buildAdmissionPrompt expose de
   })
   assert.match(detachedPrompt, /"detachedMonitorChecks":2/)
 })
+
+test('Decisions retries transient loopback transport drops without retrying HTTP or malformed errors', async t => {
+  let attempts = 0
+  const f = evaluatorFixture(t, {
+    response(call) {
+      attempts++
+      if (attempts === 1) throw new TypeError('fetch failed')
+      if (attempts === 2) throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })
+      return Response.json(payload(call.body.questions))
+    },
+  })
+  const verdict = await f.evaluator.evaluate(monitorInput(f.agent))
+  assert.equal(verdict.actualJudgment, true)
+  assert.equal(verdict.stop, false)
+  assert.equal(attempts, 3)
+
+  let httpAttempts = 0
+  const httpFail = evaluatorFixture(t, {
+    response() {
+      httpAttempts++
+      return new Response('bad gateway', { status: 502 })
+    },
+  })
+  await assert.rejects(httpFail.evaluator.evaluate(monitorInput(httpFail.agent)), /^Error: System 1 Decisions inference failed$/)
+  assert.equal(httpAttempts, 1, 'HTTP errors must not retry inside Decisions evaluator')
+})
