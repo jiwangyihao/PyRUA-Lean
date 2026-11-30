@@ -6,8 +6,14 @@ import type { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import type { ToolBatchInput, ToolBatchResult, ToolDefinition, ToolExecutor, ToolModelInput, ToolPromptSection } from '@deepseek-ai/dsh-tools'
 import type { EpisodeGate, InterfaceTool, RobotReady } from './protocol.js'
 import { isRecord } from './type-guard.js'
+import type { InterruptAction } from './lifecycle.js'
 import { rememberActionSnapshot } from './lifecycle.js'
-import type { RobotWire } from './wire.js'
+import type { McpCallResult, RobotWire } from './wire.js'
+
+const INTERRUPT_FALLBACK_TIMEOUT_MS = 16_000
+const INTERRUPT_GRACE_AFTER_DRAIN_MS = 1_000
+const INTERRUPT_TRANSIT_RETRY_MS = 50
+const INTERRUPT_TRANSIT_MAX_RETRIES = 10
 
 /** Robot values are unconstrained JSON; the API reference documents their shapes. */
 const ROBOT_OUTPUT: ToolDefinition['output'] = {
@@ -20,19 +26,70 @@ const ROBOT_OUTPUT: ToolDefinition['output'] = {
  * robot_get / finish over the private wire; the program receives the bare
  * robot value, and a host error rejects as ToolCallError with its message.
  */
-export function robotTool(tool: InterfaceTool, gate: EpisodeGate, wire: RobotWire): ToolDefinition {
+export function robotTool(
+  tool: InterfaceTool,
+  gate: EpisodeGate,
+  wire: RobotWire,
+  interruptActive?: () => Promise<InterruptAction>,
+): ToolDefinition {
   return {
     name: tool.name, description: tool.description, parameters: tool.input_schema, output: ROBOT_OUTPUT,
     async execute(args, exec) {
       if (!isRecord(args)) throw new TypeError(`${tool.name}(): pass named parameters as one object; signature: ${tool.signature}`)
       if (tool.kind === 'property' && Object.keys(args).length) throw new TypeError(`${tool.name}(): takes no arguments; signature: ${tool.signature}`)
-      const result = tool.kind === 'method' ? await wire.call('robot_call', { method: tool.name, args: [], kwargs: args }, exec.signal)
-        : tool.kind === 'property' ? await wire.call('robot_get', { property: tool.name }, exec.signal)
-          : await wire.call('finish', args, exec.signal)
+      if (exec.signal.aborted) throw exec.signal.reason ?? new Error(`${tool.name}() aborted`)
+      const callController = new AbortController()
+      let wireSettled = false
+      let interruptPromise: Promise<void> | undefined
+      let fallbackTimer: NodeJS.Timeout | undefined
+      const onAbort = (): void => {
+        if (!interruptActive || tool.kind !== 'method') {
+          callController.abort(exec.signal.reason)
+          return
+        }
+        // Physically interrupt the active backend action and let the in-flight
+        // MCP call return the stopped state so motion halts BEFORE this call settles.
+        fallbackTimer = setTimeout(() => callController.abort(exec.signal.reason), INTERRUPT_FALLBACK_TIMEOUT_MS)
+        interruptPromise = (async () => {
+          for (let attempt = 0; attempt <= INTERRUPT_TRANSIT_MAX_RETRIES && !wireSettled; attempt++) {
+            try {
+              const reply = await interruptActive()
+              if (reply.interrupted || wireSettled) break
+            } catch {
+              break
+            }
+            if (!wireSettled && attempt < INTERRUPT_TRANSIT_MAX_RETRIES) {
+              await new Promise<void>(resolve => setTimeout(resolve, INTERRUPT_TRANSIT_RETRY_MS))
+            }
+          }
+          if (!wireSettled && !callController.signal.aborted) {
+            clearTimeout(fallbackTimer)
+            fallbackTimer = setTimeout(() => callController.abort(exec.signal.reason), INTERRUPT_GRACE_AFTER_DRAIN_MS)
+          }
+        })()
+      }
+      exec.signal.addEventListener('abort', onAbort, { once: true })
+      let result: McpCallResult
+      try {
+        result = tool.kind === 'method' ? await wire.call('robot_call', { method: tool.name, args: [], kwargs: args }, callController.signal)
+          : tool.kind === 'property' ? await wire.call('robot_get', { property: tool.name }, callController.signal)
+            : await wire.call('finish', args, callController.signal)
+        wireSettled = true
+      } catch (error) {
+        wireSettled = true
+        if (interruptPromise) await interruptPromise
+        if (exec.signal.aborted) throw exec.signal.reason ?? error
+        throw error
+      } finally {
+        clearTimeout(fallbackTimer)
+        exec.signal.removeEventListener('abort', onAbort)
+      }
+      if (interruptPromise) await interruptPromise
       const response = isRecord(result.structuredContent) ? result.structuredContent : undefined
       const declaration = gate.recordRobot(tool.kind, response)
       if (response === undefined) throw new Error('Robot host returned no structured result')
       rememberActionSnapshot(exec, response)
+      if (exec.signal.aborted) throw exec.signal.reason ?? new Error(`${tool.name}() aborted`)
       if (typeof response.error === 'string') throw new Error(response.error)
       if (tool.kind !== 'finish') return response.value ?? null
       if (declaration) exec.concludeTurn()

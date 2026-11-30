@@ -123,6 +123,7 @@ export class PolicyClock {
 }
 
 interface HostClaim { ok: true; episode_id: string }
+export interface InterruptAction extends HostClaim { interrupted: boolean }
 export interface ProgramBegin extends HostClaim { program: number; executions_used: number; budget_exhausted: boolean }
 export interface ProgramEnd extends HostClaim { program: number; counted: boolean; executions_used: number; images: ProgramImage[]; image_errors: string[] }
 export interface SnapshotOptions {
@@ -151,7 +152,7 @@ export interface HostControlOptions {
   program?: number
   sequence?: number
 }
-export interface HostResponses { claim: HostClaim; program_begin: ProgramBegin; program_end: ProgramEnd; observe_snapshot: ObservationSnapshot }
+export interface HostResponses { claim: HostClaim; program_begin: ProgramBegin; program_end: ProgramEnd; observe_snapshot: ObservationSnapshot; interrupt_action: InterruptAction }
 export type HostOperation = keyof HostResponses
 
 const MAX_SNAPSHOT_IMAGES = 3
@@ -346,6 +347,10 @@ export function validateHostResponse<O extends HostOperation>(ready: RobotReady,
   const fail = (): never => { throw new Error(`PyRUA-Lean host control ${operation} rejected or returned invalid identity`) }
   if (!isRecord(value) || value.ok !== true || value.episode_id !== ready.episode_id) return fail()
   if (operation === 'observe_snapshot') return validateSnapshot(value, request) as HostResponses[O]
+  if (operation === 'interrupt_action') {
+    if (typeof value.interrupted !== 'boolean') return fail()
+    return value as unknown as HostResponses[O]
+  }
   if (operation !== 'claim') {
     if (!Number.isSafeInteger(value.program) || (value.program as number) <= 0
       || !Number.isSafeInteger(value.executions_used) || (value.executions_used as number) < 0
@@ -372,8 +377,10 @@ export async function hostControl<O extends HostOperation>(ready: RobotReady, to
   if ((options.program === undefined) !== (options.sequence === undefined)
     || options.program !== undefined && (!Number.isSafeInteger(options.program) || options.program < 0
       || !Number.isSafeInteger(options.sequence) || options.sequence! <= 0)) throw new Error('Invalid snapshot action identity')
-  // Ending a program drains accepted physical actions; it is not a short observation request.
-  const drainTimeoutMs = operation === 'program_end' ? Math.max(1, Math.min(2_147_483_647, ready.absolute_deadline_ms - Date.now())) : 5_000
+  // Ending a program drains accepted physical actions; interrupting waits for the active backend action to halt.
+  const drainTimeoutMs = operation === 'program_end'
+    ? Math.max(1, Math.min(2_147_483_647, ready.absolute_deadline_ms - Date.now()))
+    : operation === 'interrupt_action' ? 20_000 : 5_000
   const timeoutMs = options.timeoutMs ?? capture?.captureTimeoutMs ?? drainTimeoutMs
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > (capture ? MAX_SNAPSHOT_CAPTURE_TIMEOUT_MS : 2_147_483_647)) throw new Error('Invalid host control timeout')
   const request = `${JSON.stringify({ episode_id: ready.episode_id, token, operation,

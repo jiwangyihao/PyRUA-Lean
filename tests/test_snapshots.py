@@ -1032,3 +1032,44 @@ def test_invalid_private_camera_declaration_does_not_enable_capture(declared, ba
     with pytest.raises(ValueError, match='private backend snapshot cameras'):
         cache.observe(episode_id='fixture', terminal=False)
     assert not cache.enabled and cache._worker is None
+
+
+def test_host_control_interrupt_action_cancels_active_motion_without_closing_episode(backend, tmp_path, monkeypatch):
+    entered, cancelled = threading.Event(), threading.Event()
+    original_execute = backend.execute_tool
+
+    def blocking_execute(name, arguments):
+        if name == 'move_to' and not entered.is_set():
+            entered.set()
+            assert cancelled.wait(5)
+            backend.cancelled = True
+            try:
+                return original_execute(name, arguments)
+            finally:
+                backend.cancelled = False
+        return original_execute(name, arguments)
+
+    def cancel():
+        cancelled.set()
+
+    monkeypatch.setattr(backend, 'execute_tool', blocking_execute)
+    monkeypatch.setattr(backend, 'cancel', cancel)
+    with running_host('v2', backend, tmp_path) as (surface, request, _):
+        begin('v2', request)
+        with ThreadPoolExecutor(1) as pool:
+            action = pool.submit(call, surface, 'move_to', [0.1, 0.1, 0.6])
+            assert entered.wait(2)
+            reply = request('interrupt_action')
+            assert reply['ok'] is True
+            assert reply['interrupted'] is True
+            first = action.result(2)
+        assert 'EpisodeFinished: cancelled' in first.result['error']
+        assert first.result['episode']['terminal'] is False
+        assert first.result['episode']['reason'] is None
+        # Episode remains live and subsequent actions succeed cleanly.
+        second = call(surface, 'move_to', [0.1, 0.1, 0.65])
+        assert 'error' not in second.result
+        assert second.result['episode']['terminal'] is False
+        idle_reply = request('interrupt_action')
+        assert idle_reply['ok'] is True
+        assert idle_reply['interrupted'] is False

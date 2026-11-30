@@ -174,3 +174,41 @@ test('registered tool treats a missing structured result as a transport failure'
   await assert.rejects(robotTool(TOOLS[2], gate, wire).execute({ xyz: [1] }, { signal: new AbortController().signal }), /no structured result/)
   assert.equal(gate.stopReason, 'robot_transport_error')
 })
+
+test('registered method tool physically interrupts active motion and waits for backend halt before throwing abort reason', async () => {
+  const value = interfaceReady()
+  const gate = new EpisodeGate(value)
+  const episode = { id: 'test-episode', terminal: false, reason: null }
+  const timeline = []
+  let resolveWire
+  const wire = {
+    call: async (_name, args, signal) => {
+      assert.equal(signal.aborted, false)
+      timeline.push(`wire-start:${args.kwargs.xyz[0]}`)
+      if (args.kwargs.xyz[0] === 1) {
+        return await new Promise(resolve => { resolveWire = resolve })
+      }
+      return { structuredContent: { value: { reached: true }, episode } }
+    },
+  }
+  const interruptActive = async () => {
+    timeline.push('interrupt-called')
+    await new Promise(resolve => setTimeout(resolve, 25))
+    timeline.push('backend-halted')
+    resolveWire({ structuredContent: { error: 'EpisodeFinished: cancelled', episode } })
+    return { ok: true, episode_id: 'test-episode', interrupted: true }
+  }
+  const tool = robotTool(TOOLS[2], gate, wire, interruptActive)
+  const controller = new AbortController()
+  const stopError = Object.assign(new Error('System 1 stop: grasp_or_object_lost'), { name: 'System1StopError' })
+  const pending = tool.execute({ xyz: [1, 2, 3] }, { signal: controller.signal, token: Symbol('t1') })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  controller.abort(stopError)
+  await assert.rejects(pending, err => err === stopError)
+  timeline.push('tool-rejected')
+  assert.deepEqual(timeline, ['wire-start:1', 'interrupt-called', 'backend-halted', 'tool-rejected'])
+  assert.equal(gate.stopReason, null)
+  assert.equal(gate.embodied.terminal, false)
+  // Episode stays open; next motion executes cleanly.
+  assert.deepEqual(await tool.execute({ xyz: [2, 3, 4] }, { signal: new AbortController().signal, token: Symbol('t2') }), { reached: true })
+})

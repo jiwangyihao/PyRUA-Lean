@@ -267,6 +267,28 @@ class SdkPtcSurface:
         with self._condition:
             self._closing = True
 
+    def interrupt_active(self, *, timeout_s: float = 15.0) -> dict[str, Any]:
+        """Interrupt an in-flight backend tool call without closing the episode."""
+        cancel = getattr(self.robo._backend, 'cancel', None)
+        deadline = time.monotonic() + timeout_s
+        cancelled = False
+        while True:
+            with self._condition:
+                active = self._active > 0
+            if not active:
+                return dict(ok=True, episode_id=self.episode_id, interrupted=cancelled)
+            if callable(cancel):
+                cancel()
+                cancelled = True
+            with self._condition:
+                if self._active == 0:
+                    return dict(ok=True, episode_id=self.episode_id, interrupted=cancelled)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return dict(ok=False, episode_id=self.episode_id, interrupted=cancelled,
+                                error='Timed out waiting for active robot tool to interrupt')
+                self._condition.wait(timeout=min(0.05, remaining))
+
     def drain(self, *, cancel: Callable[[], Any] | None = None,
               timeout_s: float | None = None) -> None:
         self.stop_admission()
@@ -355,6 +377,8 @@ class HostControlServer:
             return self.surface.program_begin()
         if operation == 'program_end':
             return self.surface.program_end()
+        if operation == 'interrupt_action':
+            return self.surface.interrupt_active()
         if operation == 'observe_snapshot':
             return snapshot_request(self.surface, request)
         return {'ok': False}

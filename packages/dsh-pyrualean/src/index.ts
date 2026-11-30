@@ -393,8 +393,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         // Interface v3: the host endpoint is a private transport; only bare-named tools are registered.
         const opened = await RobotWire.connect(ready.mcp_url, ready.absolute_deadline_ms, robotToken)
         robotWire = opened
+        const interruptActive = ready.mode === 'ptc' && controlToken
+          ? () => hostControl(ready, controlToken, 'interrupt_action')
+          : undefined
         const definitions = iface === 'native' ? directTools(scope, ready, opened)
-          : interfaceTools(ready).map(tool => robotTool(tool, gate, opened))
+          : interfaceTools(ready).map(tool => robotTool(tool, gate, opened, interruptActive))
         for (const definition of definitions) scope.tools.register(definition)
         closeTransport = async () => { robotWireClosed = true; await opened.close() }
       }
