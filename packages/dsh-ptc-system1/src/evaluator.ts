@@ -251,7 +251,7 @@ export class SubagentForkSystem1Evaluator implements System1Evaluator {
       agent: input.agent, runId: input.runId, purpose: 'system1-admission', prompt,
       images: input.actualPostState.images, schema: SYSTEM1_ADMISSION_SCHEMA,
       context: { config: this.config, history: input.recentJudgments ?? this.history(input.agent.id), sourceInput: input },
-      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.admission?.evaluateTimeoutMs ?? 12_000)]),
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(this.config.admission?.evaluateTimeoutMs ?? 25_000)]),
       options: this.config, pricing: this.config.pricing,
     })
     return normalizeAdmissionVerdict(raw, this.name, performance.now() - started)

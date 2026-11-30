@@ -455,7 +455,7 @@ export class System1AdmissionCoordinator {
       }
       const evaluator = this.service.getEvaluator()
       if (!evaluator.evaluateAdmission) return reject('Configured System 1 evaluator does not implement admission')
-      const scope = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 12_000))
+      const scope = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 25_000))
       let verdict: System1AdmissionVerdict
       try {
         verdict = await withAbort(evaluator.evaluateAdmission({ candidateCode: candidate.candidateCode,
@@ -467,6 +467,7 @@ export class System1AdmissionCoordinator {
       if (!verdictValid(verdict)) throw new Error('Invalid or non-model admission verdict')
       return { candidate, observation, verdict }
     } catch (error) {
+      if (pending.externalCancelReason) return reject(pending.externalCancelReason)
       return reject(`Admission fallback: ${reasonText(error)}`)
     }
   }
@@ -567,7 +568,7 @@ export class System1AdmissionCoordinator {
       }
       const evaluator = this.service.getEvaluator()
       if (!evaluator.evaluateAdmission) return auditReject('Configured System 1 evaluator does not implement admission')
-      const evalScope = deadlineScope(signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 12_000))
+      const evalScope = deadlineScope(signal, remainingTimeout(host, this.service.config.admission?.evaluateTimeoutMs ?? 25_000))
       let verdict: System1AdmissionVerdict
       try {
         verdict = await withAbort(evaluator.evaluateAdmission({

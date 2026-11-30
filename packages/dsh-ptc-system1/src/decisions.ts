@@ -170,7 +170,7 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
 
   private async judge(input: System1EvaluateInput | System1AdmissionInput, admission: boolean): Promise<System1RawDecision> {
     const signal = AbortSignal.any([input.signal, AbortSignal.timeout(admission
-      ? this.config.admission?.evaluateTimeoutMs ?? 12_000 : this.config.evaluateTimeoutMs ?? 60_000)])
+      ? this.config.admission?.evaluateTimeoutMs ?? 25_000 : this.config.evaluateTimeoutMs ?? 60_000)])
     const purpose = admission ? 'system1-admission' : 'system1-monitor'
     const questions = admission ? ADMISSION_QUESTIONS : MONITOR_QUESTIONS
     const inferenceId = `s1-inference-${randomUUID()}`

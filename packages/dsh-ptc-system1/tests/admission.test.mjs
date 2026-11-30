@@ -2100,3 +2100,37 @@ test('wrapExecutor attaches static ptc-system1:execution prompt section once wit
     service.disposeAdmissions()
   }
 })
+
+test('admission Config defaults evaluateTimeoutMs to 25_000 and decide() surfaces externalCancelReason on mid-flight monitor stop', async () => {
+  const { Config } = await import('../lib/index.js')
+  const parsed = Config({ admission: {} })
+  assert.equal(parsed.admission.evaluateTimeoutMs, 25_000)
+
+  const admissionStarted = Promise.withResolvers()
+  const f = await fixture({
+    admission: { evaluateTimeoutMs: 5000, candidateWaitMs: 500 },
+    async infer(request) {
+      if (request.purpose === 'system1-prewrite') return candidate
+      if (request.purpose === 'system1-admission') {
+        admissionStarted.resolve()
+        await new Promise((_resolve, reject) => {
+          if (request.signal?.aborted) reject(request.signal.reason)
+          else request.signal?.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        })
+      }
+      return { stop: false, reason: 'ok' }
+    },
+  })
+  try {
+    const work = f.execute()
+    await admissionStarted.promise
+    f.service.cancelAdmission(f.agent.id, 'fault_category=collision_or_stuck; must_stop=0.97; stop=true')
+    await work
+    const adm = f.events('plugin:dsh-ptc-system1/admission').at(-1)
+    assert.equal(adm.data.verdict.admit, false)
+    assert.match(adm.data.verdict.reason, /fault_category=collision_or_stuck; must_stop=0\.97/)
+    assert.doesNotMatch(adm.data.verdict.reason, /Admission fallback: Error/)
+  } finally {
+    await f.dispose()
+  }
+})
