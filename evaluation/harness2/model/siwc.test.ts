@@ -7,7 +7,7 @@ import { getBundledModels } from '@oh-my-pi/pi-catalog/models'
 import { createChatAttempt } from './chat-transport'
 import { cleanChatErrors, GatewayError, gatewayError, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import type { SiwcTransport } from './siwc'
-import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, prepareSiwcWire, recordSiwcFailure, siwcEvidence, siwcModel,
+import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, prepareSiwcWire, recordSiwcFailure, resolveSiwcCacheSession, siwcEvidence, siwcModel,
   SIWC_BASE_URL, SIWC_MODEL, SIWC_POLICY, SIWC_PROVIDER, SIWC_RESPONSES_URL } from './siwc'
 
 // All credentials, transports and SSE below are offline fixtures. No discovery,
@@ -708,4 +708,46 @@ test('high-effort isomorphic system1-prewrite with tools shares main prompt_cach
       { effort: 'high', cacheKey: expectedKey, tools: 1, hasConfigUpdate: false, sessionHeader: expectedKey },
     ])
   } finally { router.close() }
+})
+
+test('high-effort isomorphic code-evolution forks share parent episode prompt_cache_key while keeping child x-dsh-session-id attribution', () => {
+  const roots = new Map<string, string>()
+  const gw = 'gw-session-iso'
+  const mainHeaders = new Headers({
+    'x-dsh-session-id': 'pyrualean-parent-0001',
+    'x-pyrua-episode': 'ep-iso-1',
+    'x-pyrua-request-id': 'req-1',
+  })
+  const child1Headers = new Headers({
+    'x-dsh-session-id': 'code-evo-implementer-11111111-1111-4111-8111-111111111111',
+    'x-pyrua-episode': 'ep-iso-1',
+    'x-pyrua-request-id': 'req-2',
+  })
+  const child2Headers = new Headers({
+    'x-dsh-session-id': 'code-evo-improver-22222222-2222-4222-9222-222222222222',
+    'x-pyrua-episode': 'ep-iso-1',
+    'x-pyrua-request-id': 'req-3',
+  })
+  const mainBody: Record<string, any> = { reasoning_effort: 'high' }
+  const child1Body: Record<string, any> = { reasoning_effort: 'high' }
+  const child2Body: Record<string, any> = { reasoning_effort: 'high' }
+  const childLowBody: Record<string, any> = { reasoning_effort: 'low' }
+
+  const mainScope = resolveSiwcCacheSession(gw, mainHeaders, mainBody, roots)
+  const child1Scope = resolveSiwcCacheSession(gw, child1Headers, child1Body, roots)
+  const child2Scope = resolveSiwcCacheSession(gw, child2Headers, child2Body, roots)
+  const childLowScope = resolveSiwcCacheSession(gw, child1Headers, childLowBody, roots)
+
+  assert.equal(child1Scope, mainScope)
+  assert.equal(child2Scope, mainScope)
+  assert.notEqual(childLowScope, mainScope)
+
+  prepareSiwcChat(mainBody, mainScope, mainHeaders, true)
+  prepareSiwcChat(child1Body, child1Scope, child1Headers, true)
+  prepareSiwcChat(child2Body, child2Scope, child2Headers, true)
+  prepareSiwcChat(childLowBody, childLowScope, child1Headers, true)
+
+  assert.equal(child1Body.prompt_cache_key, mainBody.prompt_cache_key)
+  assert.equal(child2Body.prompt_cache_key, mainBody.prompt_cache_key)
+  assert.notEqual(childLowBody.prompt_cache_key, mainBody.prompt_cache_key)
 })

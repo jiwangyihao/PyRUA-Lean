@@ -309,7 +309,7 @@ test('subagent implementer and improver prompts encourage rule-based error handl
   })
 
   for (const prompt of [implementPrompt, improvePrompt]) {
-    assert.match(prompt, /30–90 lines/)
+    assert.match(prompt, /20–45 lines/)
     assert.match(prompt, /bloated class hierarchies/)
     assert.match(prompt, /unrequested duplicate \*WithOptions/)
     assert.match(prompt, /rule-based runtime error handling and parameterization/)

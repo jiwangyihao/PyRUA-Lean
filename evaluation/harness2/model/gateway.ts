@@ -14,7 +14,7 @@ import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
 import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
-import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
+import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, resolveSiwcCacheSession, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
 async function main() {
 const options = gatewayOptions(process.argv.slice(2), process.env)
@@ -84,6 +84,7 @@ const billing = {
   note: 'Catalog-equivalent token price is not a subscription invoice or an incremental API charge.',
 }
 const active = new Set<AbortController>()
+const episodeRootSessions = new Map<string, string>()
 
 const server = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 255, maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
@@ -108,8 +109,10 @@ const server = Bun.serve({
     if (body?.model !== selector || !Array.isArray(body.messages)) return gatewayError(new GatewayError(400, 'invalid_chat_request'))
     let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
     if (useSiwc) {
-      try { effort = prepareSiwcChat(body, `${gatewaySessionId}:${safeId(request.headers.get('x-dsh-session-id')) ?? gatewaySessionId}`,
-        request.headers, options.codeEvolutionLow) }
+      try {
+        const cacheSession = resolveSiwcCacheSession(gatewaySessionId, request.headers, body, episodeRootSessions)
+        effort = prepareSiwcChat(body, cacheSession, request.headers, options.codeEvolutionLow)
+      }
       catch (error) { return gatewayError(error) }
     }
     const id = randomUUID()

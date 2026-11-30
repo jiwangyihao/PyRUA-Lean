@@ -70,6 +70,32 @@ const forbiddenFields = [
 ]
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
 
+export const NATIVE_CODE_EVO_SESSION_RE = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/**
+ * Resolve the gateway KV-cache session scope for SIWC chat requests.
+ * High-effort isomorphic code-evolution forks share their episode's root Main Agent
+ * session cache key (while preserving their own x-dsh-session-id attribution header);
+ * low-effort forks stay isolated in their own cache namespace.
+ */
+export function resolveSiwcCacheSession(
+  gatewaySessionId: string,
+  headers: Headers,
+  body: Record<string, any>,
+  episodeRootSessions: Map<string, string>,
+): string {
+  const reqSession = safeId(headers.get('x-dsh-session-id'))
+  const episodeId = safeId(headers.get('x-pyrua-episode'))
+  const isCodeEvoChild = !!reqSession && NATIVE_CODE_EVO_SESSION_RE.test(reqSession)
+  if (episodeId && reqSession && !isCodeEvoChild && !episodeRootSessions.has(episodeId)) {
+    episodeRootSessions.set(episodeId, reqSession)
+  }
+  const sharedRootSession = isCodeEvoChild && episodeId && body.reasoning_effort !== 'low'
+    ? episodeRootSessions.get(episodeId)
+    : undefined
+  return `${gatewaySessionId}:${sharedRootSession ?? reqSession ?? gatewaySessionId}`
+}
+
 export function prepareSiwcChat(body: Record<string, any>, session: string, headers: Headers, codeEvolutionLow: boolean): SiwcReasoningEffort {
   const sessionId = headers.get('x-dsh-session-id') ?? ''
   const role = headers.get('x-pyrua-role')
@@ -80,7 +106,7 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
     // Native fork.ts supplies implementer/improver UUIDv4 identity; read-only tool-free
     // system1-prewrite requests are also eligible for low effort when low-effort mode is enabled.
     // Prompt/body role claims never qualify; an explicit conflicting purpose fails closed.
-    const native = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(sessionId)
+    const native = NATIVE_CODE_EVO_SESSION_RE.exec(sessionId)
     const isAttributedEvolution = !!native && (role === null || role === native[1])
     if (!codeEvolutionLow || body.reasoning_effort !== 'low' || (!isAttributedEvolution && !isAttributedPrewrite)
         || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {

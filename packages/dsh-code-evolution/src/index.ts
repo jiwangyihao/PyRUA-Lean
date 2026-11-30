@@ -15,7 +15,7 @@ import { StreamingCodeEvolutionSession } from './stream.js'
 import { EvolutionExecution } from './execution.js'
 import { createGovernanceService, GovernanceForkDispatcher } from './governance.js'
 import { repositoryTools } from './repository-tools.js'
-import { ownsReadOnlyFork } from './fork.js'
+import { clearMainRequestTemplate, isIsomorphicReadOnlyFork, ownsReadOnlyFork, recordMainRequestTemplate } from './fork.js'
 import { DEFAULT_LAYERS } from './types.js'
 import type {
   CodeEvolutionConfig,
@@ -154,6 +154,21 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
   const toolDisposers = service.repositoryTools().map(tool=>ctx.tools.register(tool))
 
   const scopeDisposers = new Map<string, () => void>()
+  const offTemplateCapture = typeof ctx.on === 'function' ? (() => {
+    try {
+      return ctx.on('llm/stream', (request, next) => {
+        if (request.purpose === undefined && request.sessionId) {
+          const sid = String(request.sessionId)
+          if (!ownsReadOnlyFork(ctx, sid)) {
+            recordMainRequestTemplate(ctx, sid, request)
+          }
+        }
+        return next()
+      })
+    } catch {
+      return undefined
+    }
+  })() : undefined
   const isRootAgent = (agent: unknown): boolean => {
     const candidate = agent as { session?: { header?: unknown } }
     if (candidate?.session?.header !== undefined) return delegationDepthOf(agent as never) === 0
@@ -161,17 +176,24 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
   }
   ctx.on('agent/created', async ({ agent }) => {
     if (service.ownsChild(agent.id)) {
-      await agent.ctx.inject(['tools'],scope=>{
-        scope.tools.restrict({allow:[]})
-        scope.tools.setExecutor(new NativeToolExecutor(scope,()=>1))
-        scope.tools.guard(exec=>exec.name === 'structured_output' && exec.parent===undefined ? undefined : 'Compiler forks may only submit structured output')
-      })
+      if (isIsomorphicReadOnlyFork(ctx, agent.id)) {
+        await agent.ctx.inject(['tools'], scope => {
+          scope.tools.guard(() => 'Read-only compiler fork: tool execution is disabled. Do NOT call any tools; reply with ONLY a raw JSON object matching {"source":"...","summary":"..."} as plain text.')
+        })
+      } else {
+        await agent.ctx.inject(['tools'],scope=>{
+          scope.tools.restrict({allow:[]})
+          scope.tools.setExecutor(new NativeToolExecutor(scope,()=>1))
+          scope.tools.guard(exec=>exec.name === 'structured_output' && exec.parent===undefined ? undefined : 'Compiler forks may only submit structured output')
+        })
+      }
     } else if (isRootAgent(agent) && !scopeDisposers.has(agent.id)) {
       scopeDisposers.set(agent.id,service.attachScope(agent.ctx))
     }
     return undefined
   })
   ctx.on('agent/disposed', ({ agent }) => {
+    clearMainRequestTemplate(ctx, String(agent.session?.id ?? agent.id))
     const dispose = scopeDisposers.get(agent.id)
     if (dispose) {
       scopeDisposers.delete(agent.id)
@@ -179,6 +201,8 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
     }
   })
   ctx.effect(() => () => {
+    offTemplateCapture?.()
+    clearMainRequestTemplate(ctx)
     for (const dispose of scopeDisposers.values()) dispose()
     scopeDisposers.clear()
     for (const dispose of toolDisposers) dispose()

@@ -11,12 +11,114 @@ import { COMPILER_FORK_IMAGE_STUB, unfinishedTurnContext } from './fork-context.
 
 export { COMPILER_FORK_IMAGE_STUB } from './fork-context.js'
 
+export interface MainRequestTemplate {
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: GenerateOptions['reasoningEffort']
+  readonly system?: GenerateOptions['system']
+  readonly tools?: readonly NonNullable<GenerateOptions['tools']>[number][]
+  readonly toolHistory?: GenerateOptions['toolHistory']
+  readonly messages: readonly RequestMessage[]
+}
+
 // Agent/created runs during startActivation. Only a child reserved by THIS
-// plugin instance may enter the robot host; the child gets native structured
-// output, never the root PTC executor or any robot/filesystem tool.
+// plugin instance may enter the robot host; read-only forks never execute any
+// robot or filesystem tool.
 const reserved = new WeakMap<Context, Set<string>>()
-const strippedForkRequests = new WeakSet<object>()
+const isomorphicReserved = new WeakMap<Context, Set<string>>()
+const mainTemplates = new WeakMap<Context, Map<string, MainRequestTemplate>>()
+const rewrittenForkRequests = new WeakSet<object>()
 export const ownsReadOnlyFork = (ctx: Context, sessionId: string) => reserved.get(ctx)?.has(sessionId) === true
+export const isIsomorphicReadOnlyFork = (ctx: Context, sessionId: string) => isomorphicReserved.get(ctx)?.has(sessionId) === true
+
+export function recordMainRequestTemplate(ctx: Context, sessionId: string, request: GenerateOptions): void {
+  if (!sessionId || !Array.isArray(request.messages) || request.messages.length === 0) return
+  if (!Array.isArray(request.tools) || request.tools.length === 0) return
+  const store = mainTemplates.get(ctx) ?? new Map<string, MainRequestTemplate>()
+  mainTemplates.set(ctx, store)
+  store.set(sessionId, {
+    ...(request.provider !== undefined ? { provider: request.provider } : {}),
+    ...(request.model !== undefined ? { model: request.model } : {}),
+    ...(request.reasoningEffort !== undefined ? { reasoningEffort: request.reasoningEffort } : {}),
+    ...(request.system !== undefined ? { system: request.system } : {}),
+    tools: [...request.tools],
+    ...(request.toolHistory !== undefined ? { toolHistory: request.toolHistory } : {}),
+    messages: [...request.messages],
+  })
+}
+
+export function getMainRequestTemplate(ctx: Context, sessionId: string): MainRequestTemplate | undefined {
+  return mainTemplates.get(ctx)?.get(sessionId)
+}
+
+export function clearMainRequestTemplate(ctx: Context, sessionId?: string): void {
+  if (sessionId === undefined) mainTemplates.delete(ctx)
+  else mainTemplates.get(ctx)?.delete(sessionId)
+}
+
+function extractBalancedJsonObject(text: string): string | undefined {
+  let start = -1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--
+        if (depth === 0 && start >= 0) return text.slice(start, i + 1)
+      }
+    }
+  }
+  return undefined
+}
+
+/** Parse and schema-validate a plain-text JSON response returned by an isomorphic read-only compiler fork. */
+export function parseStructuredTextOutput(output: readonly ContentBlock[] | undefined, schema: ObjectJsonSchema): unknown {
+  const rawText = (output ?? [])
+    .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+    .map(block => block.text)
+    .join('')
+    .trim()
+  if (!rawText) throw new Error('Isomorphic compiler fork returned empty output')
+  const candidates: string[] = [rawText]
+  const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(rawText)
+  if (fenced?.[1]) candidates.push(fenced[1].trim())
+  const balanced = extractBalancedJsonObject(rawText)
+  if (balanced && !candidates.includes(balanced)) candidates.push(balanced)
+  let parsed: unknown
+  let ok = false
+  for (const candidate of candidates) {
+    try {
+      parsed = JSON.parse(candidate)
+      ok = true
+      break
+    } catch {
+      /* Try next bounded candidate. */
+    }
+  }
+  if (!ok || validateJsonSchemaValue(schema, parsed).length) {
+    throw new Error('Invalid isomorphic compiler fork JSON output')
+  }
+  return parsed
+}
 
 function isImageLikeBlock(block: unknown): boolean {
   if (!block || typeof block !== 'object') return false
@@ -80,6 +182,24 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
     ...(config.subagentModel ? {model:config.subagentModel} : {}),
     ...(reasoningEffort ? {reasoningEffort} : {}),
   }
+  const route = work.agent.model?.current?.() ?? work.agent.options
+  const parentTemplate = work.role !== 'governance'
+    ? getMainRequestTemplate(ctx, String(work.agent.session.id))
+    : undefined
+  const sameRoute = Boolean(
+    parentTemplate
+    && (!config.subagentProvider || config.subagentProvider === parentTemplate.provider)
+    && (!config.subagentModel || config.subagentModel === parentTemplate.model)
+    && (!reasoningEffort || reasoningEffort === (parentTemplate.reasoningEffort ?? route?.reasoningEffort)),
+  )
+  const useIsomorphic = Boolean(parentTemplate && sameRoute)
+  const isoIds = isomorphicReserved.get(ctx) ?? new Set<string>()
+  if (useIsomorphic) {
+    isomorphicReserved.set(ctx, isoIds)
+    isoIds.add(childId)
+  }
+
+  let initialChildPrefixLen: number | undefined
   let offLlmStream: (() => void) | undefined
   if (typeof ctx.on === 'function') {
     try {
@@ -88,21 +208,39 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
         request: GenerateOptions,
         next: () => AsyncIterable<StreamChunk>,
       ) {
-        if (String(request.sessionId) !== String(childId) || strippedForkRequests.has(request) || !Array.isArray(request.messages)) {
+        if (String(request.sessionId) !== String(childId) || rewrittenForkRequests.has(request) || !Array.isArray(request.messages)) {
           return next()
         }
-        const stripped = stripForkMessageImages(request.messages)
-        if (stripped === request.messages) return next()
+        let nextRequest: GenerateOptions | undefined
+        if (useIsomorphic && parentTemplate) {
+          if (initialChildPrefixLen === undefined) {
+            initialChildPrefixLen = Math.max(0, request.messages.length - 1)
+          }
+          const childSuffix = request.messages.slice(initialChildPrefixLen)
+          const mergedMessages = [...parentTemplate.messages, ...childSuffix]
+          nextRequest = {
+            ...request,
+            ...(parentTemplate.system !== undefined ? { system: parentTemplate.system } : {}),
+            ...(parentTemplate.tools !== undefined ? { tools: [...parentTemplate.tools] } : {}),
+            ...(parentTemplate.toolHistory !== undefined ? { toolHistory: parentTemplate.toolHistory } : {}),
+            messages: mergedMessages,
+          }
+        } else {
+          const stripped = stripForkMessageImages(request.messages)
+          if (stripped !== request.messages) {
+            nextRequest = { ...request, messages: stripped }
+          }
+        }
+        if (!nextRequest) return next()
         const llm = (this && typeof this.stream === 'function' ? this : ctx.get?.('llm' as never)) as
           { stream?: (options: GenerateOptions) => AsyncIterable<StreamChunk> } | undefined
         if (typeof llm?.stream === 'function') {
-          const nextRequest: GenerateOptions = { ...request, messages: stripped }
           if (isAgentLoopRequest(request)) markAgentLoopRequest(nextRequest)
-          strippedForkRequests.add(nextRequest)
+          rewrittenForkRequests.add(nextRequest)
           return llm.stream(nextRequest)
         }
         if (!Object.isFrozen(request)) {
-          ;(request as { messages: RequestMessage[] }).messages = stripped
+          Object.assign(request, nextRequest)
         }
         return next()
       }, { prepend: true })
@@ -111,13 +249,24 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
     }
   }
   try {
-    const promptBlocks: ContentBlock[] = [
-      { type: 'text', text: work.prompt },
-      ...(work.role === 'governance' ? [] : unfinishedTurnContext(work.agent.session, { stripImages: true })),
-    ]
+    const promptBlocks: ContentBlock[] = useIsomorphic
+      ? [{
+          type: 'text',
+          text: [
+            'READ-ONLY CODE EVOLUTION COMPILER FORK (DO NOT CALL ANY TOOLS — DO NOT CALL run_code, finish, or repository tools):',
+            'You share the exact Main Agent context above for KV-cache efficiency, but tool execution is disabled in this read-only fork.',
+            `Reply with ONLY a single raw JSON object as plain assistant text matching this schema (no markdown fences, no commentary outside JSON): ${JSON.stringify(work.schema)}`,
+            work.prompt,
+          ].join('\n\n'),
+        }]
+      : [
+          { type: 'text', text: work.prompt },
+          ...(work.role === 'governance' ? [] : unfinishedTurnContext(work.agent.session, { stripImages: true })),
+        ]
     const activation = await untilAbort(ctx.subagents.startActivation({
       provider:'fork', label:work.label, childId, delivery:'caller', signal:work.signal,
-      request:{parent:work.agent, prompt:promptBlocks, maxDepth:1, outputSchema:work.schema,
+      request:{parent:work.agent, prompt:promptBlocks, maxDepth:1,
+        ...(!useIsomorphic ? { outputSchema: work.schema } : {}),
         ...(Object.keys(agentOptions).length ? {agentOptions} : {})},
     }), work.signal, late => late.dispose())
     let disposal: Promise<void> | undefined
@@ -128,6 +277,13 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
       if (work.signal.aborted) onAbort()
       const result = await untilAbort(activation.result, work.signal)
       work.signal.throwIfAborted()
+      if (useIsomorphic) {
+        if (result.stopReason !== 'completed') throw new Error(`Code evolution ${work.role} failed: ${result.stopReason} ${result.diagnostic ?? ''}`)
+        if (result.structured !== undefined && !validateJsonSchemaValue(work.schema, result.structured).length) {
+          return result.structured
+        }
+        return parseStructuredTextOutput(result.output, work.schema)
+      }
       if (result.stopReason !== 'completed' || result.structured === undefined) throw new Error(`Code evolution ${work.role} failed: ${result.stopReason} ${result.diagnostic ?? ''}`)
       if (validateJsonSchemaValue(work.schema, result.structured).length) throw new Error(`Invalid ${work.role} structured output`)
       return result.structured
@@ -137,6 +293,7 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
     }
   } finally {
     offLlmStream?.()
+    isoIds.delete(childId)
     ids.delete(childId)
   }
 }

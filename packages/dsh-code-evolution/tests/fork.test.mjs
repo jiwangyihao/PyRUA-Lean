@@ -13,8 +13,12 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import {
+  clearMainRequestTemplate,
   COMPILER_FORK_IMAGE_STUB,
+  isIsomorphicReadOnlyFork,
   ownsReadOnlyFork,
+  parseStructuredTextOutput,
+  recordMainRequestTemplate,
   runReadOnlyFork,
   stripForkContentImages,
   stripForkMessageImages,
@@ -278,4 +282,122 @@ test('runReadOnlyFork strips historical and unfinished-turn images on real LlmRu
     schema: MODULE_EDIT_SCHEMA,
   })
   assert.deepEqual(activations[1].request.agentOptions, { reasoningEffort: 'low' })
+})
+
+test('runReadOnlyFork uses truly isomorphic parent system, tools, and untouched image messages when a MainRequestTemplate is recorded', async t => {
+  const ctx = new Context()
+  const llmFiber = await ctx.plugin(LlmRuntime)
+  t.after(() => {
+    clearMainRequestTemplate(ctx)
+    return llmFiber.dispose()
+  })
+
+  const adapterRequests = []
+  class RecordingAdapter extends LlmAdapter {
+    async resolveModel(provider, model) {
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+      }
+    }
+    async *stream(request) {
+      adapterRequests.push(request)
+      yield { type: 'text-delta', index: 0, text: '{"source":"export async function h() { return 42 }","summary":"implemented h"}' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  const disposeAdapter = ctx.llm.registerAdapter(['main-provider'], new RecordingAdapter())
+  t.after(disposeAdapter)
+
+  const parentSession = Session.create(SessionId('pyrualean-iso-parent'))
+  const parentTools = [
+    { name: 'run_code', description: 'Execute PTC', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
+  ]
+  const parentMessages = [
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'Turn 1 visual task context.' },
+        { type: 'image', attachment: imgRef('turn1-cam') },
+      ],
+    }),
+  ]
+  const mainRequest = {
+    provider: 'main-provider',
+    model: 'main-model',
+    reasoningEffort: 'high',
+    system: 'EXACT_MAIN_SYSTEM_PROMPT',
+    tools: parentTools,
+    messages: parentMessages,
+    sessionId: parentSession.id,
+  }
+  recordMainRequestTemplate(ctx, String(parentSession.id), mainRequest)
+
+  const parentAgent = {
+    id: parentSession.id,
+    session: parentSession,
+    ctx,
+    options: { provider: 'main-provider', model: 'main-model', reasoningEffort: 'high' },
+    model: { current: () => ({ provider: 'main-provider', model: 'main-model', reasoningEffort: 'high' }) },
+  }
+
+  let activationSpec
+  let isoFlagDuringActivation = false
+  ctx.provide('subagents', {
+    async startActivation(spec) {
+      activationSpec = spec
+      isoFlagDuringActivation = isIsomorphicReadOnlyFork(ctx, spec.childId)
+      const prepared = await ctx.llm.prepareCall({ provider: 'main-provider', model: 'main-model', reasoningEffort: 'high' }, spec.signal)
+      const childReq = markAgentLoopRequest(Object.freeze({
+        ...prepared.config,
+        system: 'DIFFERENT_CHILD_SYSTEM',
+        tools: [],
+        messages: [createUserMessage({ source: { kind: 'user' }, content: spec.request.prompt })],
+        sessionId: spec.childId,
+        signal: spec.signal,
+      }))
+      let text = ''
+      for await (const chunk of prepared.stream(childReq)) {
+        if (chunk.type === 'text-delta') text += chunk.text
+      }
+      return {
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text }],
+        }),
+        async dispose() {},
+      }
+    },
+  })
+
+  const out = await runReadOnlyFork(ctx, {}, {
+    agent: parentAgent,
+    signal: new AbortController().signal,
+    role: 'implementer',
+    label: 'implement: skills/h.h',
+    prompt: 'Implement function h.',
+    schema: MODULE_EDIT_SCHEMA,
+  })
+  assert.equal(out.summary, 'implemented h')
+  assert.equal(out.source, 'export async function h() { return 42 }')
+  assert.equal(isoFlagDuringActivation, true)
+  assert.equal(isIsomorphicReadOnlyFork(ctx, activationSpec.childId), false)
+  assert.equal(activationSpec.request.outputSchema, undefined, 'isomorphic fork must omit outputSchema so structured_output tool is not injected')
+
+  assert.equal(adapterRequests.length, 1)
+  const sent = adapterRequests[0]
+  assert.equal(sent.sessionId, activationSpec.childId, 'child sessionId attribution must remain intact for auditing')
+  assert.equal(sent.system, 'EXACT_MAIN_SYSTEM_PROMPT', 'must preserve exact Main Agent system prompt')
+  assert.deepEqual(sent.tools, parentTools, 'must preserve exact Main Agent tools array')
+  assert.equal(sent.messages.length, 2, 'must preserve exact parent messages prefix plus single trailing child prompt')
+  assert.deepEqual(sent.messages[0], parentMessages[0], 'must keep parent image message untouched for KV-cache sharing')
+
+  // Verify fenced JSON parsing fallback as well.
+  const fenced = parseStructuredTextOutput(
+    [{ type: 'text', text: '```json\n{"source":"export const x = 1","summary":"set x"}\n```' }],
+    MODULE_EDIT_SCHEMA,
+  )
+  assert.equal(fenced.source, 'export const x = 1')
 })
