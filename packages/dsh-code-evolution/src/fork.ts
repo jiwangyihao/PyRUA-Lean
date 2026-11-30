@@ -220,6 +220,16 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
     isoIds.add(childId)
   }
 
+  const ISOMORPHIC_PROMPT_HEADER = `READ-ONLY CODE EVOLUTION COMPILER FORK (CALL ONLY \`${SUBMIT_MODULE_CODE_TOOL}\` — DO NOT CALL \`run_code\`, \`finish\`, OR REPOSITORY TOOLS):`
+  const isomorphicPromptText = useIsomorphic
+    ? [
+        ISOMORPHIC_PROMPT_HEADER,
+        'You share the exact Main Agent context above for KV-cache efficiency. Hardware and repository execution tools are disabled in this read-only fork.',
+        `Submit your completed module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once using:\nSUMMARY: <one-sentence summary>\n---SOURCE---\n<complete raw unescaped module source code (no markdown fences; in TypeScript, always prefix every requested top-level function with \`export\`)>`,
+        work.prompt,
+      ].join('\n\n')
+    : undefined
+
   let initialChildPrefixLen: number | undefined
   let offLlmStream: (() => void) | undefined
   if (typeof ctx.on === 'function') {
@@ -235,7 +245,19 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
         let nextRequest: GenerateOptions | undefined
         if (useIsomorphic && parentTemplate) {
           if (initialChildPrefixLen === undefined) {
-            initialChildPrefixLen = Math.max(0, request.messages.length - 1)
+            let promptIndex = -1
+            for (let i = request.messages.length - 1; i >= 0; i--) {
+              const message = request.messages[i]
+              if (message?.role !== 'user' || !Array.isArray(message.content)) continue
+              if (message.content.some(block =>
+                block.type === 'text'
+                && (block.text === isomorphicPromptText || block.text.startsWith(ISOMORPHIC_PROMPT_HEADER)),
+              )) {
+                promptIndex = i
+                break
+              }
+            }
+            initialChildPrefixLen = promptIndex >= 0 ? promptIndex : Math.max(0, request.messages.length - 1)
           }
           const childSuffix = request.messages.slice(initialChildPrefixLen)
           const mergedMessages = [...parentTemplate.messages, ...childSuffix]
@@ -271,15 +293,7 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
   }
   try {
     const promptBlocks: ContentBlock[] = useIsomorphic
-      ? [{
-          type: 'text',
-          text: [
-            `READ-ONLY CODE EVOLUTION COMPILER FORK (CALL ONLY \`${SUBMIT_MODULE_CODE_TOOL}\` — DO NOT CALL \`run_code\`, \`finish\`, OR REPOSITORY TOOLS):`,
-            'You share the exact Main Agent context above for KV-cache efficiency. Hardware and repository execution tools are disabled in this read-only fork.',
-            `Submit your completed module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once using:\nSUMMARY: <one-sentence summary>\n---SOURCE---\n<complete raw unescaped module source code (no markdown fences)>`,
-            work.prompt,
-          ].join('\n\n'),
-        }]
+      ? [{ type: 'text', text: isomorphicPromptText! }]
       : [
           { type: 'text', text: work.prompt },
           ...(work.role === 'governance' ? [] : unfinishedTurnContext(work.agent.session, { stripImages: true })),

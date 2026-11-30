@@ -356,7 +356,12 @@ test('runReadOnlyFork uses truly isomorphic parent system, tools, and untouched 
         ...prepared.config,
         system: 'DIFFERENT_CHILD_SYSTEM',
         tools: [],
-        messages: [createUserMessage({ source: { kind: 'user' }, content: spec.request.prompt })],
+        // Simulate real DSH agent loop: child system + parent history + compiler prompt + trailing runtime-context snapshot!
+        messages: [
+          createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'stale-fork-seed' }] }),
+          createUserMessage({ source: { kind: 'user' }, content: spec.request.prompt }),
+          createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.' }] }),
+        ],
         sessionId: spec.childId,
         signal: spec.signal,
       }))
@@ -393,8 +398,10 @@ test('runReadOnlyFork uses truly isomorphic parent system, tools, and untouched 
   assert.equal(sent.sessionId, activationSpec.childId, 'child sessionId attribution must remain intact for auditing')
   assert.equal(sent.system, 'EXACT_MAIN_SYSTEM_PROMPT', 'must preserve exact Main Agent system prompt')
   assert.deepEqual(sent.tools, parentTools, 'must preserve exact Main Agent tools array')
-  assert.equal(sent.messages.length, 2, 'must preserve exact parent messages prefix plus single trailing child prompt')
+  assert.equal(sent.messages.length, 3, 'must preserve exact parent messages prefix plus compiler prompt AND trailing runtime-context snapshot')
   assert.deepEqual(sent.messages[0], parentMessages[0], 'must keep parent image message untouched for KV-cache sharing')
+  assert.match(sent.messages[1].content[0].text, /Implement function h\./, 'must NEVER drop the compiler fork prompt when DSH appends trailing runtime context')
+  assert.match(sent.messages[2].content[0].text, /Current runtime context/)
 
   // Verify fenced JSON parsing fallback as well.
   const fenced = parseStructuredTextOutput(
