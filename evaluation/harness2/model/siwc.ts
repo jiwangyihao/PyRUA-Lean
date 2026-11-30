@@ -71,6 +71,29 @@ const forbiddenFields = [
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
 
 export const NATIVE_CODE_EVO_SESSION_RE = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+export const SUBMIT_MODULE_CODE_TOOL = 'submit_module_code'
+export const SUBMIT_MODULE_CODE_LARK_GRAMMAR = String.raw`start: "SUMMARY: " SUMMARY_LINE "\n---SOURCE---\n" SOURCE_LINE ("\n" SOURCE_LINE)*
+SUMMARY_LINE: /[^\r\n]+/
+SOURCE_LINE: /([^` + '`' + String.raw`\r\n][^\r\n]*|` + '`' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?|` + '``' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?)?/`
+
+function hasNamedChatTool(tools: unknown, name: string): boolean {
+  if (!Array.isArray(tools)) return false
+  return tools.some(tool =>
+    object(tool)
+    && (tool.name === name || (object(tool.function) && tool.function.name === name)),
+  )
+}
+
+function extractCustomToolInput(rawArguments: unknown): string {
+  if (typeof rawArguments !== 'string') return ''
+  try {
+    const parsed = JSON.parse(rawArguments)
+    if (object(parsed) && typeof parsed.input === 'string') return parsed.input
+  } catch {
+    /* Fall back to raw string. */
+  }
+  return rawArguments
+}
 
 /**
  * Resolve the gateway KV-cache session scope for SIWC chat requests.
@@ -101,13 +124,13 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
   const role = headers.get('x-pyrua-role')
   const toolFree = body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0)
   const isAttributedPrewrite = role === 'system1-prewrite' && !!safeId(sessionId) && toolFree
+  const native = NATIVE_CODE_EVO_SESSION_RE.exec(sessionId)
+  const isAttributedEvolution = !!native && (role === null || role === native[1])
   let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
   if (body.reasoning_effort !== undefined && body.reasoning_effort !== SIWC_REASONING_EFFORT) {
     // Native fork.ts supplies implementer/improver UUIDv4 identity; read-only tool-free
     // system1-prewrite requests are also eligible for low effort when low-effort mode is enabled.
     // Prompt/body role claims never qualify; an explicit conflicting purpose fails closed.
-    const native = NATIVE_CODE_EVO_SESSION_RE.exec(sessionId)
-    const isAttributedEvolution = !!native && (role === null || role === native[1])
     if (!codeEvolutionLow || body.reasoning_effort !== 'low' || (!isAttributedEvolution && !isAttributedPrewrite)
         || !safeId(headers.get('x-pyrua-episode')) || !safeId(headers.get('x-pyrua-request-id'))) {
       throw new GatewayError(400, 'siwc_requires_high_effort')
@@ -115,6 +138,10 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
     effort = 'low'
   }
   body.reasoning_effort = effort
+  // Force dedicated shared code-authoring tool on attributed code-evolution forks without mutating tools[] (preserves KV-cache).
+  if (isAttributedEvolution && body.tool_choice === undefined && hasNamedChatTool(body.tools, SUBMIT_MODULE_CODE_TOOL)) {
+    body.tool_choice = { type: 'function', function: { name: SUBMIT_MODULE_CODE_TOOL } }
+  }
   // Ignore caller cache keys. Retain all 256 hash bits, but omit the shared
   // helper's s1- prefix: native OMP normalizes keys longer than 64 characters.
   // Isolate only low-effort tool-free system1-prewrite from main's high-effort namespace;
@@ -180,42 +207,148 @@ export function recordSiwcFailure(receipt: SiwcWireReceipt, error?: unknown) {
   }
 }
 
-// Observe only standard Responses framing and terminal status. Original SSE
-// bytes remain untouched; neither tool/text deltas nor reasoning are recoded.
+function rewriteCustomToolItemToFunction(item: Record<string, any>): Record<string, any> {
+  const { input: rawInput, ...rest } = item
+  return {
+    ...rest,
+    type: 'function_call',
+    arguments: JSON.stringify({ input: typeof rawInput === 'string' ? rawInput : '' }),
+  }
+}
+
+// Observe standard Responses framing and terminal status. Ordinary SSE frames pass through
+// untouched; only `custom_tool_call` events for `submit_module_code` are bridged to standard
+// streaming `function_call` JSON (`{"input":"..."}`) so Chat Completions clients parse them cleanly.
 function observeSiwcSse(receipt: SiwcWireReceipt) {
   const decoder = new TextDecoder('utf-8', { fatal: true })
+  const encoder = new TextEncoder()
   let pending = '', data = '', event = ''
+  let rawLines: string[] = []
+  const customById = new Map<string, { openedJson: boolean; closedJson: boolean }>()
+  const customByIndex = new Map<number, { openedJson: boolean; closedJson: boolean }>()
   function fail(code: string): never {
     const error = new GatewayError(502, code)
     recordSiwcFailure(receipt, error)
     throw error
   }
-  const frame = () => {
-    if (data) {
-      if (data.trim() !== '[DONE]') {
-        let value: unknown
-        try { value = JSON.parse(data) } catch { fail('siwc_invalid_sse') }
-        if (!object(value) || typeof value.type !== 'string' ||
-            (!value.type.startsWith('response.') && value.type !== 'error') || (event && event !== value.type)) {
-          fail('siwc_invalid_sse')
+  const formatEvent = (type: string, payload: Record<string, any>) =>
+    encoder.encode(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`)
+  const lookupCustom = (value: Record<string, any>) =>
+    (typeof value.item_id === 'string' ? customById.get(value.item_id) : undefined)
+    ?? (typeof value.output_index === 'number' ? customByIndex.get(value.output_index) : undefined)
+  const frame = (output: TransformStreamDefaultController<Uint8Array>) => {
+    const raw = rawLines
+    rawLines = []
+    if (!data) {
+      if (raw.length > 0) output.enqueue(encoder.encode(`${raw.join('\n')}\n\n`))
+      event = ''
+      return
+    }
+    if (data.trim() === '[DONE]') {
+      output.enqueue(encoder.encode(`${raw.join('\n')}\n\n`))
+      data = ''; event = ''
+      return
+    }
+    let value: unknown
+    try { value = JSON.parse(data) } catch { fail('siwc_invalid_sse') }
+    if (!object(value) || typeof value.type !== 'string' ||
+        (!value.type.startsWith('response.') && value.type !== 'error') || (event && event !== value.type)) {
+      fail('siwc_invalid_sse')
+    }
+    receipt.sse_events++
+    if (value.type === 'response.completed' || value.type === 'response.incomplete' || value.type === 'response.failed') {
+      const status = value.type.slice('response.'.length)
+      if (!object(value.response) || value.response.status !== status) fail('siwc_invalid_sse')
+      receipt.response_status = status as 'completed' | 'incomplete' | 'failed'
+      if (status !== 'completed') recordSiwcFailure(receipt, value.response.error)
+    } else if (value.type === 'error') {
+      receipt.response_status = 'error'
+      recordSiwcFailure(receipt, value.error ?? value)
+    }
+
+    let rewritten = false
+    if (value.type === 'response.output_item.added' && object(value.item)
+        && value.item.type === 'custom_tool_call' && value.item.name === SUBMIT_MODULE_CODE_TOOL) {
+      const state = { openedJson: false, closedJson: false }
+      if (typeof value.item.id === 'string') customById.set(value.item.id, state)
+      if (typeof value.output_index === 'number') customByIndex.set(value.output_index, state)
+      const { input: _ignored, ...restItem } = value.item
+      output.enqueue(formatEvent(value.type, { ...value, item: { ...restItem, type: 'function_call', arguments: '' } }))
+      rewritten = true
+    } else if (value.type === 'response.custom_tool_call_input.delta') {
+      const state = lookupCustom(value)
+      if (state) {
+        let delta = JSON.stringify(typeof value.delta === 'string' ? value.delta : '').slice(1, -1)
+        if (!state.openedJson) {
+          state.openedJson = true
+          delta = `{"input":"${delta}`
         }
-        receipt.sse_events++
-        if (value.type === 'response.completed' || value.type === 'response.incomplete' || value.type === 'response.failed') {
-          const status = value.type.slice('response.'.length)
-          if (!object(value.response) || value.response.status !== status) fail('siwc_invalid_sse')
-          receipt.response_status = status as 'completed' | 'incomplete' | 'failed'
-          if (status !== 'completed') recordSiwcFailure(receipt, value.response.error)
-        } else if (value.type === 'error') {
-          receipt.response_status = 'error'
-          recordSiwcFailure(receipt, value.error ?? value)
-        }
+        output.enqueue(formatEvent('response.function_call_arguments.delta', {
+          ...value,
+          type: 'response.function_call_arguments.delta',
+          delta,
+        }))
+        rewritten = true
       }
+    } else if (value.type === 'response.custom_tool_call_input.done') {
+      const state = lookupCustom(value)
+      if (state) {
+        if (state.openedJson && !state.closedJson) {
+          state.closedJson = true
+          output.enqueue(formatEvent('response.function_call_arguments.delta', {
+            type: 'response.function_call_arguments.delta',
+            output_index: value.output_index,
+            item_id: value.item_id,
+            delta: '"}',
+          }))
+        }
+        const { input: rawInput, ...rest } = value
+        output.enqueue(formatEvent('response.function_call_arguments.done', {
+          ...rest,
+          type: 'response.function_call_arguments.done',
+          arguments: JSON.stringify({ input: typeof rawInput === 'string' ? rawInput : '' }),
+        }))
+        rewritten = true
+      }
+    } else if (value.type === 'response.output_item.done' && object(value.item)
+        && value.item.type === 'custom_tool_call' && value.item.name === SUBMIT_MODULE_CODE_TOOL) {
+      const state = (typeof value.item.id === 'string' ? customById.get(value.item.id) : undefined)
+        ?? (typeof value.output_index === 'number' ? customByIndex.get(value.output_index) : undefined)
+      if (state && state.openedJson && !state.closedJson) {
+        state.closedJson = true
+        output.enqueue(formatEvent('response.function_call_arguments.delta', {
+          type: 'response.function_call_arguments.delta',
+          output_index: value.output_index,
+          item_id: value.item.id,
+          delta: '"}',
+        }))
+      }
+      output.enqueue(formatEvent(value.type, { ...value, item: rewriteCustomToolItemToFunction(value.item) }))
+      rewritten = true
+    } else if ((value.type === 'response.completed' || value.type === 'response.incomplete')
+        && object(value.response) && Array.isArray(value.response.output)
+        && value.response.output.some((item: unknown) => object(item) && item.type === 'custom_tool_call' && item.name === SUBMIT_MODULE_CODE_TOOL)) {
+      const nextOutput = value.response.output.map((item: unknown) =>
+        object(item) && item.type === 'custom_tool_call' && item.name === SUBMIT_MODULE_CODE_TOOL
+          ? rewriteCustomToolItemToFunction(item)
+          : item,
+      )
+      output.enqueue(formatEvent(value.type, { ...value, response: { ...value.response, output: nextOutput } }))
+      rewritten = true
+    }
+
+    if (!rewritten) {
+      output.enqueue(encoder.encode(`${raw.join('\n')}\n\n`))
     }
     data = ''; event = ''
   }
-  const line = (value: string) => {
-    if (!value) frame()
-    else if (value.startsWith('data:')) data += `${value.slice(5).replace(/^ /, '')}\n`
+  const line = (value: string, output: TransformStreamDefaultController<Uint8Array>) => {
+    if (!value) {
+      frame(output)
+      return
+    }
+    rawLines.push(value)
+    if (value.startsWith('data:')) data += `${value.slice(5).replace(/^ /, '')}\n`
     else if (value.startsWith('event:')) event = value.slice(6).trim()
     if (data.length + pending.length > MAX_RESPONSE_BODY_BYTES) fail('siwc_sse_frame_too_large')
   }
@@ -226,10 +359,9 @@ function observeSiwcSse(receipt: SiwcWireReceipt) {
       while ((newline = pending.indexOf('\n')) >= 0) {
         const next = pending.slice(0, newline).replace(/\r$/, '')
         pending = pending.slice(newline + 1)
-        line(next)
+        line(next, output)
       }
       if (pending.length + data.length > MAX_RESPONSE_BODY_BYTES) fail('siwc_sse_frame_too_large')
-      output.enqueue(bytes)
     },
     flush() {
       pending += decoder.decode()
@@ -256,6 +388,53 @@ export async function prepareSiwcWire(input: Parameters<FetchImpl>[0], init: Par
   }
   if (Array.isArray(body.tools) && body.tools.some(tool => object(tool) && tool.type === 'tool_search')) {
     throw new GatewayError(400, 'siwc_unsupported_capability')
+  }
+  // Upgrade shared `submit_module_code` tool to an OpenAI CFG Lark custom tool identically on
+  // Main Agent, Prewriter, and Code-Evo Subagent (preserving byte-identical tools[] KV-cache prefix).
+  let hasCustomSubmitTool = false
+  if (Array.isArray(body.tools)) {
+    body.tools = body.tools.map((tool: unknown) => {
+      if (object(tool) && tool.type === 'function' && tool.name === SUBMIT_MODULE_CODE_TOOL) {
+        hasCustomSubmitTool = true
+        return {
+          type: 'custom',
+          name: SUBMIT_MODULE_CODE_TOOL,
+          description: typeof tool.description === 'string' ? tool.description : '',
+          format: {
+            type: 'grammar',
+            syntax: 'lark',
+            definition: SUBMIT_MODULE_CODE_LARK_GRAMMAR,
+          },
+        }
+      }
+      if (object(tool) && tool.type === 'custom' && tool.name === SUBMIT_MODULE_CODE_TOOL) {
+        hasCustomSubmitTool = true
+      }
+      return tool
+    })
+  }
+  if (hasCustomSubmitTool) {
+    if (object(body.tool_choice) && body.tool_choice.type === 'function' && body.tool_choice.name === SUBMIT_MODULE_CODE_TOOL) {
+      body.tool_choice = { type: 'custom', name: SUBMIT_MODULE_CODE_TOOL }
+    }
+    // Keep multi-turn history wire-consistent if a prior `submit_module_code` call appears in `input`.
+    const customCallIds = new Set<string>()
+    body.input = body.input.map((item: unknown) => {
+      if (object(item) && item.type === 'function_call' && item.name === SUBMIT_MODULE_CODE_TOOL) {
+        if (typeof item.call_id === 'string') customCallIds.add(item.call_id)
+        const { arguments: rawArgs, ...rest } = item
+        return { ...rest, type: 'custom_tool_call', input: extractCustomToolInput(rawArgs) }
+      }
+      return item
+    })
+    if (customCallIds.size > 0) {
+      body.input = body.input.map((item: unknown) => {
+        if (object(item) && item.type === 'function_call_output' && typeof item.call_id === 'string' && customCallIds.has(item.call_id)) {
+          return { ...item, type: 'custom_tool_call_output' }
+        }
+        return item
+      })
+    }
   }
   for (const field of forbiddenFields) delete body[field]
   body.store = false

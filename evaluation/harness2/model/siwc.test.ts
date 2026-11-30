@@ -8,7 +8,7 @@ import { createChatAttempt } from './chat-transport'
 import { cleanChatErrors, GatewayError, gatewayError, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import type { SiwcTransport } from './siwc'
 import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, prepareSiwcWire, recordSiwcFailure, resolveSiwcCacheSession, siwcEvidence, siwcModel,
-  SIWC_BASE_URL, SIWC_MODEL, SIWC_POLICY, SIWC_PROVIDER, SIWC_RESPONSES_URL } from './siwc'
+  SIWC_BASE_URL, SIWC_MODEL, SIWC_POLICY, SIWC_PROVIDER, SIWC_RESPONSES_URL, SUBMIT_MODULE_CODE_LARK_GRAMMAR, SUBMIT_MODULE_CODE_TOOL } from './siwc'
 
 // All credentials, transports and SSE below are offline fixtures. No discovery,
 // OAuth registration, native credential store or real provider calls occur.
@@ -750,4 +750,172 @@ test('high-effort isomorphic code-evolution forks share parent episode prompt_ca
   assert.equal(child1Body.prompt_cache_key, mainBody.prompt_cache_key)
   assert.equal(child2Body.prompt_cache_key, mainBody.prompt_cache_key)
   assert.notEqual(childLowBody.prompt_cache_key, mainBody.prompt_cache_key)
+})
+
+test('shared submit_module_code upgrades to CFG Lark custom tool identically on main and subagent, forces custom tool_choice on subagent, and bridges custom_tool_call SSE to JSON function_call', async () => {
+  const auth = authFixture()
+  const model = siwcModel(getBundledModels('openai-codex').find(candidate => candidate.id === SIWC_MODEL))
+  const runCodeTool = {
+    type: 'function',
+    function: {
+      name: 'run_code',
+      description: 'Execute TypeScript.',
+      parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
+    },
+  }
+  const submitTool = {
+    type: 'function',
+    function: {
+      name: SUBMIT_MODULE_CODE_TOOL,
+      description: 'Reserved for code-evolution compiler subagents.',
+      parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false },
+    },
+  }
+  const rawModulePayload = 'SUMMARY: Add greeting helper.\n---SOURCE---\nexport function hi(name: string): string {\n  return `hi ${name}`;\n}\n'
+  const customCall = {
+    type: 'custom_tool_call',
+    id: 'ctc_1',
+    call_id: 'call_cfg_1',
+    name: SUBMIT_MODULE_CODE_TOOL,
+    input: rawModulePayload,
+    status: 'completed',
+  }
+  const upstreamCfgSse =
+    event('response.created', { response: { id: 'resp_cfg', status: 'in_progress', output: [] } })
+    + event('response.output_item.added', { output_index: 0, item: { ...customCall, input: '', status: 'in_progress' } })
+    + event('response.custom_tool_call_input.delta', { output_index: 0, item_id: 'ctc_1', delta: 'SUMMARY: Add greeting helper.\n' })
+    + event('response.custom_tool_call_input.delta', { output_index: 0, item_id: 'ctc_1', delta: '---SOURCE---\nexport function hi(name: string): string {\n  return `hi ${name}`;\n}\n' })
+    + event('response.custom_tool_call_input.done', { output_index: 0, item_id: 'ctc_1', input: rawModulePayload })
+    + event('response.output_item.done', { output_index: 0, item: customCall })
+    + event('response.completed', {
+      response: {
+        id: 'resp_cfg',
+        status: 'completed',
+        output: [customCall],
+        usage: { input_tokens: 100, output_tokens: 30, input_tokens_details: { cached_tokens: 95 }, output_tokens_details: { reasoning_tokens: 5 } },
+      },
+    })
+
+  const mainMessage = {
+    type: 'message',
+    id: 'msg_main_1',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'OK', annotations: [] }],
+  }
+  const upstreamMainSse =
+    event('response.created', { response: { id: 'resp_main', status: 'in_progress', output: [] } })
+    + event('response.output_item.added', { output_index: 0, item: { ...mainMessage, status: 'in_progress', content: [] } })
+    + event('response.output_text.delta', { output_index: 0, item_id: 'msg_main_1', content_index: 0, delta: 'OK' })
+    + event('response.output_item.done', { output_index: 0, item: mainMessage })
+    + event('response.completed', {
+      response: {
+        id: 'resp_main',
+        status: 'completed',
+        output: [mainMessage],
+        usage: { input_tokens: 100, output_tokens: 2, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
+      },
+    })
+  const wires: any[] = []
+  const transport = createSiwcTransport(auth.storage, async (_url, init) => {
+    const wire = JSON.parse(init?.body as string)
+    wires.push(wire)
+    return sseResponse(wires.length === 1 ? upstreamMainSse : upstreamCfgSse)
+  })
+  const router = createAuthGatewayRouter({
+    storage: transport.storage,
+    resolveModel: id => id === SIWC_MAIN_SELECTOR ? model : undefined,
+    listModels: () => [model],
+    fetch: transport.fetch,
+  })
+  try {
+    const roots = new Map<string, string>()
+    const mainHeaders = new Headers({
+      'x-dsh-session-id': 'pyrualean-cfg-main',
+      'x-pyrua-episode': 'ep-cfg-1',
+      'x-pyrua-request-id': 'req-cfg-1',
+    })
+    const childHeaders = new Headers({
+      'x-dsh-session-id': 'code-evo-implementer-33333333-3333-4333-8333-333333333333',
+      'x-pyrua-episode': 'ep-cfg-1',
+      'x-pyrua-request-id': 'req-cfg-2',
+    })
+    const mainBody: Record<string, any> = {
+      model: SIWC_MAIN_SELECTOR,
+      reasoning_effort: 'high',
+      stream: true,
+      messages: [{ role: 'user', content: 'Turn 1' }],
+      tools: [runCodeTool, submitTool],
+    }
+    const childBody: Record<string, any> = {
+      model: SIWC_MAIN_SELECTOR,
+      reasoning_effort: 'high',
+      stream: true,
+      messages: [{ role: 'user', content: 'Turn 1' }, { role: 'user', content: 'Implement hi' }],
+      tools: [runCodeTool, submitTool],
+    }
+
+    const mainScope = resolveSiwcCacheSession('gw-cfg', mainHeaders, mainBody, roots)
+    const childScope = resolveSiwcCacheSession('gw-cfg', childHeaders, childBody, roots)
+    assert.equal(childScope, mainScope)
+
+    prepareSiwcChat(mainBody, mainScope, mainHeaders, false)
+    prepareSiwcChat(childBody, childScope, childHeaders, false)
+    assert.equal(mainBody.tool_choice, undefined)
+    assert.deepEqual(childBody.tool_choice, { type: 'function', function: { name: SUBMIT_MODULE_CODE_TOOL } })
+
+    const r1 = await transport.run(createChatAttempt(new AbortController()), createSiwcWireReceipt(), 'high', () =>
+      router.route(new Request('http://127.0.0.1/v1/chat/completions', requestInit(mainBody)), 'fixture'))
+    assert.equal(r1.status, 200)
+    await r1.text()
+
+    const r2 = await transport.run(createChatAttempt(new AbortController()), createSiwcWireReceipt(), 'high', () =>
+      router.route(new Request('http://127.0.0.1/v1/chat/completions', requestInit(childBody)), 'fixture'))
+    assert.equal(r2.status, 200)
+    const sseText = await r2.text()
+
+    // Both wires must carry byte-identical tools[] with CFG Lark custom tool and identical prompt_cache_key.
+    assert.equal(wires.length, 2)
+    assert.deepEqual(wires[0].tools, wires[1].tools)
+    assert.equal(wires[0].prompt_cache_key, wires[1].prompt_cache_key)
+    assert.equal(wires[0].tool_choice, undefined)
+    assert.deepEqual(wires[1].tool_choice, { type: 'custom', name: SUBMIT_MODULE_CODE_TOOL })
+    assert.deepEqual(wires[1].tools[1], {
+      type: 'custom',
+      name: SUBMIT_MODULE_CODE_TOOL,
+      description: 'Reserved for code-evolution compiler subagents.',
+      format: { type: 'grammar', syntax: 'lark', definition: SUBMIT_MODULE_CODE_LARK_GRAMMAR },
+    })
+
+    // Reassemble Chat Completions SSE tool_calls arguments and confirm valid JSON with exact unescaped payload.
+    let name = ''
+    let args = ''
+    for (const ln of sseText.split('\n')) {
+      if (!ln.startsWith('data: ') || ln.trim() === 'data: [DONE]') continue
+      const chunk = JSON.parse(ln.slice(6))
+      for (const tc of chunk.choices?.[0]?.delta?.tool_calls ?? []) {
+        if (tc.function?.name) name += tc.function.name
+        if (tc.function?.arguments) args += tc.function.arguments
+      }
+    }
+    assert.equal(name, SUBMIT_MODULE_CODE_TOOL)
+    assert.deepEqual(JSON.parse(args), { input: rawModulePayload })
+
+    // Verify retry-turn wire history rewrites function_call / function_call_output for submit_module_code to custom_tool_call / custom_tool_call_output.
+    const preparedRetry = await prepareSiwcWire(SIWC_RESPONSES_URL, requestInit({
+      ...fixtureBody(),
+      tools: [
+        { type: 'function', name: SUBMIT_MODULE_CODE_TOOL, description: 'subagent only', parameters: {} },
+      ],
+      input: [
+        { type: 'function_call', call_id: 'call_retry_1', name: SUBMIT_MODULE_CODE_TOOL, arguments: JSON.stringify({ input: rawModulePayload }) },
+        { type: 'function_call_output', call_id: 'call_retry_1', output: 'syntax error' },
+      ],
+    }), 'high')
+    assert.equal(preparedRetry.body.input[0].type, 'custom_tool_call')
+    assert.equal(preparedRetry.body.input[0].input, rawModulePayload)
+    assert.equal(preparedRetry.body.input[1].type, 'custom_tool_call_output')
+  } finally {
+    router.close()
+  }
 })

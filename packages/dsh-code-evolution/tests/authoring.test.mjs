@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
-import { createCodeEvolutionService, formatCatalogSummary } from '../lib/index.js'
+import { createCodeEvolutionService, formatCatalogSummary, SUBMIT_MODULE_CODE_TOOL, SUBMIT_MODULE_CODE_TOOL_SCHEMA } from '../lib/index.js'
 import { LayeredCodeStore } from '../lib/store.js'
 import { parseDeclarativeCodeBlock } from '../lib/parser.js'
 import { parseFunctionSignature } from '../lib/contract.js'
@@ -43,9 +43,13 @@ for (const language of ['python', 'typescript']) {
     const { ctx, baseline, wrapped } = await setup(t, language)
     const definitions = ctx.tools.definitions()
     const before = baseline.describe(definitions)
-    assert.deepEqual(wrapped.describe(definitions), before)
+    const expectedWrapped = {
+      schemas: [...before.schemas, SUBMIT_MODULE_CODE_TOOL_SCHEMA],
+      ...(before.knownNames !== undefined ? { knownNames: [...before.knownNames, SUBMIT_MODULE_CODE_TOOL] } : {}),
+    }
+    assert.deepEqual(wrapped.describe(definitions), expectedWrapped)
     const assembly = await ctx.systemPrompt.assemble()
-    assert.deepEqual(assembly.tools, before.schemas)
+    assert.deepEqual(assembly.tools, expectedWrapped.schemas)
     const root = assembly.tools.find(tool => tool.name === 'run_code')
     assert.ok(root)
     assert.ok(!Object.hasOwn(root.parameters.properties, 'declare'))
@@ -96,7 +100,7 @@ for (const language of ['python', 'typescript']) {
       assert.deepEqual(declarations, expected.declarations)
       assert.deepEqual(improvements, expected.improvements)
     }
-    assert.deepEqual(wrapped.describe(definitions), before)
+    assert.deepEqual(wrapped.describe(definitions), expectedWrapped)
     assert.deepEqual(ctx.tools.definitions(), definitions)
   })
 
@@ -105,9 +109,13 @@ for (const language of ['python', 'typescript']) {
     const { ctx, service, baseline, wrapped, store, detach } = await setup(t, language, { streaming, maxCatalogPromptChars: K })
     const definitions = ctx.tools.definitions()
     const baselineSchema = baseline.describe(definitions)
+    const expectedWrapped = {
+      schemas: [...baselineSchema.schemas, SUBMIT_MODULE_CODE_TOOL_SCHEMA],
+      ...(baselineSchema.knownNames !== undefined ? { knownNames: [...baselineSchema.knownNames, SUBMIT_MODULE_CODE_TOOL] } : {}),
+    }
     const empty = await ctx.systemPrompt.assemble()
     assert.match(renderPrompt(empty), /Repository is empty.*Declare reusable helpers/)
-    assert.deepEqual(empty.tools, baselineSchema.schemas)
+    assert.deepEqual(empty.tools, expectedWrapped.schemas)
     const source = language === 'python'
       ? 'async def probe(value: float) -> float:\n    """Version one {{kept_literal}} in meters."""\n    return value\n'
       : '/** Version one {{kept_literal}} in meters. */\nexport async function probe(value: number): Promise<number> { return value; }\n'
@@ -129,15 +137,15 @@ for (const language of ['python', 'typescript']) {
     assert.doesNotMatch(renderPrompt(refreshed), /Version one/)
     assert.equal(refreshed.sections.filter(section => section.name === 'code-evolution:catalog').length, 1)
     assert.ok(refreshed.sections.find(section => section.name === 'code-evolution:catalog').text.length <= K)
-    assert.deepEqual(refreshed.tools, baselineSchema.schemas)
-    assert.deepEqual(wrapped.describe(definitions), baselineSchema)
+    assert.deepEqual(refreshed.tools, expectedWrapped.schemas)
+    assert.deepEqual(wrapped.describe(definitions), expectedWrapped)
     const afterDefinitions = ctx.tools.definitions()
     assert.equal(afterDefinitions.length, definitions.length)
     for (const [index, definition] of definitions.entries()) assert.equal(afterDefinitions[index], definition)
     detach()
     const detached = await ctx.systemPrompt.assemble()
     assert.ok(!detached.sections.some(section => section.name === 'code-evolution:catalog'))
-    assert.deepEqual(detached.tools, baselineSchema.schemas)
+    assert.deepEqual(detached.tools, expectedWrapped.schemas)
   })
 }
 

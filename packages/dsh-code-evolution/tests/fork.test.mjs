@@ -18,12 +18,14 @@ import {
   isIsomorphicReadOnlyFork,
   ownsReadOnlyFork,
   parseStructuredTextOutput,
+  recordCapturedModuleSubmission,
   recordMainRequestTemplate,
   runReadOnlyFork,
   stripForkContentImages,
   stripForkMessageImages,
 } from '../lib/fork.js'
 import { unfinishedTurnContext } from '../lib/fork-context.js'
+import { parseModuleCodeSubmission, SUBMIT_MODULE_CODE_LARK_GRAMMAR, SUBMIT_MODULE_CODE_TOOL, SUBMIT_MODULE_CODE_TOOL_SCHEMA } from '../lib/module-tool.js'
 import { MODULE_EDIT_SCHEMA } from '../lib/subagent.js'
 
 const imgRef = name => ({
@@ -400,4 +402,75 @@ test('runReadOnlyFork uses truly isomorphic parent system, tools, and untouched 
     MODULE_EDIT_SCHEMA,
   )
   assert.equal(fenced.source, 'export const x = 1')
+})
+
+test('parseModuleCodeSubmission parses CFG Lark raw source format (preserving template literals) and runReadOnlyFork returns captured submit_module_code result', async t => {
+  assert.equal(SUBMIT_MODULE_CODE_TOOL, 'submit_module_code')
+  assert.equal(SUBMIT_MODULE_CODE_TOOL_SCHEMA.name, 'submit_module_code')
+  assert.match(SUBMIT_MODULE_CODE_LARK_GRAMMAR, /SUMMARY: /)
+  assert.match(SUBMIT_MODULE_CODE_LARK_GRAMMAR, /---SOURCE---/)
+
+  const rawTs = 'export function fmt(x: number): string {\n  return `val=${x}`;\n}\n'
+  const parsed = parseModuleCodeSubmission(
+    { input: `SUMMARY: Format numeric value with template literal.\n---SOURCE---\n${rawTs}` },
+    MODULE_EDIT_SCHEMA,
+  )
+  assert.deepEqual(parsed, {
+    source: rawTs,
+    summary: 'Format numeric value with template literal.',
+  })
+
+  // Also accepts JSON inside input or direct {source, summary}, and rejects malformed payloads.
+  assert.deepEqual(
+    parseModuleCodeSubmission({ input: JSON.stringify({ source: 'export const a = 1', summary: 'const a' }) }, MODULE_EDIT_SCHEMA),
+    { source: 'export const a = 1', summary: 'const a' },
+  )
+  assert.deepEqual(
+    parseModuleCodeSubmission({ source: 'export const b = 2', summary: 'const b' }, MODULE_EDIT_SCHEMA),
+    { source: 'export const b = 2', summary: 'const b' },
+  )
+  assert.equal(parseModuleCodeSubmission({ input: 'no delimiter here' }, MODULE_EDIT_SCHEMA), undefined)
+  assert.equal(parseModuleCodeSubmission({ input: 'SUMMARY: empty\n---SOURCE---\n   \n' }, MODULE_EDIT_SCHEMA), undefined)
+
+  // Verify runReadOnlyFork prioritizes captured submit_module_code submission even when output text is empty.
+  const ctx = new Context()
+  t.after(() => clearMainRequestTemplate(ctx))
+  const parentSession = Session.create(SessionId('pyrualean-cfg-parent'))
+  recordMainRequestTemplate(ctx, String(parentSession.id), {
+    provider: 'main-provider',
+    model: 'main-model',
+    reasoningEffort: 'high',
+    system: 'MAIN_SYS',
+    tools: [
+      { name: 'run_code', description: 'Run PTC', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
+      SUBMIT_MODULE_CODE_TOOL_SCHEMA,
+    ],
+    messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Turn 1' }] })],
+    sessionId: parentSession.id,
+  })
+  const parentAgent = {
+    id: parentSession.id,
+    session: parentSession,
+    ctx,
+    options: { provider: 'main-provider', model: 'main-model', reasoningEffort: 'high' },
+    model: { current: () => ({ provider: 'main-provider', model: 'main-model', reasoningEffort: 'high' }) },
+  }
+  ctx.provide('subagents', {
+    async startActivation(spec) {
+      recordCapturedModuleSubmission(ctx, spec.childId, { source: rawTs, summary: 'Captured via CFG tool' })
+      return {
+        result: Promise.resolve({ stopReason: 'completed', output: [] }),
+        async dispose() {},
+      }
+    },
+  })
+  const result = await runReadOnlyFork(ctx, {}, {
+    agent: parentAgent,
+    signal: new AbortController().signal,
+    role: 'implementer',
+    label: 'implement: skills/fmt.fmt',
+    prompt: 'Implement fmt.',
+    schema: MODULE_EDIT_SCHEMA,
+  })
+  assert.deepEqual(result, { source: rawTs, summary: 'Captured via CFG tool' })
 })

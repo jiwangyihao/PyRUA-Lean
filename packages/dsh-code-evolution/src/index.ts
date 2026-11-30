@@ -5,17 +5,30 @@ import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-tools'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
 import { LayeredCodeStore } from './store.js'
-import { SubagentForkDispatcher } from './subagent.js'
+import { MODULE_EDIT_SCHEMA, SubagentForkDispatcher } from './subagent.js'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { EvolutionFlight } from './planner.js'
 import { StreamingCodeEvolutionSession } from './stream.js'
 import { EvolutionExecution } from './execution.js'
 import { createGovernanceService, GovernanceForkDispatcher } from './governance.js'
 import { repositoryTools } from './repository-tools.js'
-import { clearMainRequestTemplate, isIsomorphicReadOnlyFork, ownsReadOnlyFork, recordMainRequestTemplate } from './fork.js'
+import {
+  clearMainRequestTemplate,
+  getReadOnlyForkSchema,
+  isIsomorphicReadOnlyFork,
+  ownsReadOnlyFork,
+  recordCapturedModuleSubmission,
+  recordMainRequestTemplate,
+} from './fork.js'
+import {
+  parseModuleCodeSubmission,
+  SUBMIT_MODULE_CODE_LARK_GRAMMAR,
+  SUBMIT_MODULE_CODE_TOOL,
+  SUBMIT_MODULE_CODE_TOOL_SCHEMA,
+} from './module-tool.js'
 import { DEFAULT_LAYERS } from './types.js'
 import type {
   CodeEvolutionConfig,
@@ -133,13 +146,18 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     wrapExecutor: executor => execution.wrap(executor),
     attachScope(scope) {
       const detach = streams?.attachScope(scope)
+      const detachGuard = scope.tools?.guard?.(exec =>
+        exec.name === SUBMIT_MODULE_CODE_TOOL
+          ? `${SUBMIT_MODULE_CODE_TOOL} is reserved exclusively for code-evolution compiler subagents; use run_code instead.`
+          : undefined,
+      )
       const detachCatalog = scope.on('system-prompt/assemble', async (_assembly, context, next) => {
         const presentation = await next()
         if (!maxCatalogPromptChars) return presentation
         const catalog = formatCatalogSummary(await store.listModules(context.signal), store.layers, maxCatalogPromptChars)
         return {...presentation, sections:[...presentation.sections, {name:'code-evolution:catalog',text:catalog,interpolate:false}]}
       })
-      return () => { detach?.(); detachCatalog() }
+      return () => { detach?.(); detachGuard?.(); detachCatalog() }
     },
     beginSpeculativeStream: (agent, callId) => streams?.beginSpeculative(agent, callId),
     abortSpeculativeStream: (callId, reason) => streams?.abortSpeculative(callId, reason),
@@ -177,8 +195,52 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
   ctx.on('agent/created', async ({ agent }) => {
     if (service.ownsChild(agent.id)) {
       if (isIsomorphicReadOnlyFork(ctx, agent.id)) {
+        const targetSchema = getReadOnlyForkSchema(ctx, agent.id) ?? MODULE_EDIT_SCHEMA
         await agent.ctx.inject(['tools'], scope => {
-          scope.tools.guard(() => 'Read-only compiler fork: tool execution is disabled. Do NOT call any tools; reply with ONLY a raw JSON object matching {"source":"...","summary":"..."} as plain text.')
+          scope.tools.restrict({ allow: [] })
+          scope.tools.setExecutor(new NativeToolExecutor(scope, () => 1))
+          const staged = new Map<unknown, unknown>()
+          let captured = false
+          scope.tools.register({
+            ...SUBMIT_MODULE_CODE_TOOL_SCHEMA,
+            output: {
+              schema: {
+                type: 'object',
+                properties: { recorded: { type: 'boolean', const: true } },
+                required: ['recorded'],
+                additionalProperties: false,
+              },
+              render: () => [{ type: 'text', text: 'Module code recorded.' }],
+            },
+            execute(args, exec) {
+              const parsed = parseModuleCodeSubmission(args, targetSchema)
+              if (parsed === undefined) {
+                throw new ToolArgsError([
+                  `Invalid ${SUBMIT_MODULE_CODE_TOOL} payload. Provide "SUMMARY: <one-sentence summary>\\n---SOURCE---\\n<complete raw module source>" (or {source, summary}).`,
+                ])
+              }
+              staged.set(exec, parsed)
+              exec.concludeTurn()
+              return Promise.resolve({ recorded: true as const })
+            },
+          })
+          scope.tools.guard(exec => {
+            if (captured || staged.size > 0) {
+              return `${SUBMIT_MODULE_CODE_TOOL} already recorded: the compiler fork is complete.`
+            }
+            return exec.name === SUBMIT_MODULE_CODE_TOOL && exec.parent === undefined
+              ? undefined
+              : `Read-only compiler fork: call only \`${SUBMIT_MODULE_CODE_TOOL}\` to submit the module code.`
+          })
+          scope.on('tools/result', (exec, result) => {
+            if (exec.name !== SUBMIT_MODULE_CODE_TOOL) return
+            const entry = staged.get(exec)
+            if (entry === undefined) return
+            staged.delete(exec)
+            if (result.isError) return
+            captured = true
+            recordCapturedModuleSubmission(ctx, agent.id, entry)
+          })
         })
       } else {
         await agent.ctx.inject(['tools'],scope=>{
@@ -215,6 +277,12 @@ export { indexModule, indexPythonModule, indexTypeScriptModule, sha256, validate
 export { parseDeclarativeCodeBlock } from './parser.js'
 export { assembleExecutableCode, formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
 export { MODULE_EDIT_SCHEMA, SubagentForkDispatcher } from './subagent.js'
+export {
+  parseModuleCodeSubmission,
+  SUBMIT_MODULE_CODE_LARK_GRAMMAR,
+  SUBMIT_MODULE_CODE_TOOL,
+  SUBMIT_MODULE_CODE_TOOL_SCHEMA,
+} from './module-tool.js'
 export { EvolutionFlight } from './planner.js'
 export { StreamingCodeEvolutionSession } from './stream.js'
 export { createGovernanceService, GovernanceForkDispatcher } from './governance.js' 

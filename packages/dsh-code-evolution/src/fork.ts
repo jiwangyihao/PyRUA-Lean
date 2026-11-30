@@ -8,6 +8,7 @@ import type {} from '@deepseek-ai/dsh-subagent'
 import { validateJsonSchemaValue, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { CodeEvolutionConfig } from './types.js'
 import { COMPILER_FORK_IMAGE_STUB, unfinishedTurnContext } from './fork-context.js'
+import { SUBMIT_MODULE_CODE_TOOL } from './module-tool.js'
 
 export { COMPILER_FORK_IMAGE_STUB } from './fork-context.js'
 
@@ -26,10 +27,27 @@ export interface MainRequestTemplate {
 // robot or filesystem tool.
 const reserved = new WeakMap<Context, Set<string>>()
 const isomorphicReserved = new WeakMap<Context, Set<string>>()
+const forkSchemas = new WeakMap<Context, Map<string, ObjectJsonSchema>>()
+const capturedSubmissions = new WeakMap<Context, Map<string, unknown>>()
 const mainTemplates = new WeakMap<Context, Map<string, MainRequestTemplate>>()
 const rewrittenForkRequests = new WeakSet<object>()
 export const ownsReadOnlyFork = (ctx: Context, sessionId: string) => reserved.get(ctx)?.has(sessionId) === true
 export const isIsomorphicReadOnlyFork = (ctx: Context, sessionId: string) => isomorphicReserved.get(ctx)?.has(sessionId) === true
+export const getReadOnlyForkSchema = (ctx: Context, sessionId: string) => forkSchemas.get(ctx)?.get(sessionId)
+
+export function recordCapturedModuleSubmission(ctx: Context, sessionId: string, value: unknown): void {
+  const store = capturedSubmissions.get(ctx) ?? new Map<string, unknown>()
+  capturedSubmissions.set(ctx, store)
+  store.set(sessionId, value)
+}
+
+export function takeCapturedModuleSubmission(ctx: Context, sessionId: string): unknown | undefined {
+  const store = capturedSubmissions.get(ctx)
+  if (!store) return undefined
+  const value = store.get(sessionId)
+  store.delete(sessionId)
+  return value
+}
 
 export function recordMainRequestTemplate(ctx: Context, sessionId: string, request: GenerateOptions): void {
   if (!sessionId || !Array.isArray(request.messages) || request.messages.length === 0) return
@@ -194,6 +212,9 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
   )
   const useIsomorphic = Boolean(parentTemplate && sameRoute)
   const isoIds = isomorphicReserved.get(ctx) ?? new Set<string>()
+  const schemas = forkSchemas.get(ctx) ?? new Map<string, ObjectJsonSchema>()
+  forkSchemas.set(ctx, schemas)
+  schemas.set(childId, work.schema)
   if (useIsomorphic) {
     isomorphicReserved.set(ctx, isoIds)
     isoIds.add(childId)
@@ -253,9 +274,9 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
       ? [{
           type: 'text',
           text: [
-            'READ-ONLY CODE EVOLUTION COMPILER FORK (DO NOT CALL ANY TOOLS — DO NOT CALL run_code, finish, or repository tools):',
-            'You share the exact Main Agent context above for KV-cache efficiency, but tool execution is disabled in this read-only fork.',
-            `Reply with ONLY a single raw JSON object as plain assistant text matching this schema (no markdown fences, no commentary outside JSON): ${JSON.stringify(work.schema)}`,
+            `READ-ONLY CODE EVOLUTION COMPILER FORK (CALL ONLY \`${SUBMIT_MODULE_CODE_TOOL}\` — DO NOT CALL \`run_code\`, \`finish\`, OR REPOSITORY TOOLS):`,
+            'You share the exact Main Agent context above for KV-cache efficiency. Hardware and repository execution tools are disabled in this read-only fork.',
+            `Submit your completed module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once using:\nSUMMARY: <one-sentence summary>\n---SOURCE---\n<complete raw unescaped module source code (no markdown fences)>`,
             work.prompt,
           ].join('\n\n'),
         }]
@@ -278,6 +299,10 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
       const result = await untilAbort(activation.result, work.signal)
       work.signal.throwIfAborted()
       if (useIsomorphic) {
+        const captured = takeCapturedModuleSubmission(ctx, childId)
+        if (captured !== undefined && !validateJsonSchemaValue(work.schema, captured).length) {
+          return captured
+        }
         if (result.stopReason !== 'completed') throw new Error(`Code evolution ${work.role} failed: ${result.stopReason} ${result.diagnostic ?? ''}`)
         if (result.structured !== undefined && !validateJsonSchemaValue(work.schema, result.structured).length) {
           return result.structured
@@ -293,6 +318,8 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
     }
   } finally {
     offLlmStream?.()
+    takeCapturedModuleSubmission(ctx, childId)
+    schemas.delete(childId)
     isoIds.delete(childId)
     ids.delete(childId)
   }

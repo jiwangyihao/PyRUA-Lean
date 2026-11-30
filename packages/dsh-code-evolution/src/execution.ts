@@ -13,6 +13,7 @@ import { original } from './identity.js'
 import { requirePrivateRepo } from './isolation.js'
 import { usagePrefix } from './assembly.js'
 import { parseRuntimeUsage } from './metering.js'
+import { SUBMIT_MODULE_CODE_TOOL, SUBMIT_MODULE_CODE_TOOL_SCHEMA } from './module-tool.js'
 
 const hash = (s:string) => createHash('sha256').update(s).digest('hex')
 interface CallArgs { code:string; declare?:DeclareFunctionRequest[]; improve?:ImproveFunctionRequest[] }
@@ -105,7 +106,16 @@ export class EvolutionExecution {
   wrap(inner: ToolExecutor): ToolExecutor {
     return {
       sections: [...(inner.sections ?? []), {name:'code-evolution:authoring',order:5100,text:authoring(this.language),interpolate:false}],
-      describe: tools => inner.describe(tools),
+      describe: tools => {
+        const base = inner.describe(tools)
+        if (base.schemas.some(schema => schema.name === SUBMIT_MODULE_CODE_TOOL)) return base
+        return {
+          schemas: [...base.schemas, SUBMIT_MODULE_CODE_TOOL_SCHEMA],
+          ...(base.knownNames !== undefined
+            ? { knownNames: base.knownNames.includes(SUBMIT_MODULE_CODE_TOOL) ? base.knownNames : [...base.knownNames, SUBMIT_MODULE_CODE_TOOL] }
+            : {}),
+        }
+      },
       execute: async input => {
         if (!input.agent) return inner.execute(input)
         const agent=input.agent, batch=new Map<string,Run>()
