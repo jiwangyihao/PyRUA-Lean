@@ -172,28 +172,44 @@ export function installExecutionHooks(
 
 const OPTIONAL_RUN_CODE_CONTROLS = ['timeoutMs', 'sandbox_permissions', 'justification'] as const
 
-/** Strip explicit JSON null on optional PTC control keys emitted by strict-schema models. */
-export function stripNullRunCodeControls(executor: ToolExecutor): ToolExecutor {
+/** Strip explicit JSON null and strict-schema no-op default sandbox controls on optional PTC control keys. */
+export function stripNullRunCodeControls(executor: ToolExecutor, activeSandboxMode?: () => string | undefined): ToolExecutor {
   return {
     ...(executor.sections ? { sections: executor.sections } : {}),
     describe: tools => executor.describe(tools),
-    execute: input => executor.execute({
-      ...input,
-      calls: input.calls.map(call => {
-        if (call.name !== 'run_code') return call
-        let parsed: unknown
-        try { parsed = JSON.parse(call.arguments) } catch { return call }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return call
-        const record = parsed as Record<string, unknown>
-        if (!OPTIONAL_RUN_CODE_CONTROLS.some(key => record[key] === null)) return call
-        const normalized: Record<string, unknown> = {}
-        for (const [key, value] of Object.entries(record)) {
-          if (value === null && (OPTIONAL_RUN_CODE_CONTROLS as readonly string[]).includes(key)) continue
-          normalized[key] = value
-        }
-        return { ...call, arguments: JSON.stringify(normalized) }
-      }),
-    }),
+    execute: input => {
+      const currentMode = activeSandboxMode?.()
+      return executor.execute({
+        ...input,
+        calls: input.calls.map(call => {
+          if (call.name !== 'run_code') return call
+          let parsed: unknown
+          try { parsed = JSON.parse(call.arguments) } catch { return call }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return call
+          const record = parsed as Record<string, unknown>
+          const blankJustification = typeof record.justification === 'string' && record.justification.trim().length === 0
+          const noJustification = record.justification === undefined || record.justification === null || blankJustification
+          const noOpSandboxDefault = typeof currentMode === 'string' && record.sandbox_permissions === currentMode && noJustification
+          const dropKeys = new Set<string>()
+          for (const key of OPTIONAL_RUN_CODE_CONTROLS) {
+            if (record[key] === null) dropKeys.add(key)
+          }
+          if (noOpSandboxDefault) {
+            dropKeys.add('sandbox_permissions')
+            if (blankJustification) dropKeys.add('justification')
+          } else if (blankJustification && (record.sandbox_permissions === undefined || record.sandbox_permissions === null)) {
+            dropKeys.add('justification')
+          }
+          if (!dropKeys.size) return call
+          const normalized: Record<string, unknown> = {}
+          for (const [key, value] of Object.entries(record)) {
+            if (dropKeys.has(key)) continue
+            normalized[key] = value
+          }
+          return { ...call, arguments: JSON.stringify(normalized) }
+        }),
+      })
+    },
   }
 }
 
@@ -320,7 +336,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           slot.install(spec.language === 'python' ? pythonPrelude(spec.data_mode)
             : typescriptPrelude(interfaceTools(ready), spec.interface === 'injected'))
         }
-        const robotExecutor = stripNullRunCodeControls(spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor)
+        const robotExecutor = stripNullRunCodeControls(
+          spec?.interface === 'injected' ? new InjectedRoboExecutor(executor, injectedSdkText(interfaceTools(ready))) : executor,
+          () => scope.sandboxPolicy?.resolve({ session: agent.session })?.mode ?? runtime.sandboxMode,
+        )
         const compiler = evolution?.wrapExecutor(robotExecutor, scope) ?? robotExecutor
         scope.tools.setExecutor(system1?.wrapExecutor(compiler,
           admissionHost(gate, clock, () => verifySurface(), persist, spec?.language ?? 'typescript', evolution)) ?? compiler)

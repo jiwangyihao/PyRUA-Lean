@@ -293,13 +293,15 @@ test('TypeScript catalog surfaces compact referenced option/return contracts and
 test('code-evolution executor strips explicit null optional run_code control args without affecting valid or invalid non-null values', async t => {
   const { service } = await setup(t, 'typescript')
   const seen = []
+  const scope = new Context()
+  scope.provide('ptcRuntime', { sandboxMode: 'workspace-write' })
   const wrapped = service.wrapExecutor({
     describe: tools => ({ schemas: tools, sections: [] }),
     async execute(input) {
       seen.push(input.calls.map(c => JSON.parse(c.arguments)))
       return { results: [], concluded: false, additionalContexts: [] }
     },
-  }, new Context())
+  }, scope)
   await wrapped.execute({
     agent: { id: 'a1' },
     signal: new AbortController().signal,
@@ -309,10 +311,22 @@ test('code-evolution executor strips explicit null optional run_code control arg
     }, {
       type: 'tool-call', id: 'c2', name: 'run_code',
       arguments: JSON.stringify({ code: 'return 2', description: 'test2', timeoutMs: 5000, sandbox_permissions: 'workspace-write', justification: 'ok' }),
+    }, {
+      type: 'tool-call', id: 'c3', name: 'run_code',
+      arguments: JSON.stringify({ code: 'return 3', description: 'strict-schema noop default', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: '' }),
+    }, {
+      type: 'tool-call', id: 'c4', name: 'run_code',
+      arguments: JSON.stringify({ code: 'return 4', description: 'real escalation without justification must stay unstripped', sandbox_permissions: 'danger-full-access', justification: '' }),
+    }, {
+      type: 'tool-call', id: 'c5', name: 'run_code',
+      arguments: JSON.stringify({ code: 'return 5', description: 'blank justification with null permissions', sandbox_permissions: null, justification: '   ' }),
     }],
   })
   assert.deepEqual(seen[0][0], { code: 'return 1', description: 'test' })
   assert.deepEqual(seen[0][1], { code: 'return 2', description: 'test2', timeoutMs: 5000, sandbox_permissions: 'workspace-write', justification: 'ok' })
+  assert.deepEqual(seen[0][2], { code: 'return 3', description: 'strict-schema noop default', timeoutMs: 120000 })
+  assert.deepEqual(seen[0][3], { code: 'return 4', description: 'real escalation without justification must stay unstripped', sandbox_permissions: 'danger-full-access', justification: '' })
+  assert.deepEqual(seen[0][4], { code: 'return 5', description: 'blank justification with null permissions' })
 })
 
 for (const language of ['python', 'typescript']) {

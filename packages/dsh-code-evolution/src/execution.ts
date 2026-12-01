@@ -127,7 +127,7 @@ export class EvolutionExecution {
     }, { surfaceOp: 'append' })
   }
 
-  wrap(inner: ToolExecutor): ToolExecutor {
+  wrap(inner: ToolExecutor, scope?: Context): ToolExecutor {
     return {
       sections: [...(inner.sections ?? []), {name:'code-evolution:authoring',order:5100,text:authoring(this.language),interpolate:false}],
       describe: tools => {
@@ -143,6 +143,10 @@ export class EvolutionExecution {
       execute: async input => {
         if (!input.agent) return inner.execute(input)
         const agent=input.agent, batch=new Map<string,Run>()
+        const policySvc = (scope?.get('sandboxPolicy') ?? agent.ctx?.get('sandboxPolicy')) as { resolve?: (req: { session?: unknown }) => { mode?: string } } | undefined
+        const runtime = (scope?.get('ptcRuntime') ?? agent.ctx?.get('ptcRuntime')) as PtcRuntime | undefined
+        const resolvedPolicyMode = typeof policySvc?.resolve === 'function' ? policySvc.resolve({ session: agent.session })?.mode : undefined
+        const activeSandboxMode = typeof resolvedPolicyMode === 'string' ? resolvedPolicyMode : (typeof runtime?.sandboxMode === 'string' ? runtime.sandboxMode : undefined)
         const calls=input.calls.map(call=>{
           if (call.name!==this.root) return call
           let a
@@ -151,10 +155,18 @@ export class EvolutionExecution {
           if (batch.has(call.id)) throw new Error('Duplicate code-evolution tool identity')
           batch.set(call.id,{id:call.id,agent,args:a,changedModules:new Set()})
           const hasSideFields = 'declare' in a || 'improve' in a
-          const nullControls = ['timeoutMs', 'sandbox_permissions', 'justification'].filter(key => a[key] === null)
-          if (!hasSideFields && !nullControls.length) return call
+          const blankJustification = typeof a.justification === 'string' && a.justification.trim().length === 0
+          const noJustification = a.justification === undefined || a.justification === null || blankJustification
+          const noOpSandboxDefault = activeSandboxMode !== undefined && a.sandbox_permissions === activeSandboxMode && noJustification
+          const stripControls = ['timeoutMs', 'sandbox_permissions', 'justification'].filter(key => {
+            if (a[key] === null) return true
+            if (key === 'sandbox_permissions' && noOpSandboxDefault) return true
+            if (key === 'justification' && blankJustification && (a.sandbox_permissions === undefined || a.sandbox_permissions === null || noOpSandboxDefault)) return true
+            return false
+          })
+          if (!hasSideFields && !stripControls.length) return call
           const {declare:_declarations,improve:_improvements,...ordinary}=a
-          for (const key of nullControls) delete ordinary[key]
+          for (const key of stripControls) delete ordinary[key]
           return {...call, arguments:JSON.stringify(ordinary)}
         })
         try {

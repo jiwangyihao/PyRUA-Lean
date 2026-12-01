@@ -75,7 +75,7 @@ test('stripNullRunCodeControls removes explicit null optional control keys witho
       return { results: [], concluded: false, additionalContexts: [] }
     },
   }
-  const wrapped = stripNullRunCodeControls(inner)
+  const wrapped = stripNullRunCodeControls(inner, () => 'workspace-write')
   assert.deepEqual(wrapped.sections, inner.sections)
   assert.deepEqual(wrapped.describe(['x']), { schemas: ['x'] })
   await wrapped.execute({
@@ -83,11 +83,15 @@ test('stripNullRunCodeControls removes explicit null optional control keys witho
       { type: 'tool-call', id: '1', name: 'run_code', arguments: JSON.stringify({ code: '1', description: 'd', timeoutMs: null, sandbox_permissions: null, justification: null }) },
       { type: 'tool-call', id: '2', name: 'run_code', arguments: JSON.stringify({ code: '2', description: 'd', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: 'needed' }) },
       { type: 'tool-call', id: '3', name: 'other', arguments: JSON.stringify({ timeoutMs: null }) },
+      { type: 'tool-call', id: '4', name: 'run_code', arguments: JSON.stringify({ code: '4', description: 'd', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: '' }) },
+      { type: 'tool-call', id: '5', name: 'run_code', arguments: JSON.stringify({ code: '5', description: 'd', sandbox_permissions: 'danger-full-access', justification: '' }) },
     ],
   })
   assert.deepEqual(forwarded[0], [
     { code: '1', description: 'd' },
     { code: '2', description: 'd', timeoutMs: 120000, sandbox_permissions: 'workspace-write', justification: 'needed' },
     { timeoutMs: null },
+    { code: '4', description: 'd', timeoutMs: 120000 },
+    { code: '5', description: 'd', sandbox_permissions: 'danger-full-access', justification: '' },
   ])
 })

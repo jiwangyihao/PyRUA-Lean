@@ -154,7 +154,7 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     repositoryTools: () => rawConfig.registerRepoTools === false ? [] : repositoryTools(service),
     ownsChild: id => ownsReadOnlyFork(ctx,id),
     executionScope: scope => execution.context(scope),
-    wrapExecutor: executor => execution.wrap(executor),
+    wrapExecutor: (executor, scope) => execution.wrap(executor, scope),
     attachScope(scope) {
       const detach = streams?.attachScope(scope)
       const detachGuard = scope.tools?.guard?.(exec =>
