@@ -329,7 +329,7 @@ for (const language of ['python', 'typescript']) {
     assert.match(guidance.text, /non-arrival, stall, lost contact\/hold, premature termination/)
     assert.match(guidance.text, /ok\/reached, failedStage, reason/)
     assert.match(guidance.text, /Before invoking a cataloged function for the first time in the current session/)
-    assert.match(guidance.text, /proactively evolve it with @improve in that same turn before calling it/)
+    assert.match(guidance.text, /NEVER invoke `@improve` in response to a physical slip, missed target, alignment retry, external disturbance, or minor parameter tweak/)
     assert.match(guidance.text, /Use @improve with an explicit generalize or parameterize direction/)
     assert.match(guidance.text, /abandoning skills for repeated raw primitive turns/)
     assert.match(guidance.text, /cohesive multi-stage, rule-guarded action phases/)
