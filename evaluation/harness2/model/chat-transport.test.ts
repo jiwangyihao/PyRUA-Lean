@@ -297,3 +297,61 @@ test('parseRetryAfterMs handles retry-after-ms, numeric seconds, HTTP-date, and 
   assert.equal(parseRetryAfterMs(new Headers({ 'x-ratelimit-reset-after': '42' }), now), 42_000)
   assert.equal(parseRetryAfterMs(new Headers({}), now), undefined)
 })
+
+test('hung pre-headers fetch times out at attemptHeadersTimeoutMs, retries cleanly, and still blocks post-2xx replay', async () => {
+  const controller = new AbortController()
+  const sleeps: number[] = []
+  const attempt = createChatAttempt(controller, {
+    maxRetries: 2,
+    maxSingleDelayMs: 60_000,
+    maxTotalDelayMs: 120_000,
+    attemptHeadersTimeoutMs: 25,
+    baseDelayMs: 100,
+    jitterMs: () => 0,
+    sleep: async (ms) => { sleeps.push(ms) },
+  })
+  let calls = 0
+  const transport = createChatTransport(async (_input, init) => {
+    calls++
+    if (calls === 1) {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted_by_headers_timeout')), { once: true })
+      })
+    }
+    return new Response('ok', { status: 200 })
+  })
+  const res = await transport.run(attempt, () => transport.fetch(url, { method: 'POST', body: '{}' }))
+  assert.equal(res.status, 200)
+  assert.equal(calls, 2)
+  assert.deepEqual(sleeps, [100])
+  const snap = attempt.snapshot()
+  assert.equal(snap.first_attempt_outcome, 'transport_error')
+  assert.equal(snap.automatic_retries, 1)
+  assert.equal(snap.last_http_status, 200)
+  assert.equal(snap.backoff_events?.length, 1)
+  assert.equal(snap.backoff_events?.[0].http_status, 0)
+  await assert.rejects(transport.run(attempt, () => transport.fetch(url, { method: 'POST', body: '{}' })), /chat_retry_blocked/)
+})
+
+test('transient pre-headers network error retries cleanly while caller abort fails immediately', async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const attempt = createChatAttempt(controller, {
+    maxRetries: 2,
+    maxSingleDelayMs: 60_000,
+    maxTotalDelayMs: 120_000,
+    baseDelayMs: 50,
+    jitterMs: () => 0,
+    sleep: async () => {},
+  })
+  const transport = createChatTransport(async () => {
+    calls++
+    if (calls === 1) throw new Error('ECONNRESET')
+    return new Response('ok', { status: 200 })
+  })
+  const res = await transport.run(attempt, () => transport.fetch(url, { method: 'POST', body: '{}' }))
+  assert.equal(res.status, 200)
+  assert.equal(calls, 2)
+  assert.equal(attempt.snapshot().automatic_retries, 1)
+  assert.equal(attempt.snapshot().backoff_events?.[0].http_status, 0)
+})

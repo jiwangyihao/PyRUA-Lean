@@ -18,12 +18,14 @@ export interface BackoffEvent {
 }
 
 export interface PreResponseBackoffOptions {
-  /** Max automatic pre-response retries on transient HTTP 429/408/5xx (0 = disabled). */
+  /** Max automatic pre-response retries on transient HTTP 429/408/5xx or pre-headers stalls (0 = disabled). */
   maxRetries: number
   /** Max wait for a single retry (ms). Server hints exceeding this fail fast. */
   maxSingleDelayMs: number
   /** Max cumulative backoff wait across all retries for one request (ms). */
   maxTotalDelayMs: number
+  /** Optional per-attempt ceiling (ms) waiting for initial HTTP response headers before retrying. */
+  attemptHeadersTimeoutMs?: number
   /** Fallback base delay (ms) when no server Retry-After header is present. */
   baseDelayMs?: number
   /** Optional jitter (ms) added after delay/Retry-After to clear window boundaries. */
@@ -32,17 +34,19 @@ export interface PreResponseBackoffOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }
 
-export const DEFAULT_MAIN_BACKOFF_POLICY: Readonly<Pick<PreResponseBackoffOptions, 'maxRetries' | 'maxSingleDelayMs' | 'maxTotalDelayMs' | 'baseDelayMs'>> = Object.freeze({
+export const DEFAULT_MAIN_BACKOFF_POLICY: Readonly<Pick<PreResponseBackoffOptions, 'maxRetries' | 'maxSingleDelayMs' | 'maxTotalDelayMs' | 'attemptHeadersTimeoutMs' | 'baseDelayMs'>> = Object.freeze({
   maxRetries: 6,
   maxSingleDelayMs: 360_000,
   maxTotalDelayMs: 600_000,
+  attemptHeadersTimeoutMs: 60_000,
   baseDelayMs: 5_000,
 })
 
-export const DEFAULT_PREWRITE_BACKOFF_POLICY: Readonly<Pick<PreResponseBackoffOptions, 'maxRetries' | 'maxSingleDelayMs' | 'maxTotalDelayMs' | 'baseDelayMs'>> = Object.freeze({
+export const DEFAULT_PREWRITE_BACKOFF_POLICY: Readonly<Pick<PreResponseBackoffOptions, 'maxRetries' | 'maxSingleDelayMs' | 'maxTotalDelayMs' | 'attemptHeadersTimeoutMs' | 'baseDelayMs'>> = Object.freeze({
   maxRetries: 2,
   maxSingleDelayMs: 30_000,
   maxTotalDelayMs: 45_000,
+  attemptHeadersTimeoutMs: 25_000,
   baseDelayMs: 3_000,
 })
 
@@ -209,6 +213,7 @@ export function createChatAttempt(controller: AbortController, backoff?: PreResp
       const sleepImpl = backoff?.sleep ?? defaultAbortableSleep
       const jitterImpl = backoff?.jitterMs ?? (() => 1000 + Math.floor(Math.random() * 2000))
       const baseDelayMs = backoff?.baseDelayMs ?? 5_000
+      const headersTimeoutMs = backoff?.attemptHeadersTimeoutMs
       const bodyReplayable = !(input instanceof Request && input.body !== null)
 
       for (let retry = 0; ; retry++) {
@@ -216,15 +221,51 @@ export function createChatAttempt(controller: AbortController, backoff?: PreResp
         dispatched++
         if (retry === 0) firstOutcome = 'pending'
         let response: Response
+        const attemptController = backoffEnabled && headersTimeoutMs && headersTimeoutMs > 0 ? new AbortController() : undefined
+        const headersTimer = attemptController
+          ? setTimeout(() => attemptController.abort(new Error('chat_headers_timeout')), headersTimeoutMs)
+          : undefined
+        const attemptInit = attemptController
+          ? { ...(init ?? {}), signal: AbortSignal.any([sleepSignal, attemptController.signal]) }
+          : init
         try {
           // Do not inspect, copy, log or rewrite provider bodies/headers/credentials.
-          response = await implementation(input, init)
+          response = await implementation(input, attemptInit)
+          if (headersTimer !== undefined) clearTimeout(headersTimer)
           if (firstHttpStatus === null) firstHttpStatus = response.status
           lastHttpStatus = response.status
           if (retry === 0) firstOutcome = 'response'
         } catch (error) {
+          if (headersTimer !== undefined) clearTimeout(headersTimer)
           if (retry === 0) firstOutcome = 'transport_error'
-          throw error
+          const canRetryTransport = backoffEnabled
+            && !sleepSignal.aborted
+            && retry < backoff.maxRetries
+            && bodyReplayable
+          if (!canRetryTransport) throw error
+          const jitter = Math.max(0, Math.floor(jitterImpl()))
+          const desiredMs = Math.min(backoff.maxSingleDelayMs, baseDelayMs * (2 ** retry) + jitter)
+          if (totalBackoffMs + desiredMs > backoff.maxTotalDelayMs) throw error
+          const sleepStart = Date.now()
+          backingOff = true
+          try {
+            await sleepImpl(desiredMs, sleepSignal)
+          } finally {
+            backingOff = false
+            const sleepEnd = Date.now()
+            const sleptMs = Math.max(0, sleepEnd - sleepStart)
+            totalBackoffMs += sleptMs
+            backoffEvents.push({
+              attempt: retry + 1,
+              http_status: 0,
+              retry_after_ms: null,
+              slept_ms: sleptMs,
+              started_at: new Date(sleepStart).toISOString(),
+              ended_at: new Date(sleepEnd).toISOString(),
+            })
+          }
+          automaticRetries++
+          continue
         }
 
         if (!backoffEnabled || response.ok || retry >= backoff.maxRetries || !bodyReplayable || !isRetryablePreResponseStatus(response.status)) {
