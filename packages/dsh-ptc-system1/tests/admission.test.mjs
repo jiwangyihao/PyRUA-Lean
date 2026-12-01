@@ -2134,3 +2134,50 @@ test('admission Config defaults evaluateTimeoutMs to 25_000 and decide() surface
     await f.dispose()
   }
 })
+
+test('cleanupRacing preserves pending externalCancelReason instead of overwriting with generic main-won race reason', async () => {
+  const prewriteStarted = Promise.withResolvers()
+  const mainRelease = Promise.withResolvers()
+  let mainStreamCount = 0
+
+  const f = await raceFixture({
+    async *onStream(request) {
+      if (request.purpose === 'system1-prewrite') {
+        prewriteStarted.resolve()
+        await new Promise((_resolve, reject) => {
+          if (request.signal?.aborted) reject(request.signal.reason)
+          else request.signal?.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+        })
+        return
+      }
+      if (request.purpose === 'system1-monitor') {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ stop: false, reason: 'ok' }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      mainStreamCount++
+      if (mainStreamCount === 2) await mainRelease.promise
+      const args = JSON.stringify({ code: `await tools.act({ id: ${mainStreamCount} });`, description: `Main turn ${mainStreamCount}` })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`main-${mainStreamCount}`), name: 'run_code', arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+    async action() { await prewriteStarted.promise },
+  })
+  try {
+    await f.runMainStream()
+    await f.execute('await tools.act({ id: 1 });', ToolCallId('main-1'))
+    const turn2Promise = f.runMainStream()
+    // Simulate mid-race external monitor stop reason before main stream finishes.
+    f.service.cancelAdmission(f.agent.id, 'fault_category=collision_or_stuck; must_stop=0.94; stop=true')
+    mainRelease.resolve()
+    await turn2Promise
+    const adm = f.events('plugin:dsh-ptc-system1/admission').at(-1)
+    assert.equal(adm.data.verdict.admit, false)
+    assert.equal(adm.data.verdict.reason, 'fault_category=collision_or_stuck; must_stop=0.94; stop=true')
+  } finally {
+    mainRelease.resolve()
+    await f.dispose()
+  }
+})

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createDeveloperMessage } from '@deepseek-ai/dsh-llm'
 import type { PtcRuntime, PtcRunSpec, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
 import type { ToolExecutor } from '@deepseek-ai/dsh-tools'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
@@ -15,9 +16,15 @@ import { usagePrefix } from './assembly.js'
 import { parseRuntimeUsage } from './metering.js'
 import { SUBMIT_MODULE_CODE_TOOL, SUBMIT_MODULE_CODE_TOOL_SCHEMA } from './module-tool.js'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'code-evolution': { readonly kind: 'code-evolution'; readonly form: 'catalog' }
+  }
+}
+
 const hash = (s:string) => createHash('sha256').update(s).digest('hex')
 interface CallArgs { code:string; declare?:DeclareFunctionRequest[]; improve?:ImproveFunctionRequest[] }
-interface Run { agent:Agent; id:string; args:CallArgs }
+interface Run { agent:Agent; id:string; args:CallArgs; changedModules:Set<string> }
 function authoring(language: RepoLanguage): string {
   const example = language === 'python' ? [
     '```python',
@@ -101,7 +108,24 @@ export class EvolutionExecution {
   private readonly active = new AsyncLocalStorage<Run>()
   constructor(private readonly root: string, private readonly repoDir: string, private readonly streams: StreamingCodeEvolutionSession | undefined,
     private readonly resolve: (run:Run,signal:AbortSignal,flight:EvolutionFlight|undefined,nonce:string)=>Promise<ResolveResult>,
-    private readonly governance: GovernanceService, private readonly language: RepoLanguage) {}
+    private readonly governance: GovernanceService, private readonly language: RepoLanguage,
+    private readonly formatCatalogDelta?: (modulePaths: ReadonlySet<string>) => Promise<string>) {}
+
+  private async appendCatalogDelta(agent: Agent, changedModules: ReadonlySet<string>, log?: { turn?: number; step?: number }): Promise<void> {
+    if (!changedModules.size || !this.formatCatalogDelta) return
+    const session = agent.session ? original(agent.session) : undefined
+    if (!session || typeof session.append !== 'function') return
+    const text = await this.formatCatalogDelta(changedModules)
+    if (!text) return
+    session.append('developer/message', {
+      turn: log?.turn ?? 1,
+      step: log?.step ?? 1,
+      message: createDeveloperMessage({
+        source: { kind: 'code-evolution', form: 'catalog' },
+        content: [{ type: 'text', text }],
+      }),
+    }, { surfaceOp: 'append' })
+  }
 
   wrap(inner: ToolExecutor): ToolExecutor {
     return {
@@ -125,7 +149,7 @@ export class EvolutionExecution {
           try { a=JSON.parse(call.arguments) } catch { return call } // PTC reports malformed JSON.
           if (!a || typeof a.code!=='string') return call
           if (batch.has(call.id)) throw new Error('Duplicate code-evolution tool identity')
-          batch.set(call.id,{id:call.id,agent,args:a})
+          batch.set(call.id,{id:call.id,agent,args:a,changedModules:new Set()})
           const hasSideFields = 'declare' in a || 'improve' in a
           const nullControls = ['timeoutMs', 'sandbox_permissions', 'justification'].filter(key => a[key] === null)
           if (!hasSideFields && !nullControls.length) return call
@@ -133,7 +157,15 @@ export class EvolutionExecution {
           for (const key of nullControls) delete ordinary[key]
           return {...call, arguments:JSON.stringify(ordinary)}
         })
-        try { return await this.batches.run(batch,()=>inner.execute({...input,calls})) }
+        try {
+          const result = await this.batches.run(batch,()=>inner.execute({...input,calls}))
+          const changedModules = new Set<string>()
+          for (const run of batch.values()) {
+            for (const modulePath of run.changedModules) changedModules.add(modulePath)
+          }
+          await this.appendCatalogDelta(agent, changedModules, input.log)
+          return result
+        }
         finally {
           // If a guard blocked a call it never reached materialize(). Discard
           // its unpublished tasks rather than letting them outlive this step.
@@ -179,6 +211,10 @@ export class EvolutionExecution {
       catch(error) { return {logs:[],error:{kind:spec.signal?.aborted?'abort':deadline?.aborted?'timeout':'exception',message:`Code Evolution: ${error instanceof Error?error.message:String(error)}`}} }
       signal.throwIfAborted()
       const {summary}=planned
+      for (const symbol of [...summary.implemented, ...summary.improved]) {
+        const dot = symbol.id.lastIndexOf('.')
+        if (dot > 0) run.changedModules.add(symbol.id.slice(0, dot))
+      }
       const waitMs=performance.now()-start
       appendPluginRecord(original(run.agent.session), 'plugin:dsh-code-evolution/materialized',{callId:run.id,originalSha256:hash(JSON.stringify(run.args)),executableSha256:hash(planned.executableCode),handoff:!!lease,waitMs,
         reused:[...summary.reused],implemented:summary.implemented.map(s=>s.id),improved:summary.improved.map(s=>s.id)})

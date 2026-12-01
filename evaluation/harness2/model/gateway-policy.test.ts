@@ -1,6 +1,6 @@
 import { test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, LEGACY_MAIN_SELECTOR, readJsonBody, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
+import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, LEGACY_MAIN_SELECTOR, normalizeTailDeveloperMessages, readJsonBody, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 
 const expected = Buffer.from('Bearer local-test-bearer-not-a-provider-credential')
 const request = (path: string, headers: HeadersInit = {}, method = 'POST') => new Request(`http://127.0.0.1${path}`, { method, headers })
@@ -116,4 +116,17 @@ test('unknown exceptions and SSE provider errors never expose raw upstream diagn
   assert.equal(text.includes('"arguments":"abc"'), true)
   assert.equal(text.includes('[DONE]'), true)
   assert.equal(text.includes('upstream_error'), true)
+})
+
+test('normalizeTailDeveloperMessages keeps leading system messages intact and converts non-leading system updates to developer', () => {
+  const messages = [
+    { role: 'system', content: 'immutable system prompt' },
+    { role: 'user', content: 'task prompt' },
+    { role: 'assistant', content: 'calling tool' },
+    { role: 'tool', tool_call_id: 'c1', content: 'result' },
+    { role: 'system', content: 'Skill Repository Update: skills/bump.bump' },
+    { role: 'developer', content: 'already developer' },
+  ]
+  normalizeTailDeveloperMessages(messages)
+  assert.deepEqual(messages.map(m => m.role), ['system', 'user', 'assistant', 'tool', 'developer', 'developer'])
 })

@@ -63,6 +63,27 @@ export function sessionCacheKey(session: string) {
   return `s1-${createHash('sha256').update(session).digest('hex')}`
 }
 
+/**
+ * DSH projects `developer/message` into chat-completions `{ role: "system" }` messages.
+ * Leading system messages stay `system` (forming the immutable system prompt / `instructions`),
+ * while any non-leading `system` message (appearing after a non-system message) is normalized
+ * to `developer` so downstream Responses/Codex adapters keep it in place at the conversation
+ * tail instead of hoisting it into `instructions` and invalidating the KV-cache prefix.
+ */
+export function normalizeTailDeveloperMessages(messages: unknown): void {
+  if (!Array.isArray(messages)) return
+  let seenNonSystem = false
+  for (const message of messages) {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) continue
+    const record = message as { role?: unknown }
+    if (record.role === 'system') {
+      if (seenNonSystem) record.role = 'developer'
+    } else {
+      seenNonSystem = true
+    }
+  }
+}
+
 export function gatewayOptions(args: string[], environment: Record<string, string | undefined>) {
   let directory: string | undefined
   let authProvider = environment.PYRUA_DECISIONS_AUTH_PROVIDER

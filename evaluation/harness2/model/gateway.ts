@@ -14,7 +14,7 @@ import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
 import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
-import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, resolveSiwcCacheSession, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
+import { createSiwcTransport, createSiwcWireReceipt, prepareCodexChat, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, resolveSiwcCacheSession, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
 async function main() {
 const options = gatewayOptions(process.argv.slice(2), process.env)
@@ -51,7 +51,14 @@ const model = useSiwc ? siwcModel(registry.find('openai-codex', 'gpt-6-astra')) 
   registry.getAvailableForProviders(new Set(['openai-codex']))
     .find(candidate => `${candidate.provider}/${candidate.id}` === selector)
 if (!model || !model.input.includes('image')) throw new GatewayError(503, 'main_vision_route_unavailable')
-const mainEvidence = useSiwc ? siwcEvidence(options.codeEvolutionLow) : { code_evolution_low: false }
+if (!useSiwc && model.api !== 'openai-codex-responses') throw new GatewayError(503, 'main_non_sg_codex_required')
+const mainEvidence = useSiwc ? siwcEvidence(options.codeEvolutionLow) : {
+  code_evolution_low: false,
+  main_reasoning_effort: SIWC_REASONING_EFFORT,
+  main_reasoning_efforts: [SIWC_REASONING_EFFORT],
+  main_auth_provider: 'openai-codex',
+  main_api: model.api,
+}
 // getAll() excludes judge models; resolve the pinned Decisions catalog row directly.
 const decisions = createDecisionsRoute({
   storage, model: registry.find('openai', 'gpt-6-luna-decisions'),
@@ -108,13 +115,13 @@ const server = Bun.serve({
     try { body = await readJsonBody(request) } catch (error) { return gatewayError(error) }
     if (body?.model !== selector || !Array.isArray(body.messages)) return gatewayError(new GatewayError(400, 'invalid_chat_request'))
     let effort: SiwcReasoningEffort = SIWC_REASONING_EFFORT
-    if (useSiwc) {
-      try {
-        const cacheSession = resolveSiwcCacheSession(gatewaySessionId, request.headers, body, episodeRootSessions)
-        effort = prepareSiwcChat(body, cacheSession, request.headers, options.codeEvolutionLow)
-      }
-      catch (error) { return gatewayError(error) }
+    try {
+      const cacheSession = resolveSiwcCacheSession(gatewaySessionId, request.headers, body, episodeRootSessions)
+      effort = useSiwc
+        ? prepareSiwcChat(body, cacheSession, request.headers, options.codeEvolutionLow)
+        : prepareCodexChat(body, cacheSession, request.headers)
     }
+    catch (error) { return gatewayError(error) }
     const id = randomUUID()
     const started = Date.now()
     const controller = new AbortController()
@@ -126,8 +133,11 @@ const server = Bun.serve({
     const images = (body.messages ?? []).flatMap((message: any) => Array.isArray(message?.content) ? message.content : [])
       .filter((block: any) => block?.type === 'image_url').length
     record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true,
-      ...(useSiwc ? { main_reasoning_effort: effort, main_auth_provider: SIWC_POLICY.credential_namespace,
-        code_evolution_low: options.codeEvolutionLow } : {}), attribution })
+      main_reasoning_effort: effort,
+      main_auth_provider: useSiwc ? SIWC_POLICY.credential_namespace : 'openai-codex',
+      main_api: model.api,
+      code_evolution_low: useSiwc ? options.codeEvolutionLow : false,
+      attribution })
     let usage: any = null
     let responseId: string | null = null
     let toolDeltas = 0

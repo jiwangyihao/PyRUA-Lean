@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
@@ -104,7 +106,7 @@ for (const language of ['python', 'typescript']) {
     assert.deepEqual(ctx.tools.definitions(), definitions)
   })
 
-  for (const streaming of [false, true]) test(`${language}, streaming=${streaming}: every main prompt assembly sees fresh bounded repository contents without surface drift`, async t => {
+  for (const streaming of [false, true]) test(`${language}, streaming=${streaming}: system prompt catalog stays byte-immutable mid-episode while live repository and tail developer updates stay fresh`, async t => {
     const K = 512
     const { ctx, service, baseline, wrapped, store, detach } = await setup(t, language, { streaming, maxCatalogPromptChars: K })
     const definitions = ctx.tools.definitions()
@@ -114,38 +116,114 @@ for (const language of ['python', 'typescript']) {
       ...(baselineSchema.knownNames !== undefined ? { knownNames: [...baselineSchema.knownNames, SUBMIT_MODULE_CODE_TOOL] } : {}),
     }
     const empty = await ctx.systemPrompt.assemble()
-    assert.match(renderPrompt(empty), /Repository is empty.*Declare reusable helpers/)
+    const initialRendered = renderPrompt(empty)
+    assert.match(initialRendered, /Repository is empty.*Declare reusable helpers/)
     assert.deepEqual(empty.tools, expectedWrapped.schemas)
     const source = language === 'python'
       ? 'async def probe(value: float) -> float:\n    """Version one {{kept_literal}} in meters."""\n    return value\n'
       : '/** Version one {{kept_literal}} in meters. */\nexport async function probe(value: number): Promise<number> { return value; }\n'
     const first = await store.writeModule({ modulePath: 'skills/probe', source, expectedDigest: null, operation: 'implement', reason: 'public catalog fixture' })
+    // Same attached episode scope MUST keep the system prompt byte-identical so KV-cache never invalidates mid-episode.
+    const sameEpisodeAfterWrite = await ctx.systemPrompt.assemble()
+    assert.equal(renderPrompt(sameEpisodeAfterWrite), initialRendered)
+    assert.match(await service.formatCatalogSummary(), /skills\/probe\.probe/)
+    assert.match(await service.formatCatalogSummary(), /Version one \{\{kept_literal\}\}/)
+    // A fresh episode scope (warm start) snapshots the persisted repository once at episode start.
+    detach()
+    const detachWarm = service.attachScope(ctx)
+    t.after(detachWarm)
     const populated = await ctx.systemPrompt.assemble()
+    const warmRendered = renderPrompt(populated)
     const catalog = populated.sections.find(section => section.name === 'code-evolution:catalog')
     assert.ok(catalog.text.length <= K)
-    assert.match(renderPrompt(populated), /skills\/probe\.probe/)
-    assert.match(renderPrompt(populated), /Version one \{\{kept_literal\}\}/)
-    assert.doesNotMatch(renderPrompt(populated), /Repository is empty/)
+    assert.match(warmRendered, /skills\/probe\.probe/)
+    assert.match(warmRendered, /Version one \{\{kept_literal\}\}/)
+    assert.doesNotMatch(warmRendered, /Repository is empty/)
     assert.equal(await service.formatCatalogSummary(), catalog.text)
     const updatedSource = language === 'python'
       ? 'async def probe(value: float, tolerance: float = 0.02) -> float:\n    """Version two {{kept_literal}} in meters."""\n    return value + tolerance\n'
       : '/** Version two {{kept_literal}} in meters. */\nexport async function probe(value: number, tolerance = 0.02): Promise<number> { return value + tolerance; }\n'
     await store.writeModule({ modulePath: 'skills/probe', source: updatedSource, expectedDigest: first.record.digest, operation: 'improve', reason: 'public catalog update' })
-    const refreshed = await ctx.systemPrompt.assemble()
-    assert.match(renderPrompt(refreshed), /Version two \{\{kept_literal\}\}/)
-    assert.match(renderPrompt(refreshed), /tolerance/)
-    assert.doesNotMatch(renderPrompt(refreshed), /Version one/)
-    assert.equal(refreshed.sections.filter(section => section.name === 'code-evolution:catalog').length, 1)
-    assert.ok(refreshed.sections.find(section => section.name === 'code-evolution:catalog').text.length <= K)
-    assert.deepEqual(refreshed.tools, expectedWrapped.schemas)
+    const sameWarmAfterImprove = await ctx.systemPrompt.assemble()
+    assert.equal(renderPrompt(sameWarmAfterImprove), warmRendered)
+    assert.match(await service.formatCatalogSummary(), /Version two \{\{kept_literal\}\}/)
+    assert.match(await service.formatCatalogSummary(), /tolerance/)
+    assert.equal(sameWarmAfterImprove.sections.filter(section => section.name === 'code-evolution:catalog').length, 1)
+    assert.ok(sameWarmAfterImprove.sections.find(section => section.name === 'code-evolution:catalog').text.length <= K)
+    assert.deepEqual(sameWarmAfterImprove.tools, expectedWrapped.schemas)
     assert.deepEqual(wrapped.describe(definitions), expectedWrapped)
     const afterDefinitions = ctx.tools.definitions()
     assert.equal(afterDefinitions.length, definitions.length)
     for (const [index, definition] of definitions.entries()) assert.equal(afterDefinitions[index], definition)
-    detach()
+    detachWarm()
     const detached = await ctx.systemPrompt.assemble()
     assert.ok(!detached.sections.some(section => section.name === 'code-evolution:catalog'))
     assert.deepEqual(detached.tools, expectedWrapped.schemas)
+  })
+
+  test(`${language}: compiling a new skill appends a bounded tail developer/message after tool/result without mutating system prompt`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'evolution-dev-delta-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const workspaceDir = join(dir, 'workspace')
+    const ctx = new Context()
+    const promptPlugin = await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
+    const toolsPlugin = await ctx.plugin(ToolsService)
+    t.after(async () => { await toolsPlugin.dispose(); await promptPlugin.dispose() })
+    ctx.provide('workingDirectory', { async ensure() { return workspaceDir } })
+    ctx.provide('ptcRuntime', {
+      language, programFormat: language === 'typescript' ? 'function-body' : 'script', retainsState: false, isolation: 'test',
+      resolve: request => ({ ...request, timeoutMs: 10_000, sandboxPolicy: { mode: 'read-only', workspaceRoot: workspaceDir } }), async release() {},
+      async run() { return { logs: ['ok'], value: 42 } },
+    })
+    const service = createCodeEvolutionService(ctx, { repoDir: join(dir, 'private-repo'), language, streaming: false, maxCatalogPromptChars: 1024 })
+    service.setDispatcher({
+      name: 'mock-delta-dispatcher',
+      async implement() {
+        return {
+          summary: 'Implemented bump helper.',
+          source: language === 'python'
+            ? 'async def bump(value: float, delta: float = 0.1) -> float:\n    """Add delta to value."""\n    return value + delta\n'
+            : '/** Add delta to value. */\nexport async function bump(value: number, delta?: number): Promise<number> { return value + (delta ?? 0.1); }\n',
+        }
+      },
+      async improve() { throw new Error('unexpected improve') },
+    })
+    const wrapped = service.wrapExecutor(new PtcExecutor(service.executionScope(ctx), { maxParallelSubCalls: 1 }, () => 1), ctx)
+    ctx.tools.setExecutor(wrapped)
+    const detach = service.attachScope(ctx)
+    t.after(detach)
+
+    const beforePrompt = renderPrompt(await ctx.systemPrompt.assemble())
+    const session = Session.create(SessionId(`dev-delta-${language}`))
+    const agent = { id: `agent-${language}`, session, ctx, options: {} }
+    const code = language === 'python'
+      ? '# @module skills/bump\nasync def bump(value: float, delta: float = 0.1) -> float:\n    """Add delta to value."""\n    ...\n# === COMPOSITION ===\nawait bump(1.0)\n'
+      : '// @module skills/bump\n/** Add delta to value. */\ndeclare async function bump(value: number, delta?: number): Promise<number>;\n// === COMPOSITION ===\nawait bump(1.0);\n'
+    const execResult = await wrapped.execute({
+      agent,
+      log: { turn: 2, step: 3 },
+      signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: ToolCallId('call_delta_1'), name: 'run_code', arguments: JSON.stringify({ code, description: 'compile bump' }) }],
+    })
+    assert.equal(execResult.results[0].result.isError, false, JSON.stringify(execResult.results[0].result))
+
+    const afterPrompt = renderPrompt(await ctx.systemPrompt.assemble())
+    assert.equal(afterPrompt, beforePrompt, 'system prompt must remain byte-identical after compiling a new skill')
+
+    const events = session.snapshotEvents()
+    const toolResultIdx = events.findIndex(event => event.type === 'tool/result')
+    const devIdx = events.findIndex(event => event.type === 'developer/message')
+    assert.ok(toolResultIdx >= 0, 'expected tool/result event')
+    assert.ok(devIdx > toolResultIdx, 'developer/message catalog delta must be appended strictly after tool/result')
+    const devEvent = events[devIdx]
+    assert.equal(devEvent.data.turn, 2)
+    assert.equal(devEvent.data.step, 3)
+    assert.deepEqual(devEvent.data.message.source, { kind: 'code-evolution', form: 'catalog' })
+    const devText = devEvent.data.message.content[0].text
+    assert.ok(devText.length <= 1024)
+    assert.match(devText, /Skill Repository Update/)
+    assert.match(devText, /skills\/bump\.bump/)
+    assert.match(devText, /Add delta to value/)
   })
 }
 
@@ -317,7 +395,7 @@ test('subagent implementer and improver prompts encourage rule-based error handl
   })
 
   for (const prompt of [implementPrompt, improvePrompt]) {
-    assert.match(prompt, /20–45 lines/)
+    assert.match(prompt, /15–30 lines/)
     assert.match(prompt, /bloated class hierarchies/)
     assert.match(prompt, /unrequested duplicate \*WithOptions/)
     assert.match(prompt, /rule-based runtime error handling and parameterization/)

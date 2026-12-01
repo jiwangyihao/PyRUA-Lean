@@ -474,16 +474,17 @@ export class System1AdmissionCoordinator {
 
   private cleanupRacing(racing: RacingSpeculation, reason: string, recordAudit = false): void {
     const { pending } = racing
+    const effectiveReason = pending.externalCancelReason ?? pending.reason ?? reason
     if (recordAudit && !racing.admissionRecorded) {
       racing.admissionRecorded = true
       recordSystem1(pending.agent.session, 'plugin:dsh-ptc-system1/admission', {
         runId: pending.runId,
-        verdict: { admit: false, reason: reason.slice(0, MAX_REASON_CHARS), actualJudgment: false, evaluator: 'host-admission', latencyMs: 0 },
+        verdict: { admit: false, reason: effectiveReason.slice(0, MAX_REASON_CHARS), actualJudgment: false, evaluator: 'host-admission', latencyMs: 0 },
       })
     }
-    pending.reason ??= reason
-    pending.controller.abort(new Error(reason))
-    if (!pending.consumed) this.abortSpeculativeEvolution(pending.agent, pending.runId, new Error(reason))
+    pending.reason ??= effectiveReason
+    pending.controller.abort(new Error(effectiveReason))
+    if (!pending.consumed) this.abortSpeculativeEvolution(pending.agent, pending.runId, new Error(effectiveReason))
     if (this.pending.get(pending.agent.id) === pending) this.pending.delete(pending.agent.id)
   }
 

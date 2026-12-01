@@ -192,7 +192,12 @@ function summarizeTypeScriptContract(
   return ` [${bounded}]`
 }
 
-export function formatCatalogSummary(modules: readonly ModuleRecord[], layers: readonly string[], maxChars = Number.MAX_SAFE_INTEGER): string {
+export function formatCatalogSummary(
+  modules: readonly ModuleRecord[],
+  layers: readonly string[],
+  maxChars = Number.MAX_SAFE_INTEGER,
+  header = `Layered Code Repository (${layers.join(' -> ')}):`,
+): string {
   if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new RangeError('Catalog character budget must be a non-negative integer')
   if (!maxChars) return ''
   if (!modules.length) return `Repository is empty (layers: ${layers.join(' -> ')}). Declare reusable helpers for multi-step tasks to seed lower layers first.`.slice(0, maxChars)
@@ -207,7 +212,7 @@ export function formatCatalogSummary(modules: readonly ModuleRecord[], layers: r
     summary = summary.slice(0, Math.max(0, maxChars - marker.length)) + marker.slice(0, maxChars)
     return false
   }
-  if (!append(`Layered Code Repository (${layers.join(' -> ')}):`)) return summary
+  if (!append(header)) return summary
   for (const layer of layers) {
     let listed = false
     for (const mod of modules) {

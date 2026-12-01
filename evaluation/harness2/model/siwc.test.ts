@@ -7,7 +7,7 @@ import { getBundledModels } from '@oh-my-pi/pi-catalog/models'
 import { createChatAttempt } from './chat-transport'
 import { cleanChatErrors, GatewayError, gatewayError, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import type { SiwcTransport } from './siwc'
-import { createSiwcTransport, createSiwcWireReceipt, prepareSiwcChat, prepareSiwcWire, recordSiwcFailure, resolveSiwcCacheSession, siwcEvidence, siwcModel,
+import { createSiwcTransport, createSiwcWireReceipt, prepareCodexChat, prepareSiwcChat, prepareSiwcWire, recordSiwcFailure, resolveSiwcCacheSession, siwcEvidence, siwcModel,
   SIWC_BASE_URL, SIWC_MODEL, SIWC_POLICY, SIWC_PROVIDER, SIWC_RESPONSES_URL, SUBMIT_MODULE_CODE_LARK_GRAMMAR, SUBMIT_MODULE_CODE_TOOL } from './siwc'
 
 // All credentials, transports and SSE below are offline fixtures. No discovery,
@@ -86,6 +86,39 @@ test('SIWC local requests default to high and reject mismatched efforts before a
   for (const effort of ['low', 'medium', 'xhigh', 'max', 'ultra', 'none', null, 1]) {
     assert.throws(() => prepareSiwcChat({ reasoning_effort: effort }, 'session-a', new Headers(), false), { code: 'siwc_requires_high_effort' })
   }
+})
+
+test('non-SG openai-codex chat preparation shares prompt_cache_key, normalizes tail developer messages, and forces submit_module_code on attributed forks', () => {
+  const episodeRoots = new Map<string, string>()
+  const mainHeaders = new Headers({ 'x-dsh-session-id': 'main-session-1', 'x-pyrua-episode': 'ep-codex-1' })
+  const mainBody: Record<string, any> = {
+    messages: [
+      { role: 'system', content: 'base system prompt' },
+      { role: 'user', content: 'start task' },
+      { role: 'system', content: 'Skill Repository Update: skills/a.fn' },
+    ],
+    tools: [{ type: 'function', function: { name: 'run_code' } }, { type: 'function', function: { name: SUBMIT_MODULE_CODE_TOOL } }],
+  }
+  const mainCacheSession = resolveSiwcCacheSession('gw-1', mainHeaders, mainBody, episodeRoots)
+  assert.equal(prepareCodexChat(mainBody, mainCacheSession, mainHeaders), 'high')
+  assert.equal(mainBody.reasoning_effort, 'high')
+  assert.equal(mainBody.tool_choice, undefined)
+  assert.deepEqual(mainBody.messages.map((m: any) => m.role), ['system', 'user', 'developer'])
+
+  const childHeaders = new Headers({
+    'x-dsh-session-id': `code-evo-implementer-${forkUuid}`,
+    'x-pyrua-episode': 'ep-codex-1',
+    'x-pyrua-role': 'implementer',
+  })
+  const childBody: Record<string, any> = {
+    messages: [{ role: 'system', content: 'base system prompt' }, { role: 'user', content: 'implement skill' }],
+    tools: [...mainBody.tools],
+  }
+  const childCacheSession = resolveSiwcCacheSession('gw-1', childHeaders, childBody, episodeRoots)
+  assert.equal(prepareCodexChat(childBody, childCacheSession, childHeaders), 'high')
+  assert.equal(childBody.prompt_cache_key, mainBody.prompt_cache_key)
+  assert.deepEqual(childBody.tool_choice, { type: 'function', function: { name: SUBMIT_MODULE_CODE_TOOL } })
+  assert.equal(childBody.tools.length, 2)
 })
 
 test('ready and health policy evidence distinguishes the high default from scoped low dispatch', () => {

@@ -9,7 +9,7 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build'
 import { toModelSpec } from '@oh-my-pi/pi-catalog/provider-models/bundled-references'
 import type { FetchImpl } from '@oh-my-pi/pi-utils'
 import type { ChatAttempt } from './chat-transport'
-import { GatewayError, MAX_RESPONSE_BODY_BYTES, readJsonBody, safeId, sessionCacheKey } from './gateway-policy'
+import { GatewayError, MAX_RESPONSE_BODY_BYTES, normalizeTailDeveloperMessages, readJsonBody, safeId, sessionCacheKey } from './gateway-policy'
 
 export const SIWC_PROVIDER = 'openai-siwc-sg'
 export const SIWC_MODEL = 'gpt-6-astra'
@@ -120,6 +120,7 @@ export function resolveSiwcCacheSession(
 }
 
 export function prepareSiwcChat(body: Record<string, any>, session: string, headers: Headers, codeEvolutionLow: boolean): SiwcReasoningEffort {
+  normalizeTailDeveloperMessages(body.messages)
   const sessionId = headers.get('x-dsh-session-id') ?? ''
   const role = headers.get('x-pyrua-role')
   const toolFree = body.tools === undefined || (Array.isArray(body.tools) && body.tools.length === 0)
@@ -149,6 +150,27 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
   const cacheSession = isAttributedPrewrite && effort === 'low' ? `${session}:system1-prewrite` : session
   body.prompt_cache_key = sessionCacheKey(cacheSession).slice(3)
   return effort
+}
+
+/**
+ * Prepare standard non-SG `openai-codex/gpt-6-astra` chat requests with full KV-cache parity:
+ * tail `developer` normalization, shared episode `prompt_cache_key`, `high` reasoning effort,
+ * and forced `submit_module_code` tool choice on attributed code-evolution forks without mutating `tools[]`.
+ */
+export function prepareCodexChat(body: Record<string, any>, session: string, headers: Headers): SiwcReasoningEffort {
+  normalizeTailDeveloperMessages(body.messages)
+  const sessionId = headers.get('x-dsh-session-id') ?? ''
+  const role = headers.get('x-pyrua-role')
+  const native = NATIVE_CODE_EVO_SESSION_RE.exec(sessionId)
+  const isAttributedEvolution = !!native && (role === null || role === native[1])
+  if (body.reasoning_effort === undefined) {
+    body.reasoning_effort = SIWC_REASONING_EFFORT
+  }
+  if (isAttributedEvolution && body.tool_choice === undefined && hasNamedChatTool(body.tools, SUBMIT_MODULE_CODE_TOOL)) {
+    body.tool_choice = { type: 'function', function: { name: SUBMIT_MODULE_CODE_TOOL } }
+  }
+  body.prompt_cache_key = sessionCacheKey(session).slice(3)
+  return body.reasoning_effort === 'low' ? 'low' : SIWC_REASONING_EFFORT
 }
 
 function imageCount(value: unknown): number {

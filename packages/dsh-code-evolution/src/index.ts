@@ -88,8 +88,19 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     language,rootToolName,strictImproveContract:rawConfig.strictImproveContract,maxContextChars:maxPublicIntentChars,
     createFlight:(agent,signal)=>new EvolutionFlight(options(agent,signal)),
   })
+  const formatCatalogDelta = async (modulePaths: ReadonlySet<string>): Promise<string> => {
+    if (!maxCatalogPromptChars || !modulePaths.size) return ''
+    const modules = (await store.listModules()).filter(mod => modulePaths.has(mod.modulePath))
+    if (!modules.length) return ''
+    return formatCatalogSummary(
+      modules,
+      store.layers,
+      maxCatalogPromptChars,
+      `Skill Repository Update (${store.layers.join(' -> ')}; newly compiled/improved helpers — call directly by bare function name without redeclaring):`,
+    )
+  }
   const execution = new EvolutionExecution(rootToolName,store.rootDir,streams,(run,signal,flight,usageNonce) =>
-    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance,language)
+    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance,language,formatCatalogDelta)
 
   const service: CodeEvolutionService = {
     language,
@@ -151,11 +162,12 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
           ? `${SUBMIT_MODULE_CODE_TOOL} is reserved exclusively for code-evolution compiler subagents; use run_code instead.`
           : undefined,
       )
+      let frozenCatalog: string | undefined
       const detachCatalog = scope.on('system-prompt/assemble', async (_assembly, context, next) => {
         const presentation = await next()
         if (!maxCatalogPromptChars) return presentation
-        const catalog = formatCatalogSummary(await store.listModules(context.signal), store.layers, maxCatalogPromptChars)
-        return {...presentation, sections:[...presentation.sections, {name:'code-evolution:catalog',text:catalog,interpolate:false}]}
+        frozenCatalog ??= formatCatalogSummary(await store.listModules(context.signal), store.layers, maxCatalogPromptChars)
+        return {...presentation, sections:[...presentation.sections, {name:'code-evolution:catalog',text:frozenCatalog,interpolate:false}]}
       })
       return () => { detach?.(); detachGuard?.(); detachCatalog() }
     },
