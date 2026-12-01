@@ -6,6 +6,8 @@ official DeepSeek Harness AgentLoop, native PTC executor and Node runtime,
 with a persistent Python Robot Runtime. It does not offer alternate online
 Python-cell, Codex or native-tool modes.
 
+> **Harness 2.0 Production Recipe**: For the latest end-to-end build, non-SG gateway routing, 4-patch `episode.py` launch commands, Cold→Warm skill transfer, and verification checklist, see **[evaluation/harness2/RECIPE.md](evaluation/harness2/RECIPE.md)**.
+
 The upstream news, figures and performance tables retained below are historical
 project results, not measurements of this native PTC implementation. Local
 deterministic integration fixtures are not real-model or simulator benchmarks.

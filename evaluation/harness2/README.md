@@ -1,5 +1,7 @@
 # Harness 2 real-simulator evaluation
 
+> **Quickstart / Latest Recipe (`6b83b94+`)**: For the up-to-date end-to-end build, non-SG gateway routing, 4-patch `episode.py` launch commands, Cold→Warm skill transfer, and verification checklist, see **[RECIPE.md](RECIPE.md)**.
+
 This directory drives the **official DSH host** and a real RoboCasa365 simulator. In direct DAG mode the episode coordinator, DSH, PTC execution and simulator all run on the selected GPU node, without a scheduler. Only the OMP-backed model gateway stays on the controller. The earlier split deployment ran the coordinator and DSH on the controller. Neither mode uses a learned VLA or a substitute agent/tool loop.
 
 For the release-bound second audit, see [round-two mechanism results](round2-results.md) and [per-attempt evidence](round2-results.json). These are distinct from the original scored ablation.
