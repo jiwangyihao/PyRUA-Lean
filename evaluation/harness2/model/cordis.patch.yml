@@ -28,8 +28,8 @@
             baseURL: !!js process.env.PYRUALEAN_MODEL_BASE_URL
             defaultInput: [text, image]
             reasoning: !!js process.env.PYRUALEAN_MODEL_REASONING_EFFORT || 'low'
-            timeoutMs: 300000
-            streamIdleTimeoutMs: 300000
+            timeoutMs: 900000
+            streamIdleTimeoutMs: 900000
             compat:
               supportsUsageInStreaming: true
               supportsReasoningEffort: true

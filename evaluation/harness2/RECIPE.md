@@ -166,6 +166,7 @@ Inspect these four original artifacts after every episode:
    - For early-stop episodes, verify `System1StopError` / `stopped_early (actual_judgment=true)` with `must_stop >= 0.70` in the session log.
 4. **Controller `$RUN_DIR/requests.jsonl`**
    - Confirm `http_status: 200`, `transport.blocked_retries: 0`, and high prefix cache efficiency (`cached_tokens / input_tokens`, typically `85%–99%`).
+   - Inspect `rate_limit_backoff_ms` and `transport.backoff_events` if any pre-response `429`/`5xx` retries occurred; when editing demo videos, exclude pure `429` backoff waits from displayed elapsed timing.
 
 ---
 
@@ -174,7 +175,7 @@ Inspect these four original artifacts after every episode:
 | Symptom | Cause | Fix |
 |---|---|---|
 | `host_status: planner_error` + `stop_reason: host_control_failed` | Control-plane SSH session dropped mid-episode | Launch the remote episode supervisor detached (`setsid`/`nohup`) on the GPU node and poll independently. |
-| `HTTP 429` (`credit_balance_exhausted`) on `openai` | OpenAI Platform API credits exhausted | Add credits to the `openai` key (or switch Main back to Option A `openai-codex` and reserve the paid `openai` key strictly for System 1 Decisions). |
-| `HTTP 429` on `openai-codex` concurrent prewrite | Too many parallel lanes sharing one consumer OAuth account | Reduce concurrent lanes per `openai-codex` account (1–2 lanes) or use Option B (`openai/gpt-6-astra`). |
-| `chat_retry_blocked` (`Upstream replay blocked`) | Rare upstream SSE stream drop triggered an SDK retry blocked by `max_dispatches: 1` | Re-run a fresh seed; do not disable the anti-replay guard on scored runs. |
+| `HTTP 429` (`credit_balance_exhausted`) on `openai` | OpenAI Platform API credits exhausted | Add credits to the `openai` key (or keep Main on Option A `openai-codex` and reserve the paid `openai` key strictly for System 1 Decisions). |
+| `HTTP 429` (`turn_rate_limit_exceeded`) on `openai-codex` | Transient upstream capacity / per-window turn limit on shared OAuth account | Handled automatically by gateway pre-response backoff (up to `6` retries / `360s` single wait honoring `Retry-After`, with SSE `: keepalive` comments; `system1-prewrite` capped at `30s` single wait and abortable immediately). Pass `--request-timeout-s 900` to `demo_baseline.py` and limit concurrent lanes per OAuth account. |
+| `chat_retry_blocked` (`Upstream replay blocked`) | Post-2xx upstream SSE stream drop triggered an SDK replay blocked by the anti-replay guard | Re-run a fresh seed; never disable post-2xx anti-replay protection on scored runs. |
 | Low GPU free VRAM on shared node | Other cluster workloads occupying GPU memory | Re-check `nvidia-smi` free VRAM before launch and place only on GPUs with `>= 20 GiB` free. |

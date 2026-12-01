@@ -13,7 +13,7 @@ import { observedUsage, catalogEquivalentUsd, suppressUnknownUsage, chatUsageStr
 import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
 import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, OPENAI_MAIN_SELECTOR, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
-import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
+import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport, DEFAULT_MAIN_BACKOFF_POLICY, DEFAULT_PREWRITE_BACKOFF_POLICY } from './chat-transport'
 import { createSiwcTransport, createSiwcWireReceipt, prepareCodexChat, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, resolveSiwcCacheSession, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
 async function main() {
@@ -105,13 +105,23 @@ const billing = useOpenAi ? {
 const active = new Set<AbortController>()
 const episodeRootSessions = new Map<string, string>()
 
+const chatTransportPolicy = Object.freeze({
+  ...CHAT_TRANSPORT_POLICY,
+  max_dispatches: 1 + DEFAULT_MAIN_BACKOFF_POLICY.maxRetries,
+  retry_policy: 'pre_response_backoff_only',
+  pre_response_backoff: {
+    main: DEFAULT_MAIN_BACKOFF_POLICY,
+    prewrite: DEFAULT_PREWRITE_BACKOFF_POLICY,
+  },
+})
+
 const server = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 255, maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   error() { return gatewayError(new GatewayError(502, 'gateway_request_failed')) },
-  async fetch(request): Promise<Response> {
+  async fetch(request, bunServer): Promise<Response> {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return Response.json({ ready: true, gateway_session_id: gatewaySessionId, model: selector, billing, ...mainEvidence,
-      chat_transport: CHAT_TRANSPORT_POLICY,
+      chat_transport: chatTransportPolicy,
       decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }, { headers: { 'cache-control': 'no-store' } })
     const denied = guardRequest(request, expectedAuthorization)
     if (denied) return denied
@@ -123,6 +133,7 @@ const server = Bun.serve({
       return Response.json(body, { headers: { 'cache-control': 'no-store', 'x-pyrua-gateway-session': gatewaySessionId } })
     }
     if (path === '/v1/decisions') return decisions.route(request)
+    bunServer.timeout(request, 900)
     let body: any
     try { body = await readJsonBody(request) } catch (error) { return gatewayError(error) }
     if (body?.model !== selector || !Array.isArray(body.messages)) return gatewayError(new GatewayError(400, 'invalid_chat_request'))
@@ -136,12 +147,13 @@ const server = Bun.serve({
     catch (error) { return gatewayError(error) }
     const id = randomUUID()
     const started = Date.now()
+    const attribution = requestAttribution(request.headers)
+    const isPrewrite = attribution['x-pyrua-role'] === 'system1-prewrite'
     const controller = new AbortController()
-    const attempt = createChatAttempt(controller)
+    const attempt = createChatAttempt(controller, isPrewrite ? DEFAULT_PREWRITE_BACKOFF_POLICY : DEFAULT_MAIN_BACKOFF_POLICY)
     const wire = useSiwc ? createSiwcWireReceipt() : undefined
     active.add(controller)
-    const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(300_000)])
-    const attribution = requestAttribution(request.headers)
+    const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(isPrewrite ? 300_000 : 900_000)])
     const images = (body.messages ?? []).flatMap((message: any) => Array.isArray(message?.content) ? message.content : [])
       .filter((block: any) => block?.type === 'image_url').length
     record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true,
@@ -164,7 +176,8 @@ const server = Bun.serve({
       active.delete(controller)
       record({ type: 'result', id, response_id: responseId, status, http_status: httpStatus,
         transport: attempt.snapshot(), ...(wire ? { main_reasoning_effort: wire.reasoning_effort, wire } : {}),
-        elapsed_ms: Date.now() - started, first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
+        elapsed_ms: Date.now() - started, rate_limit_backoff_ms: attempt.backoffMs(),
+        first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
         first_tool_delta_ms: firstToolDeltaAt === null ? null : firstToolDeltaAt - started,
         tool_argument_deltas: toolDeltas, usage, usage_source: usage === null ? null : 'omp-provider-response',
         api_equivalent_usd: catalogEquivalentUsd(usage, prices), actual_charge_usd: null, billing_mode: billingMode })
@@ -222,7 +235,7 @@ const server = Bun.serve({
         observe(value)
       }, () => { doneSeen = true })).getReader()
       const stream = chatResponseStream(reader, {
-        signal, attempt,
+        signal, attempt, keepaliveIntervalMs: 15_000,
         onEnd(status) {
           finish(status === 'end' ? errorSeen ? 'provider-error' : doneSeen ? 'completed' : 'incomplete-stream' : status, upstream.status)
         },
@@ -243,7 +256,7 @@ const server = Bun.serve({
 })
 const ready = { base_url: `http://127.0.0.1:${server.port}/v1`, gateway_session_id: gatewaySessionId, model: selector, ...mainEvidence,
   token_file: tokenFile, pid: process.pid, directory, ledger: join(directory, 'requests.jsonl'),
-  chat_transport: CHAT_TRANSPORT_POLICY,
+  chat_transport: chatTransportPolicy,
   omp_version: '19.2.0', input: model.input, context_window: model.contextWindow, max_tokens: model.maxTokens, billing,
   decisions_url: `http://127.0.0.1:${server.port}/v1/decisions`, ...decisions.snapshot() }
 writeFileSync(join(directory, 'ready.json'), JSON.stringify(ready, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
