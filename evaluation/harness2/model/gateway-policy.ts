@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 export const MAX_REQUEST_BODY_BYTES = 128 * 1024 * 1024
 export const MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024
 export const LEGACY_MAIN_SELECTOR = 'openai-codex/gpt-6-astra'
+export const OPENAI_MAIN_SELECTOR = 'openai/gpt-6-astra'
 export const SIWC_MAIN_SELECTOR = 'openai-siwc-sg/gpt-6-astra'
 export const safeId = (value: string | null) => value && /^[\w.:/-]{1,200}$/.test(value) ? value : null
 
@@ -104,7 +105,9 @@ export function gatewayOptions(args: string[], environment: Record<string, strin
     } else if (arg.startsWith('-') || directory !== undefined) throw new GatewayError(400, 'invalid_gateway_option')
     else directory = arg
   }
-  if (mainModel !== LEGACY_MAIN_SELECTOR && mainModel !== SIWC_MAIN_SELECTOR) throw new GatewayError(400, 'invalid_main_model')
+  if (mainModel !== LEGACY_MAIN_SELECTOR && mainModel !== OPENAI_MAIN_SELECTOR && mainModel !== SIWC_MAIN_SELECTOR) {
+    throw new GatewayError(400, 'invalid_main_model')
+  }
   if (codeEvolutionLow && mainModel !== SIWC_MAIN_SELECTOR) throw new GatewayError(400, 'code_evolution_low_requires_siwc')
   if (authProvider !== undefined && !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(authProvider)) throw new GatewayError(400, 'invalid_auth_provider')
   if (authOrigin !== undefined && (!authProvider || authOrigin !== 'https://api.openai.com')) throw new GatewayError(400, 'invalid_auth_origin')

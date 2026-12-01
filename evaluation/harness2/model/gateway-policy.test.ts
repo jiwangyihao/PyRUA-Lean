@@ -1,6 +1,6 @@
 import { test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, LEGACY_MAIN_SELECTOR, normalizeTailDeveloperMessages, readJsonBody, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
+import { attribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, LEGACY_MAIN_SELECTOR, normalizeTailDeveloperMessages, OPENAI_MAIN_SELECTOR, readJsonBody, sessionCacheKey, SIWC_MAIN_SELECTOR } from './gateway-policy'
 
 const expected = Buffer.from('Bearer local-test-bearer-not-a-provider-credential')
 const request = (path: string, headers: HeadersInit = {}, method = 'POST') => new Request(`http://127.0.0.1${path}`, { method, headers })
@@ -69,6 +69,7 @@ test('main model selection is explicit, exact and independent of Decisions auth'
   assert.equal(options.authOrigin, 'https://api.openai.com')
   assert.equal(options.probe, false)
   assert.equal(gatewayOptions(['--main-model', LEGACY_MAIN_SELECTOR], {}).mainModel, LEGACY_MAIN_SELECTOR)
+  assert.equal(gatewayOptions(['--main-model', OPENAI_MAIN_SELECTOR], {}).mainModel, OPENAI_MAIN_SELECTOR)
   assert.equal(gatewayOptions([], { PYRUA_MAIN_MODEL: SIWC_MAIN_SELECTOR }).mainModel, LEGACY_MAIN_SELECTOR)
   for (const args of [['--main-model'], ['--main-model', 'gpt-6-astra'], ['--main-model', 'openai-sg/gpt-6-astra'],
     ['--main-model', 'openai-siwc-sg/other'], ['--main-model', '--allow-chat-only']]) {
@@ -83,7 +84,7 @@ test('code-evolution low is an explicit SIWC-only CLI opt-in, never an ambient e
   assert.equal(enabled.codeEvolutionLow, true)
   assert.equal(enabled.probe, false)
   assert.equal(enabled.allowChatOnly, false)
-  for (const args of [['--code-evolution-low'], ['--main-model', LEGACY_MAIN_SELECTOR, '--code-evolution-low']]) {
+  for (const args of [['--code-evolution-low'], ['--main-model', LEGACY_MAIN_SELECTOR, '--code-evolution-low'], ['--main-model', OPENAI_MAIN_SELECTOR, '--code-evolution-low']]) {
     assert.throws(() => gatewayOptions(args, {}), { code: 'code_evolution_low_requires_siwc' })
   }
   assert.throws(() => gatewayOptions(['--main-model', SIWC_MAIN_SELECTOR, '--code-evolution-low=1'], {}), { code: 'invalid_gateway_option' })

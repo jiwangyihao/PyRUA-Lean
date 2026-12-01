@@ -153,9 +153,10 @@ export function prepareSiwcChat(body: Record<string, any>, session: string, head
 }
 
 /**
- * Prepare standard non-SG `openai-codex/gpt-6-astra` chat requests with full KV-cache parity:
- * tail `developer` normalization, shared episode `prompt_cache_key`, `high` reasoning effort,
- * and forced `submit_module_code` tool choice on attributed code-evolution forks without mutating `tools[]`.
+ * Prepare standard non-SG `openai-codex/gpt-6-astra` or official `openai/gpt-6-astra` chat requests
+ * with full KV-cache parity: tail `developer` normalization, shared episode `prompt_cache_key`,
+ * `high` reasoning effort, and forced `submit_module_code` tool choice on attributed code-evolution
+ * forks without mutating `tools[]` or rewriting user message roles.
  */
 export function prepareCodexChat(body: Record<string, any>, session: string, headers: Headers): SiwcReasoningEffort {
   normalizeTailDeveloperMessages(body.messages)

@@ -12,7 +12,7 @@ import { setLogForwarder } from '@oh-my-pi/pi-utils/logger'
 import { observedUsage, catalogEquivalentUsd, suppressUnknownUsage, chatUsageStream } from './usage.mjs'
 import { createDecisionsRoute } from './decisions-route'
 import { DECISIONS_SELECTOR } from './decisions-wire'
-import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
+import { attribution as requestAttribution, cleanChatErrors, GatewayError, gatewayError, gatewayOptions, guardRequest, MAX_REQUEST_BODY_BYTES, OPENAI_MAIN_SELECTOR, readJsonBody, safeId, SIWC_MAIN_SELECTOR } from './gateway-policy'
 import { CHAT_TRANSPORT_POLICY, chatResponseStream, createChatAttempt, createChatTransport } from './chat-transport'
 import { createSiwcTransport, createSiwcWireReceipt, prepareCodexChat, prepareSiwcChat, recordSiwcFailure, registerSiwcOAuth, resolveSiwcCacheSession, siwcEvidence, siwcModel, SIWC_POLICY, SIWC_REASONING_EFFORT, type SiwcReasoningEffort } from './siwc'
 
@@ -34,9 +34,12 @@ setLogForwarder({
   flush() {},
 })
 const useSiwc = options.mainModel === SIWC_MAIN_SELECTOR
+const useOpenAi = options.mainModel === OPENAI_MAIN_SELECTOR
 if (useSiwc) {
   await registerSiwcOAuth()
-  // Native Responses chaining must not truncate input before SIWC wire shaping.
+}
+if (useSiwc || useOpenAi) {
+  // Native Responses chaining must not truncate input or collide across forked prewrite/code-evo sessions.
   // This process serves one main route; Decisions does not use Responses state.
   process.env.PI_OPENAI_STATEFUL = '0'
 }
@@ -47,16 +50,18 @@ const registry = new ModelRegistry(storage, undefined, {
 })
 await registry.refresh('offline')
 const selector = options.mainModel
+const mainAuthProvider = useSiwc ? SIWC_POLICY.credential_namespace : useOpenAi ? 'openai' : 'openai-codex'
 const model = useSiwc ? siwcModel(registry.find('openai-codex', 'gpt-6-astra')) :
-  registry.getAvailableForProviders(new Set(['openai-codex']))
+  registry.getAvailableForProviders(new Set([useOpenAi ? 'openai' : 'openai-codex']))
     .find(candidate => `${candidate.provider}/${candidate.id}` === selector)
 if (!model || !model.input.includes('image')) throw new GatewayError(503, 'main_vision_route_unavailable')
-if (!useSiwc && model.api !== 'openai-codex-responses') throw new GatewayError(503, 'main_non_sg_codex_required')
+if (useOpenAi && model.api !== 'openai-responses') throw new GatewayError(503, 'main_openai_responses_required')
+if (!useSiwc && !useOpenAi && model.api !== 'openai-codex-responses') throw new GatewayError(503, 'main_non_sg_codex_required')
 const mainEvidence = useSiwc ? siwcEvidence(options.codeEvolutionLow) : {
   code_evolution_low: false,
   main_reasoning_effort: SIWC_REASONING_EFFORT,
   main_reasoning_efforts: [SIWC_REASONING_EFFORT],
-  main_auth_provider: 'openai-codex',
+  main_auth_provider: mainAuthProvider,
   main_api: model.api,
 }
 // getAll() excludes judge models; resolve the pinned Decisions catalog row directly.
@@ -75,7 +80,9 @@ if (!decisions.available() && !options.allowChatOnly) {
 }
 // Keep all generation attempts at the supported fetch boundary. Native websocket
 // recovery bypasses fetch; this model-local override does not touch auth or schema.
-const chatModel = { ...model, preferWebsockets: false }
+const chatModel = useOpenAi
+  ? { ...model, preferWebsockets: false, compat: { ...model.compat, statefulResponses: false, storeResponses: false } }
+  : { ...model, preferWebsockets: false }
 const chatTransport = createChatTransport()
 const siwcTransport = useSiwc ? createSiwcTransport(storage) : undefined
 const router = createAuthGatewayRouter({
@@ -85,8 +92,13 @@ const router = createAuthGatewayRouter({
   fetch: siwcTransport?.fetch ?? chatTransport.fetch,
 })
 const prices = model.cost
-const billing = {
-  source: 'omp-catalog-19.2.0', mode: 'codex-subscription', actual_charge_usd: null,
+const billingMode = useOpenAi ? 'openai-api-key' : 'codex-subscription'
+const billing = useOpenAi ? {
+  source: 'omp-catalog-19.2.0', mode: billingMode, actual_charge_usd: null,
+  subscription_allocation_usd: null, catalog_usd_per_million_tokens: prices,
+  note: 'Catalog-equivalent token estimate billed to the configured official OpenAI API key.',
+} : {
+  source: 'omp-catalog-19.2.0', mode: billingMode, actual_charge_usd: null,
   subscription_allocation_usd: null, catalog_usd_per_million_tokens: prices,
   note: 'Catalog-equivalent token price is not a subscription invoice or an incremental API charge.',
 }
@@ -134,7 +146,7 @@ const server = Bun.serve({
       .filter((block: any) => block?.type === 'image_url').length
     record({ type: 'request', id, started_at: new Date(started).toISOString(), model: selector, images, stream: body.stream === true,
       main_reasoning_effort: effort,
-      main_auth_provider: useSiwc ? SIWC_POLICY.credential_namespace : 'openai-codex',
+      main_auth_provider: mainAuthProvider,
       main_api: model.api,
       code_evolution_low: useSiwc ? options.codeEvolutionLow : false,
       attribution })
@@ -155,7 +167,7 @@ const server = Bun.serve({
         elapsed_ms: Date.now() - started, first_chunk_ms: firstChunkAt === null ? null : firstChunkAt - started,
         first_tool_delta_ms: firstToolDeltaAt === null ? null : firstToolDeltaAt - started,
         tool_argument_deltas: toolDeltas, usage, usage_source: usage === null ? null : 'omp-provider-response',
-        api_equivalent_usd: catalogEquivalentUsd(usage, prices), actual_charge_usd: null, billing_mode: 'codex-subscription' })
+        api_equivalent_usd: catalogEquivalentUsd(usage, prices), actual_charge_usd: null, billing_mode: billingMode })
     }
     const observe = (data: any) => {
       responseId = safeId(typeof data.id === 'string' ? data.id : null) ?? responseId
@@ -183,7 +195,7 @@ const server = Bun.serve({
       }
       // Never forward native error bodies or provider/account-bearing headers.
       const headers = new Headers({ 'content-type': upstream.headers.get('content-type') ?? 'application/json',
-        'x-request-id': id, 'x-pyrua-billing-mode': 'codex-subscription', 'cache-control': 'no-store' })
+        'x-request-id': id, 'x-pyrua-billing-mode': billingMode, 'cache-control': 'no-store' })
       if (!upstream.ok) {
         await upstream.body?.cancel().catch(() => {})
         finish('provider-error', upstream.status)
