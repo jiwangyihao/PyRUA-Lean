@@ -180,6 +180,11 @@ export interface CodeEvolutionService {
   attachScope(scope: Context): () => void
   beginSpeculativeStream?(agent: Agent, callId: string): SpeculativeEvolutionStream | undefined
   abortSpeculativeStream?(callId: string, reason?: unknown): void
+  /** Register a one-shot listener fired right after module materialization completes and before physical execution starts. */
+  onCallMaterialized?(
+    callId: string,
+    listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+  ): () => void
 }
 
 declare module '@deepseek-ai/cordis' {

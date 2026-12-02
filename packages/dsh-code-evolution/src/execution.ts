@@ -85,7 +85,7 @@ function authoring(language: RepoLanguage): string {
     language === 'python'
       ? 'Design reusable skills with cleanly parameterized signatures: keep core required targets positional and expose tunable execution parameters as optional keyword parameters (or a trailing opts dict) with sensible defaults (e.g., step clip/speed, tolerance, clearance/retreat height, retry count, hold/opening bounds) so callers can adapt across layouts or targets in one call without rewriting raw primitives.'
       : 'Design reusable skills with cleanly parameterized signatures: keep core required targets first and add an optional trailing opts object with sensible defaults for tunable execution parameters (e.g., step clip/speed, tolerance, clearance/retreat height, retry count, hold/opening bounds) so callers can adapt across layouts or targets in one call without rewriting raw primitives.',
-    'Specify rule-based runtime guards and structured outcomes on stateful or multi-stage skills: verify preconditions and stage invariants, detect execution failures (non-arrival, stall, lost contact/hold, premature termination), apply bounded safe recovery or cleanup when appropriate (e.g., optional clearance retreat or bounded retry when safe), and return structured diagnostic fields (e.g., ok/reached, failedStage, reason, and key final state) instead of opaque booleans.',
+    'Specify closed-loop rule-based runtime guards and structured outcomes on stateful or multi-stage skills: design each skill as a self-contained rule-based policy that actively reads live state, progress metrics, contact/hold status, or sensor observations between stages to verify preconditions and stage invariants, detects execution failures (non-arrival, stall, lost contact/hold, premature termination, or partial progress), and autonomously applies bounded local adaptive recovery rules within safe envelopes (e.g., incremental contact/alignment probing, bounded local offset/depth adjustment, bounded re-acquisition, or progress-driven continuation passes until stage criteria hold) instead of returning immediately on small cross-seed variations and bouncing back to the main agent for slow manual probe turns; return structured diagnostic fields (e.g., ok/reached, failedStage, reason, and key final state) when safe local recovery is exhausted.',
     'Compose cohesive multi-stage, rule-guarded action phases per run_code turn (such as invoking a multi-stage evolved skill or chaining sequential stages whose target parameters are already known) using native primitive parameters directly rather than micro-chunking calls into tiny loops, polling status redundantly, or stopping early between stages just to inspect intermediate views; maximize continuous physical execution time per turn while relying on inline runtime guards and real-time System 1 monitoring to abort downstream calls mid-program if a fault occurs.',
     'State public intent in 1–3 visible lines and give each declaration a precise 1–3 line docstring/JSDoc: inputs and tunable defaults, coordinate frame/units/tolerances when relevant, concrete return/diagnostic fields, and failure/recovery rules. Keep helpers concise and preserve native primitive efficiency—avoid requesting slow micro-segmented loops when native primitives already support bounded stepping. These public specs supply compiler intent even without preceding assistant text; do not include private reasoning.',
     'Put declarations and @improve directives inside the ordinary code argument. Do not add declare or improve JSON fields to run_code.',
@@ -106,10 +106,29 @@ declare module '@deepseek-ai/dsh-session' {
 export class EvolutionExecution {
   private readonly batches = new AsyncLocalStorage<ReadonlyMap<string, Run>>()
   private readonly active = new AsyncLocalStorage<Run>()
+  private readonly materializedListeners = new Map<string, Set<(event: { readonly implementedCount: number; readonly improvedCount: number }) => void>>()
   constructor(private readonly root: string, private readonly repoDir: string, private readonly streams: StreamingCodeEvolutionSession | undefined,
     private readonly resolve: (run:Run,signal:AbortSignal,flight:EvolutionFlight|undefined,nonce:string)=>Promise<ResolveResult>,
     private readonly governance: GovernanceService, private readonly language: RepoLanguage,
     private readonly formatCatalogDelta?: (modulePaths: ReadonlySet<string>) => Promise<string>) {}
+
+  onMaterialized(
+    callId: string,
+    listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+  ): () => void {
+    let set = this.materializedListeners.get(callId)
+    if (!set) {
+      set = new Set()
+      this.materializedListeners.set(callId, set)
+    }
+    set.add(listener)
+    return () => {
+      const current = this.materializedListeners.get(callId)
+      if (!current) return
+      current.delete(listener)
+      if (!current.size) this.materializedListeners.delete(callId)
+    }
+  }
 
   private async appendCatalogDelta(agent: Agent, changedModules: ReadonlySet<string>, log?: { turn?: number; step?: number }): Promise<void> {
     if (!changedModules.size || !this.formatCatalogDelta) return
@@ -182,6 +201,7 @@ export class EvolutionExecution {
           // If a guard blocked a call it never reached materialize(). Discard
           // its unpublished tasks rather than letting them outlive this step.
           for (const run of batch.values()) {
+            this.materializedListeners.delete(run.id)
             const lease=this.streams?.take(agent,run.id,run.args,input.signal)
             if (lease) {try {lease.flight.abort(new Error('Call not executed')); await lease.flight.drain()} finally {lease.release()}}
           }
@@ -231,6 +251,14 @@ export class EvolutionExecution {
       appendPluginRecord(original(run.agent.session), 'plugin:dsh-code-evolution/materialized',{callId:run.id,originalSha256:hash(JSON.stringify(run.args)),executableSha256:hash(planned.executableCode),handoff:!!lease,waitMs,
         reused:[...summary.reused],implemented:summary.implemented.map(s=>s.id),improved:summary.improved.map(s=>s.id)})
       if (spec.timeoutMs!==null && waitMs>=spec.timeoutMs) return {logs:[],error:{kind:'timeout',message:'PTC deadline expired during code resolution'}}
+      const listeners = this.materializedListeners.get(run.id)
+      if (listeners) {
+        this.materializedListeners.delete(run.id)
+        const event = { implementedCount: summary.implemented.length, improvedCount: summary.improved.length }
+        for (const listener of listeners) {
+          try { listener(event) } catch { /* Listener errors must never block physical execution. */ }
+        }
+      }
       // Python only accepts the originally resolved fixed timeout. Fuse the
       // same wall-clock deadline into the program signal; never renegotiate it.
       const prefix = usagePrefix(nonce), metered = planned.executableCode.includes(prefix)

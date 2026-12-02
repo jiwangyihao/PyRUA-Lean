@@ -131,6 +131,10 @@ function codeOf(input: ToolBatchInput, root: string): string | undefined {
   return undefined
 }
 
+function hasEvolutionCompilationDirectives(code: string): boolean {
+  return /^\s*(?:\/\/|#)\s*@(?:module|improve)\b/m.test(code)
+}
+
 function verdictValid(verdict: System1AdmissionVerdict): boolean {
   return typeof verdict.admit === 'boolean' && typeof verdict.actualJudgment === 'boolean'
     && typeof verdict.reason === 'string' && !!verdict.reason.trim() && verdict.reason.length <= MAX_REASON_CHARS
@@ -879,8 +883,36 @@ export class System1AdmissionCoordinator {
       for (let count = 0; ; count++) {
         const priorSummary = this.service.lastRunSummary(input.agent.id)
         const predecessorStarted = performance.now()
-        pending = (count + raceChainDepth) < (config.maxChainedPrograms ?? 3) && host.canExecute()
-          && host.shouldPrewrite?.(currentInput, currentCode) !== false ? this.start(currentInput, currentCode, host, predecessorStarted) : undefined
+        const canStartPrewrite = (count + raceChainDepth) < (config.maxChainedPrograms ?? 3) && host.canExecute()
+          && host.shouldPrewrite?.(currentInput, currentCode) !== false
+        const codeEvolution = canStartPrewrite && hasEvolutionCompilationDirectives(currentCode)
+          ? (this.ctx.get?.('codeEvolution' as never) ?? (input.agent as { ctx?: Context }).ctx?.get?.('codeEvolution' as never)) as {
+              onCallMaterialized?: (
+                callId: string,
+                listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+              ) => () => void
+            } | undefined
+          : undefined
+        let detachMaterialized: (() => void) | undefined
+        pending = undefined
+        if (canStartPrewrite && typeof codeEvolution?.onCallMaterialized === 'function') {
+          const batchInput = currentInput
+          const batchCode = currentCode
+          const callId = batchInput.calls[0]?.id
+          if (callId) {
+            // When @module/@improve subagents must compile before physical execution begins,
+            // launch speculative prewrite at the exact moment materialization finishes so it
+            // overlaps real physical motion instead of running and declining during compilation.
+            detachMaterialized = codeEvolution.onCallMaterialized(callId, () => {
+              if (this.disposed || batchInput.signal.aborted || !host.canExecute() || pending !== undefined) return
+              pending = this.start(batchInput, batchCode, host, performance.now())
+            })
+          } else {
+            pending = this.start(currentInput, currentCode, host, predecessorStarted)
+          }
+        } else if (canStartPrewrite) {
+          pending = this.start(currentInput, currentCode, host, predecessorStarted)
+        }
         let result: ToolBatchResult
         try {
           const executed = admittedDispatch
@@ -906,6 +938,10 @@ export class System1AdmissionCoordinator {
           })
           throw new ToolBatchExecutionError(error, { ...original, concluded,
             additionalContexts: [...original.additionalContexts, ...contexts, ...(partial?.additionalContexts ?? [])] })
+        }
+        finally {
+          detachMaterialized?.()
+          detachMaterialized = undefined
         }
         const predecessorCompleted = performance.now()
         if (!original) original = result

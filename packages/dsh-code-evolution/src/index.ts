@@ -173,6 +173,7 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
     },
     beginSpeculativeStream: (agent, callId) => streams?.beginSpeculative(agent, callId),
     abortSpeculativeStream: (callId, reason) => streams?.abortSpeculative(callId, reason),
+    onCallMaterialized: (callId, listener) => execution.onMaterialized(callId, listener),
   }
   return service
 }

@@ -2181,3 +2181,62 @@ test('cleanupRacing preserves pending externalCancelReason instead of overwritin
     await f.dispose()
   }
 })
+
+test('cells with @module/@improve directives defer prewrite until onCallMaterialized fires before physical execution', async () => {
+  const listeners = new Map()
+  const timeline = []
+  const compileDone = Promise.withResolvers()
+  const evoCallId = ToolCallId('call-evo-1')
+  const f = await fixture({
+    beforeProgram: async (cell, exec) => {
+      if (cell !== 1) return
+      timeline.push('compile-wait')
+      await compileDone.promise
+      const cbs = listeners.get(exec.callId)
+      if (cbs) {
+        listeners.delete(exec.callId)
+        for (const cb of cbs) cb({ implementedCount: 1, improvedCount: 0 })
+      }
+    },
+    action: async (id) => {
+      timeline.push(`physical-run-${id}`)
+    },
+  })
+  f.ctx.provide('codeEvolution', {
+    onCallMaterialized(callId, listener) {
+      let set = listeners.get(callId)
+      if (!set) { set = new Set(); listeners.set(callId, set) }
+      set.add(listener)
+      return () => {
+        const cur = listeners.get(callId)
+        if (!cur) return
+        cur.delete(listener)
+        if (!cur.size) listeners.delete(callId)
+      }
+    },
+  })
+  f.service.setPrewriter({
+    async prewrite() {
+      timeline.push('prewrite-start')
+      return candidate
+    },
+  })
+  try {
+    const evoCode = '// @module skills/demo\n// === COMPOSITION ===\nawait tools.act({ id: 1 });\n'
+    const work = f.execute(evoCode, new AbortController().signal, evoCallId)
+    await settle()
+    // Prewrite must NOT start during compilation before onCallMaterialized fires.
+    assert.deepEqual(timeline, ['compile-wait'])
+    assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, 0)
+    compileDone.resolve()
+    const result = await work
+    assert.equal(timeline.indexOf('prewrite-start'), 1, 'prewrite starts right when materialization completes')
+    assert.equal(timeline.indexOf('physical-run-1'), 2, 'physical execution runs immediately after materialization callback')
+    assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, 1)
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
+    assert.match(contextText(result), /Executed the following admitted program/)
+  } finally {
+    compileDone.resolve()
+    await f.dispose()
+  }
+})
