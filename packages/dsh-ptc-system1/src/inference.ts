@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, LlmCallConfig, RequestMessage, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, LlmCallConfig, RequestMessage, StreamChunk, TokenUsage, ToolCallBlock } from '@deepseek-ai/dsh-llm'
 import { recordSystem1 } from './audit.js'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { MainRequestTemplate, System1AdmissionInput, System1Config, System1EvaluateInput, System1Image, System1JudgeHistoryEntry, System1RawDecision, System1TokenPricing } from './types.js'
-import { buildSystem1Context } from './context.js'
+import { buildInTurnPrewriteContext, buildSystem1Context } from './context.js'
 import type { System1ContextStats } from './context.js'
 
 export type System1InferencePurpose = 'system1-monitor' | 'system1-admission' | 'system1-prewrite'
@@ -219,6 +219,7 @@ export interface System1PrewriteToolCallInput {
   readonly signal: AbortSignal
   readonly template: MainRequestTemplate
   readonly prefix: readonly RequestMessage[]
+  readonly openToolCalls?: readonly ToolCallBlock[]
   readonly config: System1Config
   readonly pricing?: System1TokenPricing
   readonly maxOutputChars?: number
@@ -266,14 +267,14 @@ export async function inferSystem1PrewriteToolCall(
   try {
     // Never cap prefix images on isomorphic system1-prewrite so it shares the exact Main-Agent KV cache prefix.
     const prewriteContextConfig: System1Config = { ...input.config, prefixMaxImages: undefined }
-    const built = await withAbort(buildSystem1Context(
+    const built = await withAbort(buildInTurnPrewriteContext(
       ctx,
       input.agent,
-      { text: input.prompt },
-      [],
+      input.prompt,
       prewriteContextConfig,
       signal,
       input.prefix,
+      input.openToolCalls ?? [],
     ), signal)
     const messages = built.messages
     context = built.stats
