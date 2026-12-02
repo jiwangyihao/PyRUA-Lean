@@ -2201,7 +2201,12 @@ test('cells with @module/@improve directives defer prewrite until onCallMaterial
       const cbs = listeners.get(exec.callId)
       if (cbs) {
         listeners.delete(exec.callId)
-        for (const cb of cbs) cb({ implementedCount: 1, improvedCount: 0 })
+        for (const cb of cbs) cb({
+          implementedCount: 1,
+          improvedCount: 0,
+          catalogDelta: 'Skill Repository Update: skills/demo.demoSkill(target)',
+          materializedModules: [{ modulePath: 'skills/demo', source: 'export async function demoSkill(target) { return { ok: true, target } }' }],
+        })
       }
     },
     action: async (id) => {
@@ -2221,9 +2226,11 @@ test('cells with @module/@improve directives defer prewrite until onCallMaterial
       }
     },
   })
+  let capturedMaterializedSkills
   f.service.setPrewriter({
-    async prewrite() {
+    async prewrite(input) {
       timeline.push('prewrite-start')
+      capturedMaterializedSkills = input.materializedSkills
       return candidate
     },
   })
@@ -2238,6 +2245,10 @@ test('cells with @module/@improve directives defer prewrite until onCallMaterial
     const result = await work
     assert.equal(timeline.indexOf('prewrite-start'), 1, 'prewrite starts right when materialization completes')
     assert.equal(timeline.indexOf('physical-run-1'), 2, 'physical execution runs immediately after materialization callback')
+    assert.equal(capturedMaterializedSkills?.implementedCount, 1)
+    assert.match(capturedMaterializedSkills?.catalogDelta ?? '', /demoSkill/)
+    assert.equal(capturedMaterializedSkills?.materializedModules?.[0]?.modulePath, 'skills/demo')
+    assert.match(capturedMaterializedSkills?.materializedModules?.[0]?.source ?? '', /export async function demoSkill/)
     assert.equal(f.events('plugin:dsh-ptc-system1/prewrite-start').length, 1)
     assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 1)
     assert.match(contextText(result), /Executed the following admitted program/)

@@ -680,3 +680,75 @@ test('mainInTurnPrewritePrefix and buildInTurnPrewriteContext pair every trailin
   assert.equal(builtClosed.messages.at(-1).role, 'user')
   assert.equal(builtClosed.messages.at(-1).content[0].text, 'Fallback prompt.')
 })
+
+test('isomorphic prewriter injects newly materialized skills into trailing in-progress tool continuation with zero KV-cache prefix mutation', async () => {
+  const f = contextFixture(), requests = []
+  f.agent.options = { provider: 'main-chat', model: 'main-model', reasoningEffort: 'high' }
+  f.agent.model = { current: () => ({ provider: 'main-chat', model: 'main-model', reasoningEffort: 'high' }) }
+  f.ctx.llm = {
+    async prepareCall(config) {
+      return {
+        config,
+        async *stream(request) {
+          requests.push(request)
+          const argsJson = JSON.stringify({ code: 'return await scrubSurface({ passes: 2 });', description: 'Run scrubSurface' })
+          yield { type: 'text-delta', index: 0, text: 'Call newly compiled skill once surface is cleared.' }
+          yield { type: 'block-start', index: 1, blockType: 'tool-call', id: ToolCallId('spec-call-1'), name: 'run_code' }
+          yield { type: 'tool-call-delta', index: 1, argumentsDelta: argsJson }
+          yield {
+            type: 'block-end',
+            index: 1,
+            block: {
+              type: 'tool-call',
+              id: ToolCallId('spec-call-1'),
+              name: 'run_code',
+              arguments: argsJson,
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        },
+      }
+    },
+  }
+  const beforeSession = JSON.stringify(f.session.deriveMessages())
+  const { prefix, openToolCalls } = mainInTurnPrewritePrefix(f.agent)
+  assert.equal(openToolCalls.length, 1)
+  const compiledSource = 'export async function scrubSurface(opts?: { passes?: number }) {\n  return { ok: true, passes: opts?.passes ?? 1 }\n}'
+  const author = new ReadOnlySystem1Prewriter(f.ctx)
+  const candidate = await author.prewrite({
+    agent: f.agent,
+    runId: 'prewrite-mat-skills',
+    currentCode: JSON.parse(currentArguments).code,
+    context: '',
+    signal: signal(),
+    mainRequest: {
+      sessionId: f.agent.session.id,
+      provider: 'main-chat',
+      model: 'main-model',
+      reasoningEffort: 'high',
+      system: 'MAIN SYSTEM',
+      tools: [{ name: 'run_code', description: 'Run PTC', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }],
+    },
+    materializedSkills: {
+      implementedCount: 1,
+      improvedCount: 0,
+      catalogDelta: 'Skill Repository Update: skills/scrub_surface.scrubSurface(opts?)',
+      materializedModules: [{ modulePath: 'skills/scrub_surface', source: compiledSource }],
+    },
+  })
+  assert.ok(candidate)
+  assert.match(candidate.candidateCode, /scrubSurface/)
+  assert.equal(JSON.stringify(f.session.deriveMessages()), beforeSession, 'session must remain untouched during prewrite')
+  assert.equal(requests.length, 1)
+  const req = requests[0]
+  assert.deepEqual(req.messages.slice(0, prefix.length), prefix, 'Main Agent KV-cache prefix must stay 100% byte-identical')
+  assert.equal(req.messages.length, prefix.length + 1)
+  const trailing = req.messages.at(-1)
+  assert.equal(trailing.role, 'tool')
+  assert.equal(trailing.toolCallId, openToolCalls[0].id)
+  const text = trailing.content[0].text
+  assert.match(text, /IN PROGRESS — BACKGROUND EXECUTION/)
+  assert.match(text, /NEWLY MATERIALIZED SKILLS AVAILABLE NOW/)
+  assert.match(text, /skills\/scrub_surface\.scrubSurface/)
+  assert.match(text, /return \{ ok: true, passes: opts\?\.passes \?\? 1 \}/)
+})

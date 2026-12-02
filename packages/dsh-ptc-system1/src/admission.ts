@@ -11,7 +11,7 @@ import type { AdmittedExecutorDispatch } from './executor-program.js'
 import { withAbort } from './inference.js'
 import { deadlineScope, DEFAULT_PREWRITE_TIMEOUT_MS, ReadOnlySystem1Prewriter, validateCandidate } from './prewriter.js'
 import { MAX_REASON_CHARS } from './types.js'
-import type { MainRequestTemplate, PtcSystem1Service, System1AdmissionHost, System1AdmissionVerdict, System1Candidate, System1Observation, System1Prewriter, System1RunSummary } from './types.js'
+import type { MainRequestTemplate, PtcSystem1Service, System1AdmissionHost, System1AdmissionVerdict, System1Candidate, System1MaterializedSkillContext, System1Observation, System1Prewriter, System1RunSummary } from './types.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -293,7 +293,13 @@ export class System1AdmissionCoordinator {
     }
   }
 
-  private start(input: ToolBatchInput, code: string, host: System1AdmissionHost, predecessorStarted: number): PendingAdmission {
+  private start(
+    input: ToolBatchInput,
+    code: string,
+    host: System1AdmissionHost,
+    predecessorStarted: number,
+    materializedSkills?: System1MaterializedSkillContext,
+  ): PendingAdmission {
     const agent = input.agent!
     this.agentSessions.set(agent.id, agent.session.id)
     this.cancelPending(agent.id, 'Superseded by a newer root execution')
@@ -318,6 +324,7 @@ export class System1AdmissionCoordinator {
         const raw = await withAbort(this.prewriter.prewrite({ runId, currentCode: code,
           context: host.prewriteContext ?? '', agent, signal: authorSignal,
           ...(mainRequest ? { mainRequest } : {}),
+          ...(materializedSkills ? { materializedSkills } : {}),
           onVisibleText: characters => {
             const at = performance.now()
             if (authorSignal.aborted || pending.outcome || this.pending.get(agent.id) !== pending
@@ -890,7 +897,7 @@ export class System1AdmissionCoordinator {
           ? (this.ctx.get?.('codeEvolution' as never) ?? (input.agent as { ctx?: Context }).ctx?.get?.('codeEvolution' as never)) as {
               onCallMaterialized?: (
                 callId: string,
-                listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+                listener: (event: System1MaterializedSkillContext) => void,
               ) => () => void
             } | undefined
           : undefined
@@ -903,10 +910,14 @@ export class System1AdmissionCoordinator {
           if (callId) {
             // When @module/@improve subagents must compile before physical execution begins,
             // launch speculative prewrite at the exact moment materialization finishes so it
-            // overlaps real physical motion instead of running and declining during compilation.
-            detachMaterialized = codeEvolution.onCallMaterialized(callId, () => {
+            // overlaps real physical motion AND immediately sees the newly compiled/improved
+            // skill catalog delta + source inside the trailing in-progress tool continuation.
+            detachMaterialized = codeEvolution.onCallMaterialized(callId, event => {
               if (this.disposed || batchInput.signal.aborted || !host.canExecute() || pending !== undefined) return
-              pending = this.start(batchInput, batchCode, host, performance.now())
+              const materializedSkills = (event?.catalogDelta || event?.materializedModules?.length)
+                ? event
+                : undefined
+              pending = this.start(batchInput, batchCode, host, performance.now(), materializedSkills)
             })
           } else {
             pending = this.start(currentInput, currentCode, host, predecessorStarted)

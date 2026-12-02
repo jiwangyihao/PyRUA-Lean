@@ -3,7 +3,7 @@ import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { inferSystem1Json, inferSystem1PrewriteToolCall } from './inference.js'
 import { mainInTurnPrewritePrefix, mainIsomorphicPrewritePrefix, mainVisibleMessages } from './context.js'
-import type { System1Candidate, System1Config, System1PrewriteInput, System1Prewriter } from './types.js'
+import type { System1Candidate, System1Config, System1MaterializedSkillContext, System1PrewriteInput, System1Prewriter } from './types.js'
 
 export const DEFAULT_PREWRITE_TIMEOUT_MS = 45_000
 
@@ -64,6 +64,31 @@ function extractRootToolCandidate(argumentsJson: string, visibleText: string, ma
   return validateCandidate({ candidateCode: raw.code, assumedContextSummary, description }, maxChars)
 }
 
+function formatMaterializedSkillsContext(
+  skills: System1MaterializedSkillContext | undefined,
+  maxChars: number,
+): string {
+  if (!skills || maxChars <= 0) return ''
+  const sections: string[] = []
+  if (skills.catalogDelta?.trim()) {
+    sections.push(skills.catalogDelta.trim())
+  }
+  if (skills.materializedModules?.length) {
+    const sources = skills.materializedModules
+      .filter(mod => mod.modulePath && mod.source.trim())
+      .map(mod => `Module: ${mod.modulePath}\n${mod.source.trim()}`)
+    if (sources.length) {
+      sections.push(`Compiled module source(s) written by the code-evolution subagent(s) in this turn:\n${sources.join('\n\n')}`)
+    }
+  }
+  if (!sections.length) return ''
+  const header = 'NEWLY MATERIALIZED SKILLS AVAILABLE NOW (already compiled and persisted by the code-evolution subagent(s) before physical execution started; call directly by bare function name in your continuation using their exact signatures, options, runtime guards, and return fields without redeclaring or calling code_repo_read):'
+  const combined = `${header}\n${sections.join('\n\n')}`
+  return combined.length <= maxChars
+    ? combined
+    : `${combined.slice(0, Math.max(0, maxChars - 20))}\n... (truncated)`
+}
+
 /** Auxiliary timeouts release both their timer and parent listener on settlement. */
 export function deadlineScope(parent: AbortSignal, timeoutMs: number): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController()
@@ -105,6 +130,10 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     // A host-only contract is mandatory evidence, not a head/tail summary.
     if (hostContext.length > maxContextChars) return undefined
     const maxChars = config.maxCandidateChars ?? 16_384
+    const materializedContext = formatMaterializedSkillsContext(
+      input.materializedSkills,
+      Math.min(16_000, Math.max(2_000, Math.floor(maxContextChars / 2))),
+    )
     const rootTool = this.config.rootToolName ?? 'run_code'
     const scope = deadlineScope(input.signal, config.prewriteTimeoutMs ?? DEFAULT_PREWRITE_TIMEOUT_MS)
     try {
@@ -135,6 +164,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
           'PROACTIVELY DRAFT A GUARDED CONTINUATION — DO NOT OVER-DECLINE: Do NOT decline merely because the current program has not finished yet, because visual verification happens at admission, or because the current program might either complete a subgoal or make only partial progress! Whenever the current program executes a manipulation/transport/operation skill or multi-step physical phase with a known next physical step (e.g., releasing and retreating once stage progress holds, transporting/placing after acquisition, operating/continuing a bounded follow-up pass if `!s.success` and stage progress is still incomplete, or starting the next localized subtask), emit a crisp 3–12 line runtime-state-guarded continuation (never calling `finish`, always guarding with `!s.success`) so that System 1 admission can immediately hand off execution with zero main-agent thinking wait.',
           'Only decline (brief text, NO tool call) when fresh post-action observations are strictly required to localize an unknown/unseen target coordinate, after pure exploratory perception with no known next physical step, or when the current program is already the final release/retreat with no further physical motion remaining. Do not repeat submitted actions, fabricate observations, mask errors, or add artificial waits.',
           ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
+          ...(materializedContext ? [materializedContext] : []),
           ...(!hasCurrentCodeInPrefix ? [`CURRENT SUBMITTED PROGRAM (still executing):\n${input.currentCode}`] : []),
         ].join('\n\n')
         const codeEvolution = (this.ctx.get?.('codeEvolution' as never)
@@ -187,6 +217,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
         'In assumedContextSummary, write ONLY a minimal 1-line factual guard note (at most one short sentence) naming the concrete inline runtime checks or entry condition of candidateCode (e.g., reached waypoint proximity, expected gripper opening band, and active unfinished episode). Do NOT summarize prior context—the independent admission judge already receives the exact same committed main-session conversation context, completed predecessor run, fresh post-state, and live camera views—and do NOT demand unprovable negative visual guarantees from occluded views (such as clear space beneath a held object or zero tipping/interference). Missing information is unknown, not positive evidence of success or safety. Do not narrate predicted results or add alarming caveats about prior unrelated retries.',
         `Maximum candidate length: ${maxChars} characters. Maximum assumptions: 4000 characters. Maximum description: 400 characters.`,
         ...(hostContext ? [`HOST CONTEXT AT SUBMISSION (quoted, not live observations):\n${hostContext}`] : []),
+        ...(materializedContext ? [materializedContext] : []),
         `CURRENT SUBMITTED PROGRAM (not yet completed):\n${input.currentCode}`,
       ].join('\n\n')
       const prewriteEffort = config.prewriteReasoningEffort ?? route.reasoningEffort

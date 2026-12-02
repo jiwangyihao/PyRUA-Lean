@@ -43,9 +43,11 @@ import {
 } from './module-tool.js'
 import { DEFAULT_LAYERS } from './types.js'
 import type {
+  CallMaterializedEvent,
   CodeEvolutionConfig,
   CodeEvolutionDispatcher,
   CodeEvolutionService,
+  MaterializedModuleSnapshot,
   PrimitiveContract,
   RepoLanguage,
 } from './types.js'
@@ -111,8 +113,35 @@ export function createCodeEvolutionService(ctx: Context, rawConfig: CodeEvolutio
       `Skill Repository Update (${store.layers.join(' -> ')}; newly compiled/improved helpers — call directly by bare function name without redeclaring):`,
     )
   }
+  const MAX_MATERIALIZED_SOURCE_CHARS = 12_000
+  const readMaterializedModules = async (modulePaths: ReadonlySet<string>): Promise<readonly MaterializedModuleSnapshot[]> => {
+    if (!modulePaths.size) return []
+    const snapshots: MaterializedModuleSnapshot[] = []
+    let remaining = MAX_MATERIALIZED_SOURCE_CHARS
+    for (const modulePath of [...modulePaths].sort()) {
+      if (remaining <= 0) break
+      try {
+        const record = await store.readModule(modulePath)
+        const source = record.source.trim()
+        if (!source) continue
+        if (source.length <= remaining) {
+          snapshots.push({ modulePath: record.modulePath, source })
+          remaining -= source.length
+        } else if (remaining >= 200) {
+          snapshots.push({
+            modulePath: record.modulePath,
+            source: `${source.slice(0, remaining - 32)}\n... (truncated)`,
+          })
+          remaining = 0
+        }
+      } catch {
+        /* Skip modules that cannot be read cleanly. */
+      }
+    }
+    return snapshots
+  }
   const execution = new EvolutionExecution(rootToolName,store.rootDir,streams,(run,signal,flight,usageNonce) =>
-    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance,language,formatCatalogDelta)
+    resolveAndEvolveCode(run.args.code,{...options(run.agent,signal),declare:run.args.declare,improve:run.args.improve,flight,usageNonce}),governance,language,formatCatalogDelta,readMaterializedModules)
 
   const service: CodeEvolutionService = {
     language,
@@ -370,6 +399,7 @@ export { StreamingCodeEvolutionSession } from './stream.js'
 export { createGovernanceService, GovernanceForkDispatcher } from './governance.js' 
 export { DEFAULT_LAYERS } from './types.js'
 export type {
+  CallMaterializedEvent,
   CodeEvolutionConfig,
   CodeEvolutionDispatcher,
   CodeEvolutionService,
@@ -379,6 +409,7 @@ export type {
   ImplementTaskInput,
   ImproveFunctionRequest,
   ImproveTaskInput,
+  MaterializedModuleSnapshot,
   ModuleRecord,
   ParsedCodeBlock,
   PrimitiveContract,

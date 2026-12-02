@@ -244,6 +244,8 @@ export type {
   System1AdmissionConfig,
   System1AdmissionHost,
   System1Candidate,
+  System1MaterializedSkillContext,
+  System1MaterializedSkillModule,
   System1Prewriter,
   System1PrewriteInput,
   System1TokenPricing,

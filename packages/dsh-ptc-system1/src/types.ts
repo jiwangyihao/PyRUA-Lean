@@ -157,6 +157,18 @@ export interface MainRequestTemplate {
   readonly maxTokens?: number
 }
 
+export interface System1MaterializedSkillModule {
+  readonly modulePath: string
+  readonly source: string
+}
+
+export interface System1MaterializedSkillContext {
+  readonly implementedCount: number
+  readonly improvedCount: number
+  readonly catalogDelta?: string
+  readonly materializedModules?: readonly System1MaterializedSkillModule[]
+}
+
 export interface System1PrewriteInput {
   readonly runId: string
   readonly currentCode: string
@@ -166,6 +178,8 @@ export interface System1PrewriteInput {
   readonly signal: AbortSignal
   /** Live Main-Agent llm/stream envelope captured for isomorphic prewriting, when available. */
   readonly mainRequest?: MainRequestTemplate
+  /** Newly materialized code-evolution skills compiled in this turn before physical execution began. */
+  readonly materializedSkills?: System1MaterializedSkillContext
   /** Internal progress only: non-whitespace public text character counts, never text or reasoning. */
   readonly onVisibleText?: (characters: number) => void
 }

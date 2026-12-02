@@ -150,6 +150,18 @@ export interface SpeculativeEvolutionStream {
   abort(reason?: unknown): void
 }
 
+export interface MaterializedModuleSnapshot {
+  readonly modulePath: string
+  readonly source: string
+}
+
+export interface CallMaterializedEvent {
+  readonly implementedCount: number
+  readonly improvedCount: number
+  readonly catalogDelta?: string
+  readonly materializedModules?: readonly MaterializedModuleSnapshot[]
+}
+
 export interface CodeEvolutionService {
   readonly language: RepoLanguage
   readonly repoDir: string
@@ -183,7 +195,7 @@ export interface CodeEvolutionService {
   /** Register a one-shot listener fired right after module materialization completes and before physical execution starts. */
   onCallMaterialized?(
     callId: string,
-    listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+    listener: (event: CallMaterializedEvent) => void,
   ): () => void
 }
 

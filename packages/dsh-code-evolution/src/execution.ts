@@ -9,7 +9,7 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { GovernanceService } from './governance.js'
 import type { StreamingCodeEvolutionSession } from './stream.js'
 import type { EvolutionFlight } from './planner.js'
-import type { DeclareFunctionRequest, ImproveFunctionRequest, RepoLanguage, ResolveResult } from './types.js'
+import type { CallMaterializedEvent, DeclareFunctionRequest, ImproveFunctionRequest, MaterializedModuleSnapshot, RepoLanguage, ResolveResult } from './types.js'
 import { original } from './identity.js'
 import { requirePrivateRepo } from './isolation.js'
 import { usagePrefix } from './assembly.js'
@@ -106,15 +106,16 @@ declare module '@deepseek-ai/dsh-session' {
 export class EvolutionExecution {
   private readonly batches = new AsyncLocalStorage<ReadonlyMap<string, Run>>()
   private readonly active = new AsyncLocalStorage<Run>()
-  private readonly materializedListeners = new Map<string, Set<(event: { readonly implementedCount: number; readonly improvedCount: number }) => void>>()
+  private readonly materializedListeners = new Map<string, Set<(event: CallMaterializedEvent) => void>>()
   constructor(private readonly root: string, private readonly repoDir: string, private readonly streams: StreamingCodeEvolutionSession | undefined,
     private readonly resolve: (run:Run,signal:AbortSignal,flight:EvolutionFlight|undefined,nonce:string)=>Promise<ResolveResult>,
     private readonly governance: GovernanceService, private readonly language: RepoLanguage,
-    private readonly formatCatalogDelta?: (modulePaths: ReadonlySet<string>) => Promise<string>) {}
+    private readonly formatCatalogDelta?: (modulePaths: ReadonlySet<string>) => Promise<string>,
+    private readonly readMaterializedModules?: (modulePaths: ReadonlySet<string>) => Promise<readonly MaterializedModuleSnapshot[]>) {}
 
   onMaterialized(
     callId: string,
-    listener: (event: { readonly implementedCount: number; readonly improvedCount: number }) => void,
+    listener: (event: CallMaterializedEvent) => void,
   ): () => void {
     let set = this.materializedListeners.get(callId)
     if (!set) {
@@ -254,7 +255,24 @@ export class EvolutionExecution {
       const listeners = this.materializedListeners.get(run.id)
       if (listeners) {
         this.materializedListeners.delete(run.id)
-        const event = { implementedCount: summary.implemented.length, improvedCount: summary.improved.length }
+        let catalogDelta: string | undefined
+        let materializedModules: readonly MaterializedModuleSnapshot[] | undefined
+        if (run.changedModules.size > 0) {
+          try {
+            const delta = await this.formatCatalogDelta?.(run.changedModules)
+            if (delta) catalogDelta = delta
+          } catch { /* Materialized catalog snapshot must never block physical execution. */ }
+          try {
+            const snapshots = await this.readMaterializedModules?.(run.changedModules)
+            if (snapshots?.length) materializedModules = snapshots
+          } catch { /* Materialized source snapshot must never block physical execution. */ }
+        }
+        const event: CallMaterializedEvent = {
+          implementedCount: summary.implemented.length,
+          improvedCount: summary.improved.length,
+          ...(catalogDelta ? { catalogDelta } : {}),
+          ...(materializedModules ? { materializedModules } : {}),
+        }
         for (const listener of listeners) {
           try { listener(event) } catch { /* Listener errors must never block physical execution. */ }
         }
