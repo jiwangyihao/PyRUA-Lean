@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { inferSystem1Json, inferSystem1PrewriteToolCall } from './inference.js'
-import { mainInTurnPrewritePrefix, mainIsomorphicPrewritePrefix, mainVisibleMessages } from './context.js'
+import { mainIsomorphicPrewritePrefix, mainVisibleMessages } from './context.js'
 import type { System1Candidate, System1Config, System1PrewriteInput, System1Prewriter } from './types.js'
 
 export const DEFAULT_PREWRITE_TIMEOUT_MS = 45_000
@@ -91,15 +91,9 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
       && route.model === input.mainRequest.model,
     )
     // Capture before the first await so the authoring boundary stays fixed at submission.
-    const inTurn = sameMainRoute && input.mainRequest
-      ? mainInTurnPrewritePrefix(input.agent)
-      : undefined
-    const prefix = inTurn
-      ? inTurn.prefix
-      : sameMainRoute
-        ? mainIsomorphicPrewritePrefix(input.agent)
-        : mainVisibleMessages(input.agent)
-    const openToolCalls = inTurn?.openToolCalls ?? []
+    const prefix = sameMainRoute
+      ? mainIsomorphicPrewritePrefix(input.agent)
+      : mainVisibleMessages(input.agent)
     const hostContext = prefix.some(message => message.content.some(block => block.type === 'text' && block.text === input.context))
       ? '' : input.context
     // A host-only contract is mandatory evidence, not a head/tail summary.
@@ -110,14 +104,7 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
     try {
       if (input.mainRequest) {
         const marker = 'CURRENT COMMITTED TOOL CALL (still executing; contextual evidence only, not a new call and not a result):\n'
-        const hasCurrentCodeInPrefix = openToolCalls.some(call => {
-          try {
-            const args = JSON.parse(call.arguments) as { code?: unknown }
-            return args?.code === input.currentCode
-          } catch {
-            return false
-          }
-        }) || prefix.some(message =>
+        const hasCurrentCodeInPrefix = prefix.some(message =>
           message.content.some(block => {
             if (block.type !== 'text' || !block.text.startsWith(marker)) return false
             try {
@@ -149,7 +136,6 @@ export class ReadOnlySystem1Prewriter implements System1Prewriter {
             signal: scope.signal,
             template: input.mainRequest,
             prefix,
-            openToolCalls,
             config: this.config,
             pricing: config.pricing,
             maxOutputChars: maxChars * 4 + 20_000,

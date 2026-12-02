@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createToolResultMessage, fileHandleText, offloadedImageText } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, RequestMessage, ToolCallBlock } from '@deepseek-ai/dsh-llm'
+import { fileHandleText, offloadedImageText } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { System1AdmissionInput, System1Config, System1EvaluateInput, System1Image, System1JudgeHistoryEntry } from './types.js'
 
 export interface System1Evidence {
@@ -147,41 +147,6 @@ export function mainIsomorphicPrewritePrefix(agent: Agent): RequestMessage[] {
   })
 }
 
-export interface InTurnPrewritePrefix {
-  readonly prefix: readonly RequestMessage[]
-  readonly openToolCalls: readonly ToolCallBlock[]
-}
-
-/**
- * Same-route Main-Agent prefix for in-turn isomorphic `system1-prewrite`.
- * When the session ends with an open `assistant` turn carrying unanswered `tool-call`
- * blocks (and no earlier message has unanswered `tool-call` blocks), keeps the entire
- * derived transcript verbatim by reference so the caller can pair each open call with
- * a `role: 'tool'` continuation message. This preserves exact KV-cache parity (including
- * the open assistant turn) and keeps Responses/Codex transports within the active turn
- * (`toolResult` continuation, preserving `x-codex-turn-state` without starting a new user turn).
- * Falls back to `mainIsomorphicPrewritePrefix` when no trailing open tool-call exists.
- */
-export function mainInTurnPrewritePrefix(agent: Agent): InTurnPrewritePrefix {
-  const messages = agent.session.deriveMessages()
-  const answered = new Set(messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
-  const last = messages.at(-1)
-  if (!last || last.role !== 'assistant') {
-    return { prefix: mainIsomorphicPrewritePrefix(agent), openToolCalls: [] }
-  }
-  for (let i = 0; i < messages.length - 1; i++) {
-    const message = messages[i]!
-    if (message.role === 'assistant' && message.content.some(block => block.type === 'tool-call' && !answered.has(block.id))) {
-      return { prefix: mainIsomorphicPrewritePrefix(agent), openToolCalls: [] }
-    }
-  }
-  const openToolCalls = last.content.filter((block): block is ToolCallBlock => block.type === 'tool-call' && !answered.has(block.id))
-  if (!openToolCalls.length) {
-    return { prefix: mainIsomorphicPrewritePrefix(agent), openToolCalls: [] }
-  }
-  return { prefix: [...messages], openToolCalls }
-}
-
 /** Public projection used for size accounting and audit hashes; never reads reasoning or replayState. */
 function publicAuditMessages(messages: readonly RequestMessage[]): RequestMessage[] {
   return messages.flatMap((message): RequestMessage[] => {
@@ -321,55 +286,6 @@ export async function buildSystem1Context(ctx: Context, agent: Agent, current: S
     prefixSha256: createHash('sha256').update(JSON.stringify(publicAuditMessages(effectivePrefix))).digest('hex'),
     currentImages: measure([latest]).images, historyImages: measure(recent).images,
   } }
-}
-
-/**
- * Build an in-turn speculative prewrite message list by pairing each trailing open `tool-call`
- * with a `role: 'tool'` continuation message carrying the read-only prewrite prompt on the
- * final open call. Falls back to `buildSystem1Context` when `openToolCalls` is empty.
- */
-export async function buildInTurnPrewriteContext(
-  ctx: Context,
-  agent: Agent,
-  prompt: string,
-  config: System1Config,
-  signal: AbortSignal,
-  prefix: readonly RequestMessage[],
-  openToolCalls: readonly ToolCallBlock[],
-): Promise<{ messages: RequestMessage[]; stats: System1ContextStats }> {
-  if (!openToolCalls.length) {
-    return buildSystem1Context(ctx, agent, { text: prompt }, [], config, signal, prefix)
-  }
-  signal.throwIfAborted()
-  const effectivePrefix = config.prefixMaxImages !== undefined
-    ? boundPrefixImages(prefix, config.prefixMaxImages)
-    : prefix
-  const continuations: RequestMessage[] = openToolCalls.map((call, index) => {
-    const isLast = index === openToolCalls.length - 1
-    const header = `[READ-ONLY SPECULATIVE PREWRITE — CURRENT \`${call.name}\` CALL IS STILL EXECUTING IN PARALLEL; THIS IS NOT A COMPLETED EXECUTION RESULT]`
-    return createToolResultMessage({
-      callId: call.id,
-      isError: false,
-      content: [{ type: 'text', text: isLast ? `${header}\n\n${prompt}` : header }],
-    })
-  })
-  const messages = [...effectivePrefix, ...continuations]
-  if (!within(measure(messages), config)) {
-    throw new Error('System 1 committed prefix and current evidence exceed context limits')
-  }
-  const prefixStats = measure(effectivePrefix)
-  return {
-    messages,
-    stats: {
-      ...measure(messages),
-      recentJudgments: 0,
-      prefixMessages: effectivePrefix.length,
-      prefixImages: prefixStats.images,
-      prefixSha256: createHash('sha256').update(JSON.stringify(publicAuditMessages(effectivePrefix))).digest('hex'),
-      currentImages: 0,
-      historyImages: 0,
-    },
-  }
 }
 
 export type DecisionsContent = { readonly type: 'input_text' | 'output_text'; readonly text: string }
