@@ -22,18 +22,27 @@ export interface MainRequestTemplate {
   readonly messages: readonly RequestMessage[]
 }
 
+export interface ReadOnlyForkEditContext {
+  readonly allowEdits: boolean
+  readonly existingSource?: string
+  readonly modulePath?: string
+}
+
 // Agent/created runs during startActivation. Only a child reserved by THIS
 // plugin instance may enter the robot host; read-only forks never execute any
 // robot or filesystem tool.
 const reserved = new WeakMap<Context, Set<string>>()
 const isomorphicReserved = new WeakMap<Context, Set<string>>()
 const forkSchemas = new WeakMap<Context, Map<string, ObjectJsonSchema>>()
+const forkEditContexts = new WeakMap<Context, Map<string, ReadOnlyForkEditContext>>()
 const capturedSubmissions = new WeakMap<Context, Map<string, unknown>>()
+const capturedSubmissionErrors = new WeakMap<Context, Map<string, Error>>()
 const mainTemplates = new WeakMap<Context, Map<string, MainRequestTemplate>>()
 const rewrittenForkRequests = new WeakSet<object>()
 export const ownsReadOnlyFork = (ctx: Context, sessionId: string) => reserved.get(ctx)?.has(sessionId) === true
 export const isIsomorphicReadOnlyFork = (ctx: Context, sessionId: string) => isomorphicReserved.get(ctx)?.has(sessionId) === true
 export const getReadOnlyForkSchema = (ctx: Context, sessionId: string) => forkSchemas.get(ctx)?.get(sessionId)
+export const getReadOnlyForkEditContext = (ctx: Context, sessionId: string) => forkEditContexts.get(ctx)?.get(sessionId)
 
 export function recordCapturedModuleSubmission(ctx: Context, sessionId: string, value: unknown): void {
   const store = capturedSubmissions.get(ctx) ?? new Map<string, unknown>()
@@ -43,6 +52,20 @@ export function recordCapturedModuleSubmission(ctx: Context, sessionId: string, 
 
 export function takeCapturedModuleSubmission(ctx: Context, sessionId: string): unknown | undefined {
   const store = capturedSubmissions.get(ctx)
+  if (!store) return undefined
+  const value = store.get(sessionId)
+  store.delete(sessionId)
+  return value
+}
+
+export function recordCapturedModuleSubmissionError(ctx: Context, sessionId: string, error: Error): void {
+  const store = capturedSubmissionErrors.get(ctx) ?? new Map<string, Error>()
+  capturedSubmissionErrors.set(ctx, store)
+  store.set(sessionId, error)
+}
+
+export function takeCapturedModuleSubmissionError(ctx: Context, sessionId: string): Error | undefined {
+  const store = capturedSubmissionErrors.get(ctx)
   if (!store) return undefined
   const value = store.get(sessionId)
   store.delete(sessionId)
@@ -185,7 +208,15 @@ function untilAbort<T>(work: Promise<T>, signal: AbortSignal, late?: (value:T)=>
 }
 
 export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig, work: {
-  agent: Agent; signal: AbortSignal; role: string; label: string; prompt: string; schema: ObjectJsonSchema
+  agent: Agent
+  signal: AbortSignal
+  role: string
+  label: string
+  prompt: string
+  schema: ObjectJsonSchema
+  allowEdits?: boolean
+  existingSource?: string
+  modulePath?: string
 }): Promise<unknown> {
   work.signal.throwIfAborted()
   if (config.subagentPreset) throw new Error('Fork inherits its parent preset. Configure subagentProvider/model instead of a different preset.')
@@ -215,17 +246,43 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
   const schemas = forkSchemas.get(ctx) ?? new Map<string, ObjectJsonSchema>()
   forkSchemas.set(ctx, schemas)
   schemas.set(childId, work.schema)
+  const editContexts = forkEditContexts.get(ctx) ?? new Map<string, ReadOnlyForkEditContext>()
+  forkEditContexts.set(ctx, editContexts)
+  editContexts.set(childId, {
+    allowEdits: Boolean(work.allowEdits),
+    ...(work.existingSource !== undefined ? { existingSource: work.existingSource } : {}),
+    ...(work.modulePath !== undefined ? { modulePath: work.modulePath } : {}),
+  })
   if (useIsomorphic) {
     isomorphicReserved.set(ctx, isoIds)
     isoIds.add(childId)
   }
 
   const ISOMORPHIC_PROMPT_HEADER = `READ-ONLY CODE EVOLUTION COMPILER FORK (CALL ONLY \`${SUBMIT_MODULE_CODE_TOOL}\` — DO NOT CALL \`run_code\`, \`finish\`, OR REPOSITORY TOOLS):`
+  const submissionInstructions = work.allowEdits
+    ? `Submit your updated module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once.\n`
+      + 'Preferred for @improve — atomic hashline edits against the annotated source below:\n'
+      + 'SUMMARY: <one-sentence summary>\n'
+      + '---EDITS---\n'
+      + '@@replace <start_ref> [<end_ref>]\n'
+      + '<replacement lines (omit lines to delete)>\n'
+      + '@@end\n'
+      + '@@insert_after <start_ref|0#BOF>\n'
+      + '<inserted lines>\n'
+      + '@@end\n'
+      + '@@insert_before <start_ref>\n'
+      + '<inserted lines>\n'
+      + '@@end\n'
+      + 'Escape hatch for full rewrite only:\n'
+      + 'SUMMARY: <one-sentence summary>\n'
+      + '---SOURCE---\n'
+      + '<complete raw unescaped module source code (no markdown fences; in TypeScript, always prefix every requested top-level function with `export`)>'
+    : `Submit your completed module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once using:\nSUMMARY: <one-sentence summary>\n---SOURCE---\n<complete raw unescaped module source code (no markdown fences; in TypeScript, always prefix every requested top-level function with \`export\`)>`
   const isomorphicPromptText = useIsomorphic
     ? [
         ISOMORPHIC_PROMPT_HEADER,
         'You share the exact Main Agent context above for KV-cache efficiency. Hardware and repository execution tools are disabled in this read-only fork.',
-        `Submit your completed module by calling \`${SUBMIT_MODULE_CODE_TOOL}\` exactly once using:\nSUMMARY: <one-sentence summary>\n---SOURCE---\n<complete raw unescaped module source code (no markdown fences; in TypeScript, always prefix every requested top-level function with \`export\`)>`,
+        submissionInstructions,
         work.prompt,
       ].join('\n\n')
     : undefined
@@ -313,6 +370,8 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
       const result = await untilAbort(activation.result, work.signal)
       work.signal.throwIfAborted()
       if (useIsomorphic) {
+        const capturedError = takeCapturedModuleSubmissionError(ctx, childId)
+        if (capturedError) throw capturedError
         const captured = takeCapturedModuleSubmission(ctx, childId)
         if (captured !== undefined && !validateJsonSchemaValue(work.schema, captured).length) {
           return captured
@@ -333,6 +392,8 @@ export async function runReadOnlyFork(ctx: Context, config: CodeEvolutionConfig,
   } finally {
     offLlmStream?.()
     takeCapturedModuleSubmission(ctx, childId)
+    takeCapturedModuleSubmissionError(ctx, childId)
+    editContexts.delete(childId)
     schemas.delete(childId)
     isoIds.delete(childId)
     ids.delete(childId)

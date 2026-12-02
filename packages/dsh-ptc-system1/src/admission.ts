@@ -39,7 +39,8 @@ export const SYSTEM1_EXECUTION_SECTION = {
   text: [
     'System 1 online execution & monitoring:',
     '- Real-time visual and state monitoring runs concurrently after every physical action inside `run_code` and aborts remaining actions automatically if an object slips, a grasp is lost, a collision/jam occurs, or severe drift is detected.',
-    '- Once both target and destination coordinates are localized from your views, compose the cohesive physical phase in one `run_code` program (`approach -> grasp -> lift -> carry -> descend/place/operate`) instead of ending right after `lift` just to inspect a photo. If a slip or fault happens during lift or transit, System 1 visual monitoring stops the remaining blind motions immediately.',
+    '- Avoid `< 3s` micro-actions, fragmented 1-step probes, or redundant micro-adjustments: once target and destination coordinates are localized from your views, compose the cohesive multi-step physical phase in one `run_code` program (`approach -> grasp -> lift -> carry -> descend/place/operate`) instead of issuing isolated tiny probes or ending right after `lift` just to inspect a photo. If a slip or fault happens during lift or transit, System 1 visual monitoring stops the remaining blind motions immediately.',
+    '- Execute direct full-segment motion primitives in free space rather than artificially slicing one smooth motion into multi-iteration micro-segment `move_to` loops with ultra-tight tolerances (e.g., `0.002 m`), and use practical contact tolerances (`>= 0.01–0.02 m` or bounded single continuous sweep passes) during intentional surface or fixture contact so normal contact progress does not repeatedly trigger `reached=false` stalls.',
     '- When System 1 stops a program early due to grasp/object loss or drift, immediately re-localize the target from fresh camera views and re-grasp rather than repeating stale coordinates.',
   ].join('\n'),
 } as const

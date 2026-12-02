@@ -1637,6 +1637,8 @@ test('isomorphic Main-Agent prewriter mirrors exact system, tools, high reasonin
     const promptText = prewriteReq.messages.at(-1).content[0].text
     assert.match(promptText, /cohesive, multi-step, guard-checked physical continuation/)
     assert.match(promptText, /single-phase/)
+    assert.match(promptText, /Avoid `< 3s` micro-actions/)
+    assert.match(promptText, /multi-iteration micro-segment `move_to` loops/)
     assert.match(promptText, /clean verifiable runtime state preconditions/)
     assert.match(promptText, /@improve/)
     assert.match(promptText, /@module/)
@@ -2094,6 +2096,10 @@ test('wrapExecutor attaches static ptc-system1:execution prompt section once wit
     assert.equal(wrapped.sections[1].order, 5050)
     assert.equal(wrapped.sections[1].interpolate, false)
     assert.match(wrapped.sections[1].text, /approach -> grasp -> lift -> carry/)
+    assert.match(wrapped.sections[1].text, /Avoid `< 3s` micro-actions/)
+    assert.match(wrapped.sections[1].text, /multi-iteration micro-segment `move_to` loops/)
+    assert.match(wrapped.sections[1].text, /practical contact tolerances/)
+    assert.doesNotMatch(wrapped.sections[1].text, /RoboCasa|skewer|on_table|counter/i)
     const rewrapped = service.wrapExecutor(wrapped, { canExecute: () => true })
     assert.equal(rewrapped.sections.length, 2, 'must not duplicate ptc-system1:execution section')
   } finally {

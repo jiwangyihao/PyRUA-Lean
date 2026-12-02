@@ -7,7 +7,7 @@ test('dsh-code-evolution metadata carries Apache-2.0, DSH 0.2.2-rc.1 pins, and s
   assert.equal(metadata.name, 'dsh-code-evolution')
   assert.equal(metadata.license, 'Apache-2.0')
   assert.equal(metadata.engines.dsh, '0.2.2-rc.1')
-  for (const subpath of ['.', './store', './indexer', './parser', './resolver', './subagent', './cordis.patch.yml']) {
+  for (const subpath of ['.', './store', './indexer', './parser', './resolver', './subagent', './hashline', './cordis.patch.yml']) {
     assert.ok(Object.hasOwn(metadata.exports, subpath), `missing export ${subpath}`)
   }
   for (const name of ['LICENSE', 'NOTICE']) {

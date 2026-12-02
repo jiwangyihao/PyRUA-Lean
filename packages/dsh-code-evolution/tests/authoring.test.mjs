@@ -347,6 +347,9 @@ for (const language of ['python', 'typescript']) {
     assert.match(guidance.text, /Use @improve with an explicit generalize or parameterize direction/)
     assert.match(guidance.text, /abandoning skills for repeated raw primitive turns/)
     assert.match(guidance.text, /cohesive multi-stage, rule-guarded action phases/)
+    assert.match(guidance.text, /< 3s` micro-actions/)
+    assert.match(guidance.text, /multi-iteration micro-segment `move_to` loops/)
+    assert.match(guidance.text, /practical contact tolerances/)
     assert.match(guidance.text, /maximize continuous physical execution time per turn/)
     assert.match(guidance.text, /actively use concise `@module` declarations/)
     assert.match(guidance.text, /passing tuned parameters or options/)
@@ -409,25 +412,38 @@ test('subagent implementer and improver prompts encourage rule-based error handl
   })
 
   for (const prompt of [implementPrompt, improvePrompt]) {
-    assert.match(prompt, /30–70 lines/)
-    assert.match(prompt, /closed-loop rule-based policy/)
-    assert.match(prompt, /observation and adaptive control rules/)
-    assert.match(prompt, /bounded in-skill adaptive recovery rules/)
     assert.match(prompt, /bloated class hierarchies/)
     assert.match(prompt, /unrequested duplicate \*WithOptions/)
     assert.match(prompt, /rule-based runtime error handling and parameterization/)
-    assert.match(prompt, /arrival\/progress\/stall checks/)
-    assert.match(prompt, /held-state or post-action verification/)
+    assert.match(prompt, /arrival\/progress\/stall/)
+    assert.match(prompt, /held-state or post-action verification|contact\/hold or post-action verification/)
     assert.match(prompt, /honor every optional parameter or opts field with explicit safe defaults/)
     assert.match(prompt, /structured diagnostic fields/)
     assert.match(prompt, /Preserve native primitive efficiency/)
-    assert.match(prompt, /step_clip, tol, max_steps/)
+    assert.match(prompt, /NEVER artificially slice a single smooth motion into multi-iteration micro-segment loops/)
+    assert.match(prompt, /step_clip`, `tol`, `max_steps`/)
+    assert.match(prompt, /practical contact tolerances/)
     assert.match(prompt, /parameter defaults, tunable option fields, and return\/failure diagnostic fields/)
     assert.match(prompt, /respect primitive postconditions and tolerance-based partial-progress results/)
     assert.match(prompt, /redundant state resets when the desired state already holds/)
     assert.doesNotMatch(prompt, /sprawling option interfaces, or redundant defensive boilerplate/)
     assert.doesNotMatch(prompt, /gripper|0\.28m|set_gripper|pickAndPlace|skewer|RoboCasa|on_table|counter/i)
   }
+
+  // Initial @module prompt targets a clean, lean baseline without speculative edge-case bloat.
+  assert.match(implementPrompt, /20–50 lines/)
+  assert.match(implementPrompt, /speculative retry loops for unseen edge cases/)
+  assert.match(implementPrompt, /incremental edits are not allowed when creating a new module/)
+
+  // @improve prompt teaches gradual cross-scene generalization and hashline incremental editing rules.
+  assert.match(improvePrompt, /20–60 lines/)
+  assert.match(improvePrompt, /cross-scene differences and observed failure modes/)
+  assert.match(improvePrompt, /INCREMENTAL HASHLINE EDITING/)
+  assert.match(improvePrompt, /Keep ranges TIGHT/)
+  assert.match(improvePrompt, /Use `insert_after` \/ `insert_before` for pure additions/)
+  assert.match(improvePrompt, /Body is ONLY final literal lines/)
+  assert.match(improvePrompt, /All line refs refer to the ORIGINAL annotated snapshot/)
+  assert.match(improvePrompt, /hashline-annotated\):\n1#[ZPMQVRWSNKTXJBYH]{2}\|export async function placeItem/)
 })
 
 test('TypeScript catalog expands multi-field Options + structured diagnostic Result interfaces, inline object-literal types, and vague-return shapes cleanly', async t => {

@@ -72,8 +72,12 @@ const object = (value: unknown): value is Record<string, any> => value !== null 
 
 export const NATIVE_CODE_EVO_SESSION_RE = /^code-evo-(implementer|improver)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export const SUBMIT_MODULE_CODE_TOOL = 'submit_module_code'
-export const SUBMIT_MODULE_CODE_LARK_GRAMMAR = String.raw`start: "SUMMARY: " SUMMARY_LINE "\n---SOURCE---\n" SOURCE_LINE ("\n" SOURCE_LINE)*
+export const SUBMIT_MODULE_CODE_LARK_GRAMMAR = String.raw`start: "SUMMARY: " SUMMARY_LINE ("\n---SOURCE---\n" source_body | "\n---EDITS---\n" edit_block ("\n" edit_block)*)
+source_body: SOURCE_LINE ("\n" SOURCE_LINE)*
+edit_block: EDIT_HEADER ("\n" EDIT_LINE)* "\n@@end"
 SUMMARY_LINE: /[^\r\n]+/
+EDIT_HEADER: /@@(replace [1-9][0-9]*#[ZPMQVRWSNKTXJBYH]{2}( [1-9][0-9]*#[ZPMQVRWSNKTXJBYH]{2})?|insert_after (0#BOF|[1-9][0-9]*#[ZPMQVRWSNKTXJBYH]{2})|insert_before [1-9][0-9]*#[ZPMQVRWSNKTXJBYH]{2})/
+EDIT_LINE: /([^` + '`' + String.raw`@\r\n][^\r\n]*|@([^@\r\n][^\r\n]*)?|` + '`' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?|` + '``' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?)?/
 SOURCE_LINE: /([^` + '`' + String.raw`\r\n][^\r\n]*|` + '`' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?|` + '``' + String.raw`([^` + '`' + String.raw`\r\n][^\r\n]*)?)?/`
 
 function hasNamedChatTool(tools: unknown, name: string): boolean {

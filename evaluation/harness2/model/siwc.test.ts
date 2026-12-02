@@ -919,6 +919,9 @@ test('shared submit_module_code upgrades to CFG Lark custom tool identically on 
       description: 'Reserved for code-evolution compiler subagents.',
       format: { type: 'grammar', syntax: 'lark', definition: SUBMIT_MODULE_CODE_LARK_GRAMMAR },
     })
+    assert.match(SUBMIT_MODULE_CODE_LARK_GRAMMAR, /---SOURCE---/)
+    assert.match(SUBMIT_MODULE_CODE_LARK_GRAMMAR, /---EDITS---/)
+    assert.match(SUBMIT_MODULE_CODE_LARK_GRAMMAR, /@@end/)
 
     // Reassemble Chat Completions SSE tool_calls arguments and confirm valid JSON with exact unescaped payload.
     let name = ''

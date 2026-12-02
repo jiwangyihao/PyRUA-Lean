@@ -8,7 +8,15 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
 import { LayeredCodeStore } from './store.js'
-import { MODULE_EDIT_SCHEMA, SubagentForkDispatcher } from './subagent.js'
+import {
+  formatHashlineRetryError,
+  HASHLINE_EDIT_ITEM_SCHEMA,
+  MODULE_EDIT_SCHEMA,
+  MODULE_IMPROVE_SCHEMA,
+  resolveImproveSubmission,
+  SubagentForkDispatcher,
+} from './subagent.js'
+import { HashlineEditError } from './hashline.js'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { EvolutionFlight } from './planner.js'
 import { StreamingCodeEvolutionSession } from './stream.js'
@@ -17,14 +25,18 @@ import { createGovernanceService, GovernanceForkDispatcher } from './governance.
 import { repositoryTools } from './repository-tools.js'
 import {
   clearMainRequestTemplate,
+  getReadOnlyForkEditContext,
   getReadOnlyForkSchema,
   isIsomorphicReadOnlyFork,
   ownsReadOnlyFork,
   recordCapturedModuleSubmission,
+  recordCapturedModuleSubmissionError,
   recordMainRequestTemplate,
 } from './fork.js'
 import {
+  parseHashlineEditBlocks,
   parseModuleCodeSubmission,
+  submissionContainsEdits,
   SUBMIT_MODULE_CODE_LARK_GRAMMAR,
   SUBMIT_MODULE_CODE_TOOL,
   SUBMIT_MODULE_CODE_TOOL_SCHEMA,
@@ -209,11 +221,13 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
     if (service.ownsChild(agent.id)) {
       if (isIsomorphicReadOnlyFork(ctx, agent.id)) {
         const targetSchema = getReadOnlyForkSchema(ctx, agent.id) ?? MODULE_EDIT_SCHEMA
+        const editCtx = getReadOnlyForkEditContext(ctx, agent.id)
         await agent.ctx.inject(['tools'], scope => {
           scope.tools.restrict({ allow: [] })
           scope.tools.setExecutor(new NativeToolExecutor(scope, () => 1))
           const staged = new Map<unknown, unknown>()
           let captured = false
+          let hashlineRetries = 0
           scope.tools.register({
             ...SUBMIT_MODULE_CODE_TOOL_SCHEMA,
             output: {
@@ -226,13 +240,41 @@ export function apply(ctx: Context, config: CodeEvolutionConfig = {}): void {
               render: () => [{ type: 'text', text: 'Module code recorded.' }],
             },
             execute(args, exec) {
+              if (!editCtx?.allowEdits && submissionContainsEdits(args)) {
+                throw new ToolArgsError([
+                  `Incremental hashline edits are not allowed when creating a new module. Submit complete source via "SUMMARY: <one-sentence summary>\\n---SOURCE---\\n<complete raw module source>" (or {source, summary}).`,
+                ])
+              }
               const parsed = parseModuleCodeSubmission(args, targetSchema)
               if (parsed === undefined) {
                 throw new ToolArgsError([
-                  `Invalid ${SUBMIT_MODULE_CODE_TOOL} payload. Provide "SUMMARY: <one-sentence summary>\\n---SOURCE---\\n<complete raw module source>" (or {source, summary}).`,
+                  editCtx?.allowEdits
+                    ? `Invalid ${SUBMIT_MODULE_CODE_TOOL} payload. Provide either "SUMMARY: <summary>\\n---EDITS---\\n@@replace <start_ref> [<end_ref>]\\n...\\n@@end" or "SUMMARY: <summary>\\n---SOURCE---\\n<complete raw module source>" (or JSON {summary, edits, source} with exactly one of non-empty edits or source).`
+                    : `Invalid ${SUBMIT_MODULE_CODE_TOOL} payload. Provide "SUMMARY: <one-sentence summary>\\n---SOURCE---\\n<complete raw module source>" (or {source, summary}).`,
                 ])
               }
-              staged.set(exec, parsed)
+              if (editCtx?.allowEdits && editCtx.existingSource !== undefined) {
+                try {
+                  const resolved = resolveImproveSubmission(parsed, editCtx.existingSource)
+                  staged.set(exec, { summary: resolved.summary, source: resolved.source, edits: null })
+                } catch (error) {
+                  if (error instanceof HashlineEditError) {
+                    if (hashlineRetries < 1) {
+                      hashlineRetries++
+                      throw new ToolArgsError([
+                        formatHashlineRetryError(error, editCtx.modulePath ?? 'module', editCtx.existingSource),
+                      ])
+                    }
+                    captured = true
+                    recordCapturedModuleSubmissionError(ctx, agent.id, error)
+                    exec.concludeTurn()
+                    return Promise.resolve({ recorded: true as const })
+                  }
+                  throw error
+                }
+              } else {
+                staged.set(exec, parsed)
+              }
               exec.concludeTurn()
               return Promise.resolve({ recorded: true as const })
             },
@@ -289,9 +331,36 @@ export type { WriteModuleOptions } from './store.js'
 export { indexModule, indexPythonModule, indexTypeScriptModule, sha256, validateModuleSyntax } from './indexer.js'
 export { parseDeclarativeCodeBlock } from './parser.js'
 export { assembleExecutableCode, formatCatalogSummary, resolveAndEvolveCode } from './resolver.js'
-export { MODULE_EDIT_SCHEMA, SubagentForkDispatcher } from './subagent.js'
 export {
+  formatHashlineRetryError,
+  HASHLINE_EDIT_ITEM_SCHEMA,
+  MODULE_EDIT_SCHEMA,
+  MODULE_IMPROVE_SCHEMA,
+  resolveImproveSubmission,
+  SubagentForkDispatcher,
+} from './subagent.js'
+export type { SubagentImproveRawResult } from './subagent.js'
+export {
+  applyHashlineEdits,
+  computeFileTag,
+  computeLineHash,
+  formatHashlines,
+  HASHLINE_ALPHABET,
+  HASHLINE_BOF_REF,
+  HashlineEditError,
+  parseLineRef,
+} from './hashline.js'
+export type {
+  HashlineEdit,
+  HashlineEditErrorCode,
+  HashlineEditOp,
+  HashlineMismatchDetail,
+  ParsedLineRef,
+} from './hashline.js'
+export {
+  parseHashlineEditBlocks,
   parseModuleCodeSubmission,
+  submissionContainsEdits,
   SUBMIT_MODULE_CODE_LARK_GRAMMAR,
   SUBMIT_MODULE_CODE_TOOL,
   SUBMIT_MODULE_CODE_TOOL_SCHEMA,

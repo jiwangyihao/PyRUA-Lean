@@ -14,6 +14,7 @@
     "./parser": { "types": "./lib/parser.d.ts", "default": "./lib/parser.js" },
     "./resolver": { "types": "./lib/resolver.d.ts", "default": "./lib/resolver.js" },
     "./subagent": { "types": "./lib/subagent.d.ts", "default": "./lib/subagent.js" },
+    "./hashline": { "types": "./lib/hashline.d.ts", "default": "./lib/hashline.js" },
     "./contract": { "types": "./lib/contract.d.ts", "default": "./lib/contract.js" },
     "./planner": { "types": "./lib/planner.d.ts", "default": "./lib/planner.js" },
     "./stream": { "types": "./lib/stream.d.ts", "default": "./lib/stream.js" },

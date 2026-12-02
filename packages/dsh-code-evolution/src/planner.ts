@@ -4,6 +4,7 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import { original } from './identity.js'
 import { formatCatalogSummary } from './catalog.js'
 import { PrimitiveContractValidationError, validateFunctionContract, validateImproveContract, validatePrimitiveContract } from './contract.js'
+import { HashlineEditError } from './hashline.js'
 import { parseDeclarativeCodeBlock } from './parser.js'
 import { ModuleValidationError, orderModules } from './store.js'
 import type { LayeredCodeStore, WriteModuleOptions } from './store.js'
@@ -468,7 +469,9 @@ export class EvolutionFlight {
       }).catch(error => {
         if (version !== node.version || this.signal.aborted) return
         node.lastError = message(error)
-        node.lastCategory = error instanceof CandidateValidationError ? error.category : error instanceof ModuleValidationError ? 'source_validation' : 'unknown'
+        node.lastCategory = error instanceof CandidateValidationError ? error.category
+          : (error instanceof ModuleValidationError || error instanceof HashlineEditError) ? 'source_validation'
+          : 'unknown'
         if (node.attempts > this.maxRepairs) {
           this.recordRepair(node, 'exhausted')
           this.fail(error)
