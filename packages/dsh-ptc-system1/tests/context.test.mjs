@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createToolResultMessage, createUserMessage, offloadedImageText, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Config, createPtcSystem1Service, ReadOnlySystem1Prewriter, RunMonitorScope, SubagentForkSystem1Evaluator } from '../lib/index.js'
-import { buildSystem1Context, decisionsInput, mainIsomorphicPrewritePrefix, mainVisibleMessages, prefixImageDropCount, System1JudgeHistory } from '../lib/context.js'
+import { buildInTurnPrewriteContext, buildSystem1Context, decisionsInput, mainInTurnPrewritePrefix, mainIsomorphicPrewritePrefix, mainVisibleMessages, prefixImageDropCount, System1JudgeHistory } from '../lib/context.js'
 import { buildSystem1Prompt, summarizeStateTransitions } from '../lib/evaluator.js'
 import { admissionInput, contextFixture, currentArguments, image, judgment, monitorInput, png, signal } from './context-fixture.mjs'
 
@@ -417,17 +417,22 @@ test('isomorphic prewriter preserves closed-turn reasoning and replayState for K
   assert.ok(candidate)
   assert.equal(requests.length, 1)
   const sentPrefix = requests[0].messages.slice(0, -1)
-  // Closed turns (including offloaded marker, reasoning block, and source.replayState) stay verbatim by reference!
+  // Closed turns AND the open executing assistant turn stay verbatim by reference (exact KV-cache parity, zero private getter reads)
+  // and the trailing open tool-call is paired with an in-turn `role: 'tool'` continuation message.
   assert.equal(sentPrefix[2], offloadedMsg)
   assert.equal(sentPrefix[closedAssistantIndex + 1], closedWithGetters)
   assert.equal(sentPrefix[closedAssistantIndex + 1].content.some(b => b.type === 'reasoning'), true)
   assert.equal(Object.hasOwn(sentPrefix[closedAssistantIndex + 1].source, 'replayState'), true)
-  // Open executing assistant message has reasoning & replayState stripped and unanswered tool-call converted to text.
   const sentOpen = sentPrefix.at(-1)
+  assert.equal(sentOpen, openWithGetters)
   assert.equal(sentOpen.role, 'assistant')
-  assert.equal(sentOpen.content.some(b => b.type === 'reasoning'), false)
-  assert.equal(Object.hasOwn(sentOpen.source, 'replayState'), false)
-  assert.ok(sentOpen.content.some(b => b.type === 'text' && b.text.startsWith('CURRENT COMMITTED TOOL CALL')))
+  const openToolCall = sentOpen.content.find(b => b.type === 'tool-call')
+  assert.ok(openToolCall, 'open assistant tool-call must stay intact for in-turn continuation')
+  const continuationMsg = requests[0].messages.at(-1)
+  assert.equal(continuationMsg.role, 'tool')
+  assert.equal(continuationMsg.toolCallId, openToolCall.id)
+  assert.equal(continuationMsg.isError, false)
+  assert.match(continuationMsg.content[0].text, /^\[READ-ONLY SPECULATIVE PREWRITE/)
   // All active prefix images (2) must remain intact despite prefixMaxImages=1!
   const activeImages = sentPrefix.flatMap(m => m.content).filter(b => b.type === 'image' && !b.offloaded)
   assert.equal(activeImages.length, 2)
@@ -441,7 +446,7 @@ test('isomorphic prewriter preserves closed-turn reasoning and replayState for K
   assert.equal(end.context.prefixImages, 2)
   assert.equal(end.context.prefixMessages, sentPrefix.length)
 
-  // Verify route mismatch falls back to mainVisibleMessages (strips closed reasoning & replayState).
+  // Verify route mismatch falls back to mainVisibleMessages (strips closed & open reasoning/replayState and appends user prompt).
   const switchedAgent = {
     ...f.agent,
     options: { provider: 'other-provider', model: 'other-model' },
@@ -454,6 +459,7 @@ test('isomorphic prewriter preserves closed-turn reasoning and replayState for K
   const mismatchPrefix = requests[1].messages.slice(0, -1)
   assert.equal(mismatchPrefix.flatMap(m => m.content).some(b => b.type === 'reasoning'), false)
   assert.equal(mismatchPrefix.filter(m => m.role === 'assistant').some(m => 'replayState' in m.source), false)
+  assert.equal(requests[1].messages.at(-1).role, 'user')
 
   // Verify public prefixSha256 matches mainVisibleMessages on plain contextFixture (without extra offloaded msg).
   f.session.deriveMessages = origDerive
@@ -631,4 +637,44 @@ test('summarizeStateTransitions highlights generic boolean state regressions wit
     summarizeStateTransitions([], [prevRunJudgment], { progress: { far: true } }, 'run-1'),
     { 'progress.far': { prev: false, curr: true } },
   )
+})
+
+test('mainInTurnPrewritePrefix and buildInTurnPrewriteContext pair every trailing open tool-call with tool continuations and fall back cleanly when no open call exists', async () => {
+  const f = contextFixture()
+  // Default fixture ends with one open assistant tool-call.
+  const single = mainInTurnPrewritePrefix(f.agent)
+  assert.equal(single.openToolCalls.length, 1)
+  const builtSingle = await buildInTurnPrewriteContext(f.ctx, f.agent, 'Draft next step.', {}, signal(), single.prefix, single.openToolCalls)
+  assert.equal(builtSingle.messages.length, single.prefix.length + 1)
+  assert.equal(builtSingle.messages.at(-2).role, 'assistant')
+  assert.equal(builtSingle.messages.at(-1).role, 'tool')
+  assert.equal(builtSingle.messages.at(-1).toolCallId, single.openToolCalls[0].id)
+  assert.match(builtSingle.messages.at(-1).content[0].text, /Draft next step\./)
+
+  // Multiple open tool-calls on the trailing assistant turn each receive a paired tool continuation, with the prompt on the final one.
+  const derived = f.session.deriveMessages()
+  const lastAssistant = derived.at(-1)
+  const secondCall = { type: 'tool-call', id: ToolCallId('open-call-2'), name: 'run_code', arguments: '{"code":"await tools.state({});"}' }
+  const multiDerived = [...derived.slice(0, -1), { ...lastAssistant, content: [...lastAssistant.content, secondCall] }]
+  const origDerive = f.session.deriveMessages.bind(f.session)
+  f.session.deriveMessages = () => multiDerived
+  const multi = mainInTurnPrewritePrefix(f.agent)
+  assert.equal(multi.openToolCalls.length, 2)
+  const builtMulti = await buildInTurnPrewriteContext(f.ctx, f.agent, 'Multi prompt.', {}, signal(), multi.prefix, multi.openToolCalls)
+  assert.equal(builtMulti.messages.length, multi.prefix.length + 2)
+  assert.equal(builtMulti.messages.at(-2).role, 'tool')
+  assert.equal(builtMulti.messages.at(-2).toolCallId, single.openToolCalls[0].id)
+  assert.doesNotMatch(builtMulti.messages.at(-2).content[0].text, /Multi prompt\./)
+  assert.equal(builtMulti.messages.at(-1).role, 'tool')
+  assert.equal(builtMulti.messages.at(-1).toolCallId, secondCall.id)
+  assert.match(builtMulti.messages.at(-1).content[0].text, /Multi prompt\./)
+
+  // When the session ends with a closed tool result (no open call), falls back cleanly to a user prompt.
+  f.session.deriveMessages = origDerive
+  f.session.append('tool/result', { turn: 1, step: 2, message: createToolResultMessage({ callId: single.openToolCalls[0].id, isError: false, content: [{ type: 'text', text: 'done' }] }) }, { surfaceOp: 'append' })
+  const closed = mainInTurnPrewritePrefix(f.agent)
+  assert.equal(closed.openToolCalls.length, 0)
+  const builtClosed = await buildInTurnPrewriteContext(f.ctx, f.agent, 'Fallback prompt.', {}, signal(), closed.prefix, closed.openToolCalls)
+  assert.equal(builtClosed.messages.at(-1).role, 'user')
+  assert.equal(builtClosed.messages.at(-1).content[0].text, 'Fallback prompt.')
 })
