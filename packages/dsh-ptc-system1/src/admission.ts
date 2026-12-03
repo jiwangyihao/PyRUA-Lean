@@ -447,17 +447,36 @@ export class System1AdmissionCoordinator {
         await this.waitForCandidate(pending, host, completedAt, overlapMs)
         return reject(pending.reason ?? 'No speculative candidate is available')
       }
-      const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
-      const [candidateResult, observationResult] = await Promise.allSettled([
-        this.waitForCandidate(pending, host, completedAt, overlapMs),
-        withAbort(Promise.resolve().then(() => this.service.capturePostObservation(capture.signal)), capture.signal),
-      ]).finally(() => { capture.dispose() })
-      if (observationResult.status === 'fulfilled') observation = observationResult.value
-      else throw observationResult.reason
-      if (candidateResult.status === 'rejected') throw candidateResult.reason
-      const candidate = candidateResult.value
+      let candidate: System1Candidate | undefined
+      if (pending.outcome === 'candidate') {
+        // Candidate already settled before program end: skip observation capture and
+        // Decisions admission immediately if the host marks it as non-action (e.g. read-only state/show).
+        candidate = await this.waitForCandidate(pending, host, completedAt, overlapMs)
+        if (!this.active(pending, host)) return reject(pending.reason ?? 'Stale or canceled admission')
+        if (!candidate) return reject(pending.reason ?? 'No speculative candidate is available')
+        if (host.isActionProgram?.(candidate.candidateCode) === false) {
+          return reject('Host skipped a non-action candidate')
+        }
+        const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
+        try {
+          observation = await withAbort(Promise.resolve().then(() => this.service.capturePostObservation(capture.signal)), capture.signal)
+        } finally { capture.dispose() }
+      } else {
+        const capture = deadlineScope(pending.signal, remainingTimeout(host, this.service.config.observation?.captureTimeoutMs ?? 2000))
+        const [candidateResult, observationResult] = await Promise.allSettled([
+          this.waitForCandidate(pending, host, completedAt, overlapMs),
+          withAbort(Promise.resolve().then(() => this.service.capturePostObservation(capture.signal)), capture.signal),
+        ]).finally(() => { capture.dispose() })
+        if (observationResult.status === 'fulfilled') observation = observationResult.value
+        else throw observationResult.reason
+        if (candidateResult.status === 'rejected') throw candidateResult.reason
+        candidate = candidateResult.value
+      }
       if (!this.active(pending, host)) return reject(pending.reason ?? 'Stale or canceled admission')
       if (!candidate) return reject(pending.reason ?? 'No speculative candidate is available')
+      if (host.isActionProgram?.(candidate.candidateCode) === false) {
+        return reject('Host skipped a non-action candidate')
+      }
       if (!observation || observation.captureError || observation.terminal) return reject(observation?.captureError ?? (observation?.terminal ? 'Backend is terminal' : 'No final observation is available'))
       if (observation.state === undefined || observation.state === null) return reject('No final state is available; admission requires fresh evidence')
       const last = summary.steps.at(-1)?.observation
@@ -555,16 +574,25 @@ export class System1AdmissionCoordinator {
       return { admitted: false }
     }
     try {
-      const [candidateResult, observationResult] = await Promise.allSettled([
-        withAbort(pending.candidate, signal),
-        withAbort(racing.observationPromise, signal),
-      ])
+      let candidate: System1Candidate | undefined
+      try {
+        candidate = await withAbort(pending.candidate, signal)
+      } catch (error) {
+        if (isDecided() || signal.aborted || !this.active(pending, host)) return { admitted: false }
+        return auditReject(`Admission fallback: ${reasonText(error)}`)
+      }
       if (isDecided() || signal.aborted || !this.active(pending, host)) return { admitted: false }
-      if (observationResult.status === 'fulfilled') observation = observationResult.value
-      else return auditReject(`Admission fallback: ${reasonText(observationResult.reason)}`)
-      if (candidateResult.status === 'rejected') return auditReject(`Admission fallback: ${reasonText(candidateResult.reason)}`)
-      const candidate = candidateResult.value
       if (!candidate) return auditReject(pending.reason ?? 'No speculative candidate is available')
+      if (host.isActionProgram?.(candidate.candidateCode) === false) {
+        return auditReject('Host skipped a non-action candidate')
+      }
+      try {
+        observation = await withAbort(racing.observationPromise, signal)
+      } catch (error) {
+        if (isDecided() || signal.aborted || !this.active(pending, host)) return { admitted: false }
+        return auditReject(`Admission fallback: ${reasonText(error)}`)
+      }
+      if (isDecided() || signal.aborted || !this.active(pending, host)) return { admitted: false }
       if (!observation || observation.captureError || observation.terminal) {
         return auditReject(observation?.captureError ?? (observation?.terminal ? 'Backend is terminal' : 'No final observation is available'))
       }
@@ -575,9 +603,6 @@ export class System1AdmissionCoordinator {
       if (last?.program !== undefined && observation.program !== last.program
         || last?.sequence !== undefined && (observation.sequence === undefined || observation.sequence < last.sequence)) {
         return auditReject('Final observation has a stale program or sequence identity')
-      }
-      if (host.isActionProgram?.(candidate.candidateCode) === false) {
-        return auditReject('Host skipped a non-action candidate')
       }
       const evaluator = this.service.getEvaluator()
       if (!evaluator.evaluateAdmission) return auditReject('Configured System 1 evaluator does not implement admission')

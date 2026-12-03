@@ -126,7 +126,7 @@ async function fixture(options = {}) {
   const canonical = new PtcExecutor(ctx, { maxParallelSubCalls: 1 }, () => 1)
   const delegate = options.dispatch ? { describe: tools => canonical.describe(tools), execute: input => options.dispatch(input, canonical) } : canonical
   const executor = service.wrapExecutor(delegate, { canExecute: () => open, prewriteContext: options.hostContext ?? 'TypeScript function body; tools.act({id:number}) is the only action.',
-    shouldPrewrite: options.shouldPrewrite, beforeSpeculativeExecute: options.beforeSpeculativeExecute, remainingTimeMs: options.remainingTimeMs })
+    shouldPrewrite: options.shouldPrewrite, isActionProgram: options.isActionProgram, beforeSpeculativeExecute: options.beforeSpeculativeExecute, remainingTimeMs: options.remainingTimeMs })
   const events = type => session.snapshotEvents().filter(event => event.type === type)
   return { ctx, service, session, agent, calls, roots, phases, requests, events, stamp, rootExecutions, sources, canonical, executor,
     get maxActions() { return maxActions },
@@ -2254,6 +2254,58 @@ test('cells with @module/@improve directives defer prewrite until onCallMaterial
     assert.match(contextText(result), /Executed the following admitted program/)
   } finally {
     compileDone.resolve()
+    await f.dispose()
+  }
+})
+
+test('fast-path admission skips non-action candidates before capturePostObservation and evaluateAdmission', async () => {
+  let captureCalls = 0
+  let evaluateCalls = 0
+  const prewriteDone = Promise.withResolvers()
+  const f = await fixture({
+    isActionProgram: code => code.includes('tools.act(') && !code.includes('tools.finish('),
+    action: async () => {
+      await prewriteDone.promise
+      await settle()
+    },
+    observation: ({ program, sequence }) => {
+      captureCalls++
+      return { state: { sequence }, program, sequence, images: [image] }
+    },
+  })
+  f.service.setEvaluator({
+    name: 'counting-stub',
+    async evaluate() {
+      return { stop: false, replan: false, reason: 'ok', actualJudgment: true }
+    },
+    async evaluateAdmission() {
+      evaluateCalls++
+      return { admit: true, reason: 'should not be called', actualJudgment: true, evaluator: 'counting-stub', latencyMs: 1 }
+    },
+  })
+  f.service.setPrewriter({
+    async prewrite() {
+      queueMicrotask(() => prewriteDone.resolve())
+      return {
+        candidateCode: 'console.log(await tools.state({}));',
+        assumedContextSummary: 'Inspect state.',
+        description: 'Read-only state check',
+      }
+    },
+  })
+  try {
+    const result = await f.execute('await tools.act({ id: 1 });')
+    assert.equal(captureCalls, 0, 'settled non-action candidate must skip observation capture')
+    assert.equal(evaluateCalls, 0, 'non-action candidate must never call evaluateAdmission')
+    assert.equal(f.events('plugin:dsh-ptc-system1/execution-start').length, 0)
+    const admissions = f.events('plugin:dsh-ptc-system1/admission')
+    assert.equal(admissions.length, 1)
+    assert.equal(admissions[0].data.verdict.admit, false)
+    assert.equal(admissions[0].data.verdict.evaluator, 'host-admission')
+    assert.match(admissions[0].data.verdict.reason, /Host skipped a non-action candidate/)
+    assert.equal(result.additionalContexts.length, 0, 'host non-action skip must not pollute main agent inbox')
+  } finally {
+    prewriteDone.resolve()
     await f.dispose()
   }
 })

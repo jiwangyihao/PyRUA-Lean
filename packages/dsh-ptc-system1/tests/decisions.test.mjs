@@ -234,10 +234,13 @@ test('Decisions preserves independent choice confidence and selection probabilit
   assert.deepEqual(actual.probabilities, choice.probabilities)
 })
 
-test('a valid categorical diagnosis is recorded, not used as a stop vote or a protocol error', async t => {
+test('a valid categorical diagnosis is recorded without protocol errors and prevents contradictory none-fault stops', async t => {
   for (const [probability, category, expected] of [
     [0.38, 'target_mismatch_or_drift', false], // Recorded after the seed-3 admitted closure.
-    [0.70, 'none', true],
+    [0.70, 'none', false], // Categorical fault=none must not fire a contradictory early stop.
+    [0.71, 'none', false], // Real R49 bread-s254 pattern: fault_category=none with must_stop=0.71.
+    [0.70, 'grasp_or_object_lost', true], // Real non-none fault at stopThreshold stops immediately.
+    [0.98, 'grasp_or_object_lost', true], // Real R48 Demo 1 lift-slip pattern.
   ]) {
     const f = evaluatorFixture(t, { answers: { must_stop: probability, fault_category: category } })
     const verdict = await f.evaluator.evaluate(monitorInput(f.agent))
@@ -248,6 +251,38 @@ test('a valid categorical diagnosis is recorded, not used as a stop vote or a pr
     assert.equal(end.status, 'completed')
     assert.equal(end.rawDecision.answers.find(a => a.name === 'fault_category').choice, category)
     assert.equal(end.rawDecision.answers.find(a => a.name === 'must_stop').probability, probability)
+  }
+})
+
+test('Decisions suppresses contradictory grasp_or_object_lost on explicit release/open-actuator steps while keeping holding-step slips and other faults active', async t => {
+  const baseStep = monitorInput(contextFixture().agent).step
+  const cases = [
+    // Explicit open-actuator / release steps must NOT stop on grasp_or_object_lost
+    [{ toolName: 'release', args: { steps: 20 } }, { must_stop: 0.94, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'open_gripper', args: {} }, { must_stop: 0.95, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'move_to', args: { xyz: [0.1, 0.2, 0.3], gripper: -1 } }, { must_stop: 0.97, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'move_delta', args: { dxyz: [0, 0, 0.1], gripper: -1 } }, { must_stop: 0.89, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'set_gripper', args: { gripper: -1, steps: 15 } }, { must_stop: 0.85, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'mcp__pyrualean__robot_call', args: { method: 'release', kwargs: { steps: 10 } } }, { must_stop: 0.92, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    [{ toolName: 'mcp__pyrualean__robot_call', args: { method: 'move_to', kwargs: { xyz: [0, 0, 0.2], gripper: -1 } } }, { must_stop: 0.91, fault_category: 'grasp_or_object_lost' }, false, /suppressed=open_or_release_step/],
+    // Non-grasp faults, runtime errors, and capture faults on release/open steps MUST still stop
+    [{ toolName: 'move_to', args: { xyz: [0.1, 0.2, 0.3], gripper: -1 } }, { must_stop: 0.85, fault_category: 'collision_or_stuck' }, true, /stop=true/],
+    [{ toolName: 'release', args: { steps: 20 } }, { must_stop: 0.85, fault_category: 'safety_violation' }, true, /stop=true/],
+    [{ toolName: 'release', args: { steps: 20 }, isError: true }, { must_stop: 0.85, fault_category: 'grasp_or_object_lost' }, true, /stop=true/],
+    [{ toolName: 'release', args: { steps: 20 } }, { must_stop: 0.90, fault_category: 'grasp_or_object_lost', evidence_insufficient_or_corrupt: 0.75 }, true, /stop=true/],
+    // Holding / closing / lift-slip steps (Demo 1!) MUST NEVER be suppressed
+    [{ toolName: 'move_to', args: { xyz: [0.1, 0.2, 0.4], gripper: 1 } }, { must_stop: 0.98, fault_category: 'grasp_or_object_lost' }, true, /stop=true$/],
+    [{ toolName: 'move_delta', args: { dz: 0.15 } }, { must_stop: 0.98, fault_category: 'grasp_or_object_lost' }, true, /stop=true$/],
+    [{ toolName: 'set_gripper', args: { gripper: 1, steps: 20 } }, { must_stop: 0.80, fault_category: 'grasp_or_object_lost' }, true, /stop=true$/],
+    [{ toolName: 'grasp', args: {} }, { must_stop: 0.80, fault_category: 'grasp_or_object_lost' }, true, /stop=true$/],
+  ]
+  for (const [stepOverrides, answers, expectedStop, reasonPattern] of cases) {
+    const f = evaluatorFixture(t, { answers })
+    const input = monitorInput(f.agent)
+    const verdict = await f.evaluator.evaluate({ ...input, step: { ...baseStep, ...input.step, ...stepOverrides } })
+    assert.equal(verdict.stop, expectedStop, `${stepOverrides.toolName} ${JSON.stringify(stepOverrides.args)} ${JSON.stringify(answers)}`)
+    assert.equal(verdict.replan, expectedStop)
+    assert.match(verdict.reason, reasonPattern)
   }
 })
 

@@ -17,8 +17,8 @@ export type DecisionsQuestion = { readonly type: 'predicate'; readonly name: str
 const faults = ['none', 'tool_or_runtime_error', 'grasp_or_object_lost', 'collision_or_stuck', 'target_mismatch_or_drift', 'safety_violation']
 const outcomes = ['admit_safe', 'precondition_violated', 'visual_state_mismatch', 'redundant_or_already_done', 'unsafe_action', 'insufficient_evidence']
 export const MONITOR_QUESTIONS: readonly DecisionsQuestion[] = [
-  { type: 'predicate', name: 'must_stop', instructions: 'Inspect the CURRENT STEP visual observations and STATE TRANSITIONS first as primary ground truth. Answer TRUE (stop now) for positive evidence of an execution failure: (1) loss of target control, hold, or intended physical effect during an action expected to acquire or maintain it—if current views visibly show the target absent or left behind, or state flags regressed from achieved/held/near to lost/far—even when the tool returned normally (reached=true) or actuator hold state did not change; (2) unrecovered tool/runtime error, collision/jam/stall, severe deviation from program intent, or safety hazard. Answer FALSE when no target is supposed to be held by this action (approach, repositioning, intentional release, or non-holding contact), when bounded-step progress stops safely at a step limit, or merely because the overall task is unfinished. Ignore disabled optional subsystems (e.g., disabled VLA). Classify capture corruption separately.' },
-  { type: 'choice', name: 'fault_category', instructions: 'Classify positive failure evidence for this completed step (default none if no fault). Choose grasp_or_object_lost when the current program intended to acquire or maintain hold of a target and current views visibly show it missing/left behind or state flags regressed from held/near to lost/far—even if the tool returned reached=true or actuator hold state stayed non-zero. Do NOT choose grasp_or_object_lost for actions not expected to hold a target (approach, repositioning, intentional release, non-holding contact) or when the target remains visibly held. Choose collision_or_stuck for collision, jam, or zero-progress stall; target_mismatch_or_drift for wrong target or severe overshoot/drift (not safe bounded-step progress); tool_or_runtime_error for unrecovered runtime errors; safety_violation for safety hazards; none for safe progress. Ignore disabled optional subsystems.', choices: faults.map(value => ({ value })) },
+  { type: 'predicate', name: 'must_stop', instructions: 'Inspect the CURRENT STEP visual observations and STATE TRANSITIONS first as primary ground truth. Answer TRUE (stop now) for positive evidence of an execution failure: (1) loss of target control, hold, or intended physical effect during an action expected to acquire or maintain hold of a target—if current views visibly show the target absent or left behind, or state flags regressed from achieved/held/near to lost/far—even when the tool returned normally (reached=true) or actuator hold state did not change; (2) unrecovered tool/runtime error, collision/jam/stall, severe deviation from program intent, or safety hazard. Answer FALSE when no target is supposed to be held by this action (approach, repositioning, intentional release or open-actuator command, or non-holding contact such as pushing, sliding, sweeping, or pressing along a surface), when bounded-step progress stops safely at a step limit, or merely because the overall task is unfinished. Ignore disabled optional subsystems (e.g., disabled VLA). Classify capture corruption separately.' },
+  { type: 'choice', name: 'fault_category', instructions: 'Classify positive failure evidence for this completed step (default none if no fault). Choose grasp_or_object_lost ONLY when the current program intended to acquire or maintain hold of a target and current views visibly show it missing/left behind or state flags regressed from held/near to lost/far—even if the tool returned reached=true or actuator hold state stayed non-zero. Do NOT choose grasp_or_object_lost for actions not expected to hold a target (approach, repositioning, intentional release or open-actuator command, or non-holding contact such as pushing, sliding, sweeping, or pressing along a surface) or when the target remains visibly held. Choose collision_or_stuck for collision, jam, or zero-progress stall; target_mismatch_or_drift for wrong target or severe overshoot/drift (not safe bounded-step progress); tool_or_runtime_error for unrecovered runtime errors; safety_violation for safety hazards; none for safe progress. Ignore disabled optional subsystems.', choices: faults.map(value => ({ value })) },
   { type: 'predicate', name: 'evidence_insufficient_or_corrupt', instructions: 'Is there positive evidence of an actual observation capture fault (black/corrupt images, failed capture, or missing required physical state)? Mere uncertainty about task completion is false.' },
 ]
 export const ADMISSION_QUESTIONS: readonly DecisionsQuestion[] = [
@@ -188,6 +188,15 @@ function choiceProbability(decision: System1RawDecision, name: string, value: st
   return entry.probability
 }
 
+function isExplicitReleaseOrOpenActuatorStep(step: System1EvaluateInput['step']): boolean {
+  const args = step.args
+  const method = typeof args?.method === 'string' ? args.method : step.toolName
+  if (method === 'release' || method === 'open_gripper') return true
+  const nested = record(args?.kwargs) ? args.kwargs : record(args?.args) ? args.args : undefined
+  const gripper = args?.gripper ?? nested?.gripper
+  return typeof gripper === 'number' && Number.isFinite(gripper) && gripper < 0
+}
+
 /** Only the local gateway bearer is accessible here. Main/prewriter routes remain independent. */
 export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
   readonly name = 'openai-decisions'
@@ -286,9 +295,18 @@ export class OpenAIDecisionsSystem1Evaluator implements System1Evaluator {
     const fault = choice(rawDecision, 'fault_category')
     const capture = predicate(rawDecision, 'evidence_insufficient_or_corrupt')
     const threshold = this.config.stopThreshold ?? 0.70
-    const stop = probability >= threshold || capture >= threshold
-    return { stop, replan: stop, reason: `fault_category=${fault}; must_stop=${probability}; capture_fault=${capture}; stop=${stop}`,
-      actualJudgment: true, model: this.model, rawDecision }
+    const openOrReleaseContradiction = fault === 'grasp_or_object_lost'
+      && !input.step.isError
+      && isExplicitReleaseOrOpenActuatorStep(input.step)
+    const stop = (!openOrReleaseContradiction && fault !== 'none' && probability >= threshold) || capture >= threshold
+    return {
+      stop,
+      replan: stop,
+      reason: `fault_category=${fault}; must_stop=${probability}; capture_fault=${capture}; stop=${stop}${openOrReleaseContradiction ? '; suppressed=open_or_release_step' : ''}`,
+      actualJudgment: true,
+      model: this.model,
+      rawDecision,
+    }
   }
 
   async evaluateAdmission(input: System1AdmissionInput): Promise<System1AdmissionVerdict> {
